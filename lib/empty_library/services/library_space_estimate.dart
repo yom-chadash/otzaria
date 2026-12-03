@@ -30,16 +30,32 @@ abstract final class ExpansionFallback {
 /// גודל דחוס וגודל אחרי חילוץ של נכס אחד.
 typedef ArchiveSize = ({int compressed, int extracted});
 
-/// seforim.db כפי שנמדד בגרסה הנוכחית — הקובץ הגדול בספרייה.
-const int measuredDatabaseBytes = 3738877952;
+/// seforim.db ב-release v38 (נובמבר 2026), כאשר אין גודל עדכני מהרשת.
+const int measuredDatabaseBytes = 4418928640;
 
-/// הנכסים של הורדה ראשונית בגדלים שנמדדו (DB, תלמוד, קטלוג, מילון), לבדיקת
-/// הסף לפני שהגדלים האמיתיים ידועים.
+/// הנכסים של הורדה ראשונית בגדלים שנמדדו, כשגודל חסר במטא-דאטה.
+const ArchiveSize measuredDatabaseArchive = (
+  compressed: 2246741848,
+  extracted: measuredDatabaseBytes,
+);
+const ArchiveSize measuredTalmudArchive = (
+  compressed: 472000000,
+  extracted: 473500000,
+);
+const ArchiveSize measuredCatalogArchive = (
+  compressed: 6000000,
+  extracted: 37600000,
+);
+const ArchiveSize measuredLexicalArchive = (
+  compressed: 57000000,
+  extracted: 57000000,
+);
+
 const List<ArchiveSize> measuredLibraryDownload = [
-  (compressed: 1807000000, extracted: measuredDatabaseBytes),
-  (compressed: 472000000, extracted: 473500000),
-  (compressed: 6000000, extracted: 37600000),
-  (compressed: 57000000, extracted: 57000000),
+  measuredDatabaseArchive,
+  measuredTalmudArchive,
+  measuredCatalogArchive,
+  measuredLexicalArchive,
 ];
 
 /// `Frame_Content_Size` מכותרת ה-frame הראשון, או null כשאינו רשום
@@ -161,6 +177,23 @@ int extractedSizeOf(
   required double fallbackRatio,
 }) => archiveContentSize ?? (compressedSize * fallbackRatio).ceil();
 
+/// גודל ה-DB לפי כותרת ה-frame הראשון. אם הפורמט ישתנה למספר frames,
+/// הגודל המחולץ הכולל ידרוש מטא-דאטה נוספת; הרצפה כאן היא אומדן בלבד.
+/// בהיעדר FCS נשאר אומדן שמרני התלוי בגודל ה-release, ולא בקבוע ישן.
+int estimatedDatabaseExtractedSize(
+  int compressedSize, {
+  int? firstFrameSize,
+}) {
+  if (firstFrameSize != null && firstFrameSize > 0) {
+    return math.max(firstFrameSize, (compressedSize * 1.9).ceil());
+  }
+  if (compressedSize <= 0) return measuredDatabaseBytes;
+  return extractedSizeOf(
+    compressedSize,
+    fallbackRatio: ExpansionFallback.database,
+  );
+}
+
 /// מרווח ביטחון: 5% ולא פחות מ-256MiB (מטא-דאטה של מערכת הקבצים, WAL).
 int withSafetyMargin(int bytes) =>
     bytes <= 0 ? 0 : bytes + math.max(256 << 20, bytes ~/ 20);
@@ -266,6 +299,54 @@ String? comparableVolumeId(
 }) {
   if (volumeId == null || !isAndroid) return volumeId;
   return _androidInternalPath.hasMatch(path) ? 'android-internal' : volumeId;
+}
+
+/// תיקיית ההורדה בכרך הספרייה כשהוא שונה מ-temp. אם הכרך אינו ידוע,
+/// משתמשים ב-temp.
+Future<String> libraryDownloadDir(
+  String libraryPath, {
+  required String systemTemp,
+  required bool isAndroid,
+  required Future<String?> Function(String path) volumeOf,
+}) async {
+  if (isAndroid) {
+    return _androidInternalPath.hasMatch(libraryPath)
+        ? systemTemp
+        : '$libraryPath.download';
+  }
+  final [libraryVolume, tempVolume] = await Future.wait([
+    volumeOf(libraryPath),
+    volumeOf(systemTemp),
+  ]);
+  if (libraryVolume == null ||
+      tempVolume == null ||
+      libraryVolume == tempVolume) {
+    return systemTemp;
+  }
+  final target = p.normalize(libraryPath);
+  final sibling = '$target.download';
+  if (p.dirname(target) != target && await volumeOf(sibling) == libraryVolume) {
+    return sibling;
+  }
+  // לתיקייה שהיא נקודת עגינה או קישור ייתכן שתיקיית האב בכרך אחר.
+  final child = p.join(target, '.otzaria-download');
+  return await volumeOf(child) == libraryVolume ? child : systemTemp;
+}
+
+/// בוחר מקום לכל ההורדה, תוך שימוש בשריד תקף מהאחסון הישן אם אפשר.
+Future<({String directory, String? spaceError})> selectLibraryDownloadDir({
+  required String preferredDir,
+  required String legacyDir,
+  required Future<bool> Function(String directory) hasReusable,
+  required Future<String?> Function(String directory) checkSpace,
+}) async {
+  if (preferredDir != legacyDir &&
+      !await hasReusable(preferredDir) &&
+      await hasReusable(legacyDir) &&
+      await checkSpace(legacyDir) == null) {
+    return (directory: legacyDir, spaceError: null);
+  }
+  return (directory: preferredDir, spaceError: await checkSpace(preferredDir));
 }
 
 /// האם [a] ו-[b] על אותו כונן, לפי [comparableVolumeId].

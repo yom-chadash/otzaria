@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:otzaria/models/book_source.dart';
 import 'package:otzaria/settings/engine/settings_repository.dart';
 import 'package:otzaria/core/app_paths.dart';
+import 'package:otzaria/theme/app_fonts.dart';
 import 'package:otzaria/models/books.dart';
 import 'package:otzaria/settings/services/nikud_display_service.dart';
 import 'package:otzaria/text_display/text_display_exports.dart';
@@ -139,7 +141,8 @@ class PerBookSettings {
       final json = jsonDecode(raw) as Map<String, dynamic>;
       final cleaned = Map<String, dynamic>.of(json);
       if (cleaned['fontSize'] ==
-          (Settings.getValue<double>('key-font-size') ?? 25.0)) {
+          (Settings.getValue<double>('key-font-size') ??
+              AppFonts.defaultReadingSize)) {
         cleaned.remove('fontSize');
       }
       final policy = SettingsRepository().loadTextDisplayPolicy();
@@ -407,6 +410,8 @@ class PerBookSettings {
 /// הגדרות פר-ספר לספרי טקסט
 class TextBookPerBookSettings {
   final double? fontSize;
+  final double? commentatorsFontSize;
+  final double? lineHeight;
   final bool? commentatorsBelow; // true = מתחת, false = בצד
   final bool? removeNikud;
   final bool? removePunctuation;
@@ -425,6 +430,10 @@ class TextBookPerBookSettings {
   /// שבחירת המשתמש תיטען בכל פתיחה. רשימה ריקה = המשתמש ביטל את כל הבחירה.
   final List<String>? activeCommentators;
 
+  /// בחירת המפרשים האחרונה בכרטיסיית מפרשים של ספר זה, נפרדת מ-
+  /// [activeCommentators] של החלונית הצדדית. כרטיסיית מפרשים חדשה נפתחת ממנה.
+  final List<String>? commentatorsTabSelection;
+
   // רוחב/גודל הטורים בצורת הדף (נשמר רק אם המשתמש שינה אותם בתצוגה זו)
   final double? pageShapeLeftWidth; // רוחב טור המפרש השמאלי
   final double? pageShapeRightWidth; // רוחב טור המפרש הימני
@@ -433,6 +442,8 @@ class TextBookPerBookSettings {
 
   TextBookPerBookSettings({
     this.fontSize,
+    this.commentatorsFontSize,
+    this.lineHeight,
     this.commentatorsBelow,
     this.removeNikud,
     this.removePunctuation,
@@ -440,6 +451,7 @@ class TextBookPerBookSettings {
     this.displayLayer,
     this.continuousReadingMode,
     this.activeCommentators,
+    this.commentatorsTabSelection,
     this.pageShapeLeftWidth,
     this.pageShapeRightWidth,
     this.pageShapeBottomHeight,
@@ -448,6 +460,9 @@ class TextBookPerBookSettings {
 
   Map<String, dynamic> toJson() => {
     if (fontSize != null) 'fontSize': fontSize,
+    if (commentatorsFontSize != null)
+      'commentatorsFontSize': commentatorsFontSize,
+    if (lineHeight != null) 'lineHeight': lineHeight,
     if (commentatorsBelow != null) 'commentatorsBelow': commentatorsBelow,
     if (removeNikud != null) 'removeNikud': removeNikud,
     if (removePunctuation != null) 'removePunctuation': removePunctuation,
@@ -457,6 +472,8 @@ class TextBookPerBookSettings {
     if (continuousReadingMode != null)
       'continuousReadingMode': continuousReadingMode,
     if (activeCommentators != null) 'activeCommentators': activeCommentators,
+    if (commentatorsTabSelection != null)
+      'commentatorsTabSelection': commentatorsTabSelection,
     if (pageShapeLeftWidth != null) 'pageShapeLeftWidth': pageShapeLeftWidth,
     if (pageShapeRightWidth != null) 'pageShapeRightWidth': pageShapeRightWidth,
     if (pageShapeBottomHeight != null)
@@ -468,6 +485,8 @@ class TextBookPerBookSettings {
   factory TextBookPerBookSettings.fromJson(Map<String, dynamic> json) {
     return TextBookPerBookSettings(
       fontSize: json['fontSize'] as double?,
+      commentatorsFontSize: (json['commentatorsFontSize'] as num?)?.toDouble(),
+      lineHeight: (json['lineHeight'] as num?)?.toDouble(),
       commentatorsBelow: json['commentatorsBelow'] as bool?,
       removeNikud: json['removeNikud'] as bool?,
       removePunctuation: json['removePunctuation'] as bool?,
@@ -480,6 +499,8 @@ class TextBookPerBookSettings {
       continuousReadingMode: json['continuousReadingMode'] as bool?,
       activeCommentators: (json['activeCommentators'] as List<dynamic>?)
           ?.cast<String>(),
+      commentatorsTabSelection:
+          (json['commentatorsTabSelection'] as List<dynamic>?)?.cast<String>(),
       pageShapeLeftWidth: (json['pageShapeLeftWidth'] as num?)?.toDouble(),
       pageShapeRightWidth: (json['pageShapeRightWidth'] as num?)?.toDouble(),
       pageShapeBottomHeight: (json['pageShapeBottomHeight'] as num?)
@@ -499,13 +520,17 @@ class TextBookPerBookSettings {
 
   TextBookPerBookSettings copyWith({
     double? fontSize,
+    double? commentatorsFontSize,
+    double? lineHeight,
     bool? commentatorsBelow,
     bool? removeNikud,
     bool? removePunctuation,
     TextDisplayLayer? displayLayer,
     bool? continuousReadingMode,
     List<String>? activeCommentators,
+    List<String>? commentatorsTabSelection,
     bool clearActiveCommentators = false,
+    bool clearCommentatorsTabSelection = false,
     double? pageShapeLeftWidth,
     double? pageShapeRightWidth,
     double? pageShapeBottomHeight,
@@ -513,6 +538,8 @@ class TextBookPerBookSettings {
   }) {
     return TextBookPerBookSettings(
       fontSize: fontSize ?? this.fontSize,
+      commentatorsFontSize: commentatorsFontSize ?? this.commentatorsFontSize,
+      lineHeight: lineHeight ?? this.lineHeight,
       commentatorsBelow: commentatorsBelow ?? this.commentatorsBelow,
       removeNikud: removeNikud ?? this.removeNikud,
       removePunctuation: removePunctuation ?? this.removePunctuation,
@@ -523,6 +550,9 @@ class TextBookPerBookSettings {
       activeCommentators: clearActiveCommentators
           ? null
           : activeCommentators ?? this.activeCommentators,
+      commentatorsTabSelection: clearCommentatorsTabSelection
+          ? null
+          : commentatorsTabSelection ?? this.commentatorsTabSelection,
       pageShapeLeftWidth: pageShapeLeftWidth ?? this.pageShapeLeftWidth,
       pageShapeRightWidth: pageShapeRightWidth ?? this.pageShapeRightWidth,
       pageShapeBottomHeight:
@@ -561,11 +591,38 @@ class TextBookPerBookSettings {
     });
   }
 
-  /// ניקוי בחירת המפרשים הפר-ספרית בלבד (שאר ההגדרות נשמרות). משמש אחרי
-  /// קביעת מפרשים לקטגוריה, כדי שהקביעה תחול גם על הספר הנוכחי.
-  static Future<void> clearActiveCommentators(Book book) => mutate(
+  /// שומר את בחירת המפרשים של כרטיסיית מפרשים לספר (issue #5810).
+  static Future<void> saveCommentatorsTabSelection(
+    Book book,
+    List<String> commentators,
+  ) => mutate(
     book,
-    (existing) => existing?.copyWith(clearActiveCommentators: true),
+    (existing) => (existing ?? TextBookPerBookSettings()).copyWith(
+      commentatorsTabSelection: List<String>.from(commentators),
+    ),
+  );
+
+  /// מחיל את ברירת המחדל לקטגוריה על החלונית אם הבחירה עודנה אותה בחירה.
+  static Future<void> clearActiveCommentators(
+    Book book, {
+    List<String>? expected,
+  }) => mutate(
+    book,
+    (existing) =>
+        expected == null || listEquals(existing?.activeCommentators, expected)
+        ? existing?.copyWith(clearActiveCommentators: true)
+        : existing,
+  );
+
+  /// מחיל ברירת מחדל לכרטיסייה בלי לדרוס בחירה ששונתה בזמן השמירה.
+  static Future<void> clearCommentatorsTabSelection(
+    Book book,
+    List<String> expected,
+  ) => mutate(
+    book,
+    (existing) => listEquals(existing?.commentatorsTabSelection, expected)
+        ? existing?.copyWith(clearCommentatorsTabSelection: true)
+        : existing,
   );
 
   /// טעינת הגדרות
@@ -606,23 +663,35 @@ extension PdfLayoutModeX on PdfLayoutMode {
 /// הגדרות פר-ספר לספרי PDF
 class PdfBookPerBookSettings {
   final double? zoom;
+  final double? commentatorsFontSize;
   final List<String>? activeCommentators;
+  final List<String>? commentatorsTabSelection;
   final PdfLayoutMode? layoutMode;
 
   PdfBookPerBookSettings({
     this.zoom,
+    this.commentatorsFontSize,
     this.activeCommentators,
+    this.commentatorsTabSelection,
     this.layoutMode,
   });
 
   PdfBookPerBookSettings copyWith({
     double? zoom,
+    double? commentatorsFontSize,
+    bool clearCommentatorsFontSize = false,
     List<String>? activeCommentators,
+    List<String>? commentatorsTabSelection,
     PdfLayoutMode? layoutMode,
   }) {
     return PdfBookPerBookSettings(
       zoom: zoom ?? this.zoom,
+      commentatorsFontSize: clearCommentatorsFontSize
+          ? null
+          : commentatorsFontSize ?? this.commentatorsFontSize,
       activeCommentators: activeCommentators ?? this.activeCommentators,
+      commentatorsTabSelection:
+          commentatorsTabSelection ?? this.commentatorsTabSelection,
       layoutMode: layoutMode ?? this.layoutMode,
     );
   }
@@ -635,7 +704,9 @@ class PdfBookPerBookSettings {
   Map<String, dynamic> toJson() => {
     if (zoom != null) 'zoom': zoom,
     if (zoom != null) 'zoomLayoutVersion': _zoomLayoutVersion,
+    'commentatorsFontSize': ?commentatorsFontSize,
     if (activeCommentators != null) 'activeCommentators': activeCommentators,
+    'commentatorsTabSelection': ?commentatorsTabSelection,
     if (layoutMode != null) 'layoutMode': layoutMode!.name,
   };
 
@@ -657,14 +728,20 @@ class PdfBookPerBookSettings {
       zoom: rawZoom != null && needsLayoutMigration
           ? rawZoom * _legacyBookViewZoomFactor
           : rawZoom,
+      commentatorsFontSize: (json['commentatorsFontSize'] as num?)?.toDouble(),
       activeCommentators: (json['activeCommentators'] as List<dynamic>?)
           ?.cast<String>(),
+      commentatorsTabSelection:
+          (json['commentatorsTabSelection'] as List<dynamic>?)?.cast<String>(),
       layoutMode: layoutMode,
     );
   }
 
   /// שמירת הגדרות
-  Future<void> save(Book book) async {
+  Future<void> save(
+    Book book, {
+    bool clearCommentatorsFontSize = false,
+  }) async {
     final key = PerBookSettings.bookKey(book);
     await PerBookSettings.runLockedForKey(key, () async {
       await PerBookSettings._migrateLegacyFile(key, book.title);
@@ -675,27 +752,60 @@ class PdfBookPerBookSettings {
       final settingsToSave =
           existingSettings?.copyWith(
             zoom: zoom,
+            commentatorsFontSize: commentatorsFontSize,
+            clearCommentatorsFontSize: clearCommentatorsFontSize,
             activeCommentators: activeCommentators,
+            commentatorsTabSelection: commentatorsTabSelection,
             layoutMode: layoutMode,
           ) ??
-          this;
+          copyWith(clearCommentatorsFontSize: clearCommentatorsFontSize);
 
-      await PerBookSettings.saveSettings(key, settingsToSave.toJson());
+      final json = settingsToSave.toJson();
+      if (clearCommentatorsFontSize && json.isEmpty) {
+        await PerBookSettings._clearOrTombstone(key, book.title);
+      } else {
+        await PerBookSettings.saveSettings(key, json);
+      }
     });
   }
 
   /// ניקוי בחירת המפרשים הפר-ספרית בלבד (זום ופריסה נשמרים). משמש אחרי
   /// קביעת מפרשים לקטגוריה, כדי שהקביעה תחול גם על הספר הנוכחי.
-  static Future<void> clearActiveCommentators(Book book) async {
+  static Future<void> clearActiveCommentators(
+    Book book, {
+    List<String>? expected,
+  }) => _clearSelection(book, expected: expected, tab: false);
+
+  static Future<void> clearCommentatorsTabSelection(
+    Book book,
+    List<String> expected,
+  ) => _clearSelection(book, expected: expected, tab: true);
+
+  static Future<void> _clearSelection(
+    Book book, {
+    required List<String>? expected,
+    required bool tab,
+  }) async {
     final key = PerBookSettings.bookKey(book);
     await PerBookSettings.runLockedForKey(key, () async {
       await PerBookSettings._migrateLegacyFile(key, book.title);
       final json = await PerBookSettings.loadSettings(key);
       if (json == null) return;
       final existing = PdfBookPerBookSettings.fromJson(json);
-      if (existing.activeCommentators == null) return;
+      final current = tab
+          ? existing.commentatorsTabSelection
+          : existing.activeCommentators;
+      if (current == null ||
+          (expected != null && !listEquals(current, expected))) {
+        return;
+      }
       final updated = PdfBookPerBookSettings(
         zoom: existing.zoom,
+        commentatorsFontSize: existing.commentatorsFontSize,
+        activeCommentators: tab ? existing.activeCommentators : null,
+        commentatorsTabSelection: tab
+            ? null
+            : existing.commentatorsTabSelection,
         layoutMode: existing.layoutMode,
       );
       if (updated.toJson().isEmpty) {

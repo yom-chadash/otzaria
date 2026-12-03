@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
@@ -17,6 +18,7 @@ import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/settings/engine/settings_bloc.dart';
 import 'package:otzaria/settings/engine/settings_event.dart';
 import 'package:otzaria/settings/engine/settings_state.dart';
+import 'package:otzaria/shortcuts/shortcut_validator.dart';
 import 'package:otzaria/tabs/bloc/tabs_bloc.dart';
 import 'package:otzaria/tabs/bloc/tabs_state.dart';
 import 'package:otzaria/tabs/models/text_tab.dart';
@@ -26,7 +28,9 @@ import 'package:otzaria/text_book/bloc/text_book_bloc.dart';
 import 'package:otzaria/text_book/bloc/text_book_event.dart';
 import 'package:otzaria/text_book/bloc/text_book_state.dart';
 import 'package:otzaria/text_book/models/search_results.dart';
+import 'package:otzaria/text_book/view/combined_view/combined_book_screen.dart';
 import 'package:otzaria/widgets/lists/nav_tree_tile.dart';
+import 'package:otzaria/widgets/navigation/search_result_navigator.dart';
 import 'package:otzaria/widgets/text/otzaria_search_field.dart';
 import 'package:otzaria/data/repository/text_book_repository.dart';
 import 'package:otzaria/text_book/view/text_book_screen.dart';
@@ -79,6 +83,7 @@ void main() {
     bool settle = true,
     bool showLeftPane = true,
     bool isActivePane = true,
+    bool isSplitTab = false,
     Size size = const Size(1600, 900),
   }) async {
     final book = TextBook(title: 'ספר בדיקה');
@@ -96,7 +101,7 @@ void main() {
     final tabsBloc = _TestTabsBloc(
       TabsState(
         tabs: [
-          if (isActivePane)
+          if (isActivePane && !isSplitTab)
             tab
           else
             CombinedTab(rightTab: tab, leftTab: otherPane),
@@ -253,6 +258,42 @@ void main() {
     );
   });
 
+  testWidgets('בחירת שורה בספר מעדכנת רק את סימון הכותרות שהשתנו', (
+    tester,
+  ) async {
+    await pumpScreen(tester);
+    final toc = find.byType(TocViewer);
+    final bloc = tester.element(toc).read<TextBookBloc>() as _TestTextBookBloc;
+    bloc.update(
+      (bloc.state as TextBookLoaded).copyWith(
+        tableOfContents: [
+          TocEntry(text: 'כותרת א', index: 0, level: 1),
+          TocEntry(text: 'כותרת ב', index: 1, level: 1),
+          TocEntry(text: 'כותרת ג', index: 2, level: 1),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    NavTreeTile tile(String title) => tester.widget<NavTreeTile>(
+      find.descendant(
+        of: toc,
+        matching: find.byWidgetPredicate(
+          (widget) => widget is NavTreeTile && widget.title == title,
+        ),
+      ),
+    );
+    final untouched = tile('כותרת ג');
+    expect(tile('כותרת א').isSelected, isTrue);
+
+    bloc.add(UpdateSelectedIndex(1));
+    await tester.pumpAndSettle();
+
+    expect(tile('כותרת א').isSelected, isFalse);
+    expect(tile('כותרת ב').isSelected, isTrue);
+    expect(tile('כותרת ג'), same(untouched));
+  });
+
   testWidgets('הקלדה בחיפוש-בספר שורדת את סיום בדיקת הכותרות החלופיות', (
     tester,
   ) async {
@@ -363,22 +404,89 @@ void main() {
       tester.widget<RichText>(snippet(2)).text.style!.fontFamily,
       'TaameyDavidCLM',
     );
-    // DD-26: אחרי מעבר החלונית נסגרת רק כשהיא מכסה את הטקסט. כאן היא
-    // מוצמדת לצד הטקסט (מסך רחב, נעוצה) — ולכן נשארת פתוחה.
+    // DD-26: אחרי מעבר החלונית נסגרת רק כשהיא מכסה את הטקסט. במסך רחב היא
+    // דוחקת את הטקסט — ולכן נשארת פתוחה.
     state.widget.closeLeftPaneCallback();
     await tester.pump();
     expect((bloc.state as TextBookLoaded).showLeftPane, isTrue);
-    // לא נעוצה, צפה מעל הטקסט: הקריאה מהחלונית השמורה מגיעה לקורא וסוגרת.
-    (bloc as _TestTextBookBloc).update(
-      (bloc.state as TextBookLoaded).copyWith(pinLeftPane: false),
+  });
+
+  testWidgets('קיצור ניווט פועל מהשדה ומהקורא ורק בחלונית הפעילה', (
+    tester,
+  ) async {
+    await pumpScreen(tester, isSplitTab: true);
+    await tester.tap(find.text('חיפוש'));
+    await tester.pumpAndSettle();
+    final search = find.byType(TextBookSearchView);
+    final view = tester.state<TextBookSearchViewState>(search);
+    view.searchResults = [
+      for (final (line, offset) in [(0, 0), (0, 4), (1, 0)])
+        TextSearchResult(
+          index: line,
+          snippet: 'אור אור',
+          query: 'אור',
+          address: 'פרק',
+          matchOffset: offset,
+          snippetGroupOffset: 0,
+        ),
+    ];
+    tester.element(search).markNeedsBuild();
+    await tester.pump();
+
+    final bloc = tester.element(search).read<TextBookBloc>();
+    int? selectedResult() => tester
+        .widget<SearchResultNavigator>(find.byType(SearchResultNavigator))
+        .current;
+    Future<void> press(LogicalKeyboardKey key) async {
+      await tester.sendKeyEvent(key);
+      await tester.pumpAndSettle();
+    }
+
+    view.widget.focusNode.requestFocus();
+    await tester.pump();
+    await press(LogicalKeyboardKey.f3);
+    expect(selectedResult(), 1);
+    expect((bloc.state as TextBookLoaded).highlightedLine, 0);
+    await press(LogicalKeyboardKey.f3);
+    expect(selectedResult(), 2);
+    expect((bloc.state as TextBookLoaded).highlightedLine, 0);
+    expect(view.widget.focusNode.hasPrimaryFocus, isTrue);
+
+    await tester.tapAt(
+      tester.getCenter(find.byType(CombinedView)),
+      kind: PointerDeviceKind.mouse,
     );
+    await tester.pumpAndSettle();
+    expect(view.widget.focusNode.hasFocus, isFalse);
+    await press(LogicalKeyboardKey.f3);
+    expect(selectedResult(), 3);
+    expect((bloc.state as TextBookLoaded).highlightedLine, 1);
+    await press(LogicalKeyboardKey.f3);
+    expect(selectedResult(), 3);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await press(LogicalKeyboardKey.f3);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    expect(selectedResult(), 2);
+
+    await Settings.setValue(ShortcutValidator.findNextKey, 'f8');
+    await press(LogicalKeyboardKey.f3);
+    expect(selectedResult(), 2);
+    await press(LogicalKeyboardKey.f8);
+    expect(selectedResult(), 3);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await press(LogicalKeyboardKey.f3);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    expect(selectedResult(), 2);
+
+    final tabs = tester.element(search).read<TabsBloc>() as _TestTabsBloc;
+    tabs.activateOtherPane();
     await tester.pump();
-    // מצב הפריסה מדווח ב-post-frame.
+    view.widget.focusNode.requestFocus();
     await tester.pump();
-    expect(tester.state(search), same(state));
-    state.widget.closeLeftPaneCallback();
-    await tester.pump();
-    expect((bloc.state as TextBookLoaded).showLeftPane, isFalse);
+    expect(view.widget.focusNode.hasPrimaryFocus, isTrue);
+    await press(LogicalKeyboardKey.f8);
+    expect(selectedResult(), 2);
   });
 
   testWidgets('שינוי תצורת חיפוש ובקשה חיצונית מגיעים לחלונית השמורה', (
@@ -500,7 +608,6 @@ TextBookLoaded _loadedState(TextBook book) {
     removePunctuation: false,
     visibleIndices: const [0],
     selectedIndex: 0,
-    pinLeftPane: true,
     searchText: '',
     currentTitle: 'סימן א',
     searchMode: SearchMode.exact,
@@ -553,6 +660,14 @@ class _TestSettingsBloc extends Bloc<SettingsEvent, SettingsState>
 
 class _TestTabsBloc extends Cubit<TabsState> implements TabsBloc {
   _TestTabsBloc(super.initialState);
+
+  void activateOtherPane() => emit(
+    state.copyWith(
+      activePane: ActivePaneUpdate.set(
+        (state.currentTab! as CombinedTab).leftTab,
+      ),
+    ),
+  );
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

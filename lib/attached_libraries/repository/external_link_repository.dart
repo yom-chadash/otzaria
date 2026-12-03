@@ -165,13 +165,17 @@ class ExternalLinkRepository {
     List<String>? targetBookTitles,
   }) async {
     if (source.isUser) return const [];
+    await AttachedLibraryRegistry.waitForPortablePaths();
     try {
       if (_withExternalLinks.isEmpty) return const [];
+      final forward = await _forwardBookRows(title, categoryId, source);
       final links = [
-        for (final row in await _forwardBookRows(title, categoryId, source))
-          if (row.sourceLineIndex >= startLineIndex &&
-              row.sourceLineIndex <= endLineIndex)
-            _forwardLink(row),
+        for (final row in _forwardRowsInRange(
+          forward,
+          startLineIndex,
+          endLineIndex,
+        ))
+          _forwardLink(row),
         for (final row in await _reverseRows(
           title,
           categoryId,
@@ -185,6 +189,29 @@ class ExternalLinkRepository {
       if (isTransientExternalLinkLock(e)) rethrow;
       debugPrint('[ExternalLinks] "$title": $e');
       return const [];
+    }
+  }
+
+  static Iterable<ResolvedExternalLink> _forwardRowsInRange(
+    List<ResolvedExternalLink> rows,
+    int startLineIndex,
+    int endLineIndex,
+  ) sync* {
+    // השאילתה ממיינת לפי שורת מקור. מחפשים את תחילת הטווח, כולל כפילויות.
+    var low = 0;
+    var high = rows.length;
+    while (low < high) {
+      final middle = low + ((high - low) >> 1);
+      if (rows[middle].sourceLineIndex < startLineIndex) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    for (var i = low; i < rows.length; i++) {
+      final row = rows[i];
+      if (row.sourceLineIndex > endLineIndex) break;
+      yield row;
     }
   }
 
@@ -220,6 +247,7 @@ class ExternalLinkRepository {
   }) async {
     const empty = (targets: <LinkTargetSummary>[], maxSourceLine: 0);
     if (source.isUser) return empty;
+    await AttachedLibraryRegistry.waitForPortablePaths();
     try {
       if (_withExternalLinks.isEmpty) return empty;
       final counts = <(String, String, BookSource), int>{};
@@ -401,6 +429,9 @@ class ExternalLinkRepository {
     required int? categoryId,
     required BookSource source,
   }) async {
+    if (!source.isUser) {
+      await AttachedLibraryRegistry.waitForPortablePaths();
+    }
     if (source.isUser || _withExternalLinks.isEmpty) {
       return const {};
     }
@@ -490,6 +521,7 @@ class ExternalLinkRepository {
     String? rebuildSlug,
     bool autoResume = false,
   }) async {
+    await AttachedLibraryRegistry.waitForPortablePaths();
     final libraries = _registry.libraries;
     if (libraries.isEmpty) {
       tooLargeSlugs.value = const {};
@@ -1182,11 +1214,17 @@ _SyncResult _syncIndex(_SyncArgs args, SendPort progress) {
       final signature = _signatureFor(wireKey, targets);
       final previous = stored[job.slug];
       final decision = resumeDecision(job, previous, signature);
-      final resuming = decision.resume;
-      if (!resuming &&
+      if (!decision.resume &&
           _isCurrentOrMarked(previous, job.fingerprint, signature)) {
         continue;
       }
+      // שורות יעד נכתבות רק בסיום: הן של אינדקס קודם שהושלם, לא של בנייה שנקטעה.
+      final resuming =
+          decision.resume &&
+          db.select(
+            'SELECT 1 FROM $_targetTable WHERE sourceSlug = ? LIMIT 1',
+            [job.slug],
+          ).isEmpty;
       // הסימון ומחיקת האינדקס הישן אטומיים. שורות בלי יעד ב-_targetTable
       // אינן מוגשות, ולכן כתיבה במנות אינה חושפת אינדקס חלקי.
       _transaction(db, () {
@@ -1195,7 +1233,7 @@ _SyncResult _syncIndex(_SyncArgs args, SendPort progress) {
           job.fingerprint,
           _buildingMarker(
             signature,
-            suffix: decision.autoRows == null
+            suffix: !resuming || decision.autoRows == null
                 ? ''
                 : _autoSuffix(decision.autoRows!),
           ),

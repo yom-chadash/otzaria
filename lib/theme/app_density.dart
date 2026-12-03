@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:otzaria/core/windowing/device_chrome.dart';
 import 'package:otzaria/theme/app_input_tokens.dart';
+import 'package:otzaria/theme/app_tokens.dart';
 import 'package:otzaria/theme/layout_tokens.dart';
 
 /// צפיפות הממשק (ההגדרה "צפיפות ממשק"), כחלק מערכת הנושא.
@@ -20,22 +21,55 @@ class AppDensity extends ThemeExtension<AppDensity> {
 
   final bool isCompact;
 
-  /// חלון קטן לצפיפות ברירת המחדל. שם "צפיפות ממשק" שלא נבחרה מצומצמת
-  /// (`SettingsState.compactMenuModeFor`), ובחירה מפורשת, גם "רגיל", נשמרת.
-  /// - בטלפון ובטאבלט ([DeviceChrome.isMobile]): הצד הקצר מתחת ל-600
-  ///   ([LayoutBreakpoints.compact]) — טלפון לאורך ולרוחב, או חצי מסך של 10".
-  /// - במחשב: רק חלון נמוך ([WindowClass.isShortOf], מתחת ל-480). מחשב נייד
-  ///   1366×768 בהגדלה של 125% מוגדל לכל המסך הוא כ-1093×566, ולפי הצד הקצר
-  ///   כל האפליקציה הייתה מתהפכת למצומצמת, ובחזרה כשהחלון יוצא ממצב מוגדל.
+  /// חלון קטן ל"אוטומטי". בטלפון ובטאבלט: הצד הקצר מתחת ל-600. במחשב: רוחב
+  /// מתחת ל-600 או גובה מתחת ל-480, ולא הצד הקצר (1366×768 ב-125% מוגדל הוא
+  /// 1093×566 ונשאר רגיל). כל חלון מחליט לפי גודלו.
   static bool isSmallWindow(Size size) => DeviceChrome.isMobile
       ? size.shortestSide < LayoutBreakpoints.compact
-      : size.height < LayoutBreakpoints.compactHeight;
+      : size.width < LayoutBreakpoints.compact ||
+            size.height < LayoutBreakpoints.compactHeight;
 
   /// גובה השורה הראשית של הסרגל העליון.
   double get topBarHeight => isCompact ? 44 : 56;
 
   /// גובה שדה קלט.
   double get fieldHeight => AppInputTokens.height(isCompact);
+
+  /// שורת הכותרת של החלון, ושורת הכרטיסיות שמתחתיה בחלון צר.
+  double get captionHeight => isCompact
+      ? LayoutConstraints.windowCaptionHeightCompact
+      : LayoutConstraints.windowCaptionHeight;
+
+  /// גוף הכרטיסיה בשורת הכותרת.
+  double get tabBodyHeight => isCompact
+      ? LayoutConstraints.tabBodyHeightCompact
+      : LayoutConstraints.tabBodyHeight;
+
+  /// סרגל הניווט התחתון. במצומצם בלי תוויות ([BottomNavLabels]).
+  double get bottomNavigationBarHeight => isCompact
+      ? LayoutConstraints.bottomNavigationBarHeightCompact
+      : LayoutConstraints.bottomNavigationBarHeight;
+
+  /// מינימום יעד לחיצה של שורה (סעיף 2.5.6): 48 במגע, 40 בדסקטופ.
+  static double minTapTarget(BuildContext context) =>
+      Theme.of(context).materialTapTargetSize == MaterialTapTargetSize.padded
+      ? kMinInteractiveDimension
+      : 40;
+
+  /// ריווח לפי הצפיפות: [regular] ברגיל, ובמצומצם צעד אחד למטה בסולם הריווח
+  /// (16 ו-12 ל-8, 8 ל-4, 4 ל-2). [regular] הוא ערך מ-[AppTokens].
+  ///
+  /// הערך תלוי בצפיפות, ולכן הוא כאן ולא ב-[AppTokens] (DESIGN_SYSTEM §2.0).
+  /// חל על ריווח כלים ופריטים בלבד, לא על גודל טקסט התוכן.
+  double spacing(double regular) {
+    if (!isCompact) return regular;
+    return switch (regular) {
+      AppTokens.spaceMD || AppTokens.spaceSMD => AppTokens.spaceSM,
+      AppTokens.spaceSM => AppTokens.spaceXS,
+      AppTokens.spaceXS => AppTokens.space2XS,
+      _ => regular,
+    };
+  }
 
   @override
   AppDensity copyWith({bool? isCompact}) =>

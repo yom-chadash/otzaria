@@ -206,7 +206,8 @@ const Map<String, PluginPermissionInfo> _permissionLabels = {
     description:
         'התוסף יכול להוסיף לאוצריא כפתורים, פריטי תפריט ומידע, שמוצגים כבר '
         'כשהתוכנה נפתחת. אוצריא היא שמפעילה אותם, ולכן חלק מהפעולות יתבצעו '
-        'בלי לפתוח את דף התוסף',
+        'בלי לפתוח את דף התוסף. למשל: פריט בתפריט שנפתח בלחיצה ימנית על '
+        'טקסט בספר, או כפתור בסרגל הכלים של הספר',
   ),
   'app.shortcuts': PluginPermissionInfo(
     label: 'קיצורי מקלדת',
@@ -258,6 +259,13 @@ const Map<String, PluginPermissionInfo> _permissionLabels = {
     icon: OtzariaIcons.search_in_library_24_regular,
     description:
         'התוסף יכול להריץ חיפוש בתוך הטקסט של כל הספרים ולקבל את התוצאות',
+  ),
+  pluginSemanticReadPermission: PluginPermissionInfo(
+    label: 'חיפוש לפי משמעות',
+    icon: FluentIcons.sparkle_24_regular,
+    description:
+        'התוסף יכול למצוא בספרייה שורות שקרובות במשמעותן לטקסט, במודל '
+        'ובנתונים שאוצריא הורידה לחיפוש החכם. החיפוש מוגבל לספרייה הרשמית',
   ),
   'search.dialog': PluginPermissionInfo(
     label: 'רכיבים בחלון החיפוש',
@@ -572,6 +580,11 @@ const Map<String, PluginPermissionInfo> _permissionLabels = {
     label: 'אירועי ערכת נושא',
     icon: FluentIcons.color_24_regular,
     description: 'התוסף יקבל עדכון בכל פעם שאתה מחליף ערכת נושא',
+  ),
+  'events.subscribe:ui.fullscreenChanged': PluginPermissionInfo(
+    label: 'אירועי מסך מלא',
+    icon: FluentIcons.full_screen_maximize_24_regular,
+    description: 'התוסף יקבל עדכון בכל פעם שהחלון נכנס למסך מלא או יוצא ממנו',
   ),
   'events.subscribe:settings.changed': PluginPermissionInfo(
     label: 'אירועי הגדרות',

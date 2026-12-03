@@ -2,8 +2,8 @@ import 'dart:async';
 import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
+import 'package:otzaria/book_aliases/book_aliases.dart';
 import 'package:otzaria/core/error_log_file.dart';
-import 'package:otzaria/data/cache/acronym_cache_data.dart';
 import 'package:otzaria/data/constants/database_constants.dart';
 import 'package:otzaria/find_ref/repository/alt_toc_flat_entry.dart';
 import 'package:otzaria/find_ref/repository/find_ref_ranking.dart';
@@ -14,7 +14,10 @@ import 'package:otzaria/migration/models/toc_entry.dart';
 import 'package:otzaria/migration/database/query_loader.dart';
 import 'package:otzaria/services/commentary_service.dart';
 import 'package:otzaria/utils/text/text_manipulation.dart'
-    show hebrewTokenAlternatives, parseDafCitationFromDafToken;
+    show
+        hebrewTokenAlternatives,
+        normalizeForFindRefMatch,
+        parseDafCitationFromDafToken;
 
 /// נזרק כשבקשה נזרקה מתור ה-worker בגלל הקלדה חדשה. אינו שגיאה — הקורא
 /// אמור לנטוש בשקט את השאילתה שהתיישנה.
@@ -464,6 +467,12 @@ class FindRefDbIsolate {
     return _castRows(res);
   }
 
+  /// כל טבלת `book_base_text` (ספר → ספרי הבסיס שלו, עם כותרותיהם).
+  Future<List<Map<String, dynamic>>> getBookBaseTexts() async {
+    final res = await _request('bookBaseTexts', const {});
+    return _castRows(res);
+  }
+
   /// שולף ומכין את קאש הכינויים כולו ב-worker, בלי לממש עשרות אלפי שורות
   /// SQLite על ה-UI isolate.
   Future<AcronymCacheData> getBookAcronymCache() async {
@@ -472,10 +481,11 @@ class FindRefDbIsolate {
     return AcronymCacheData(
       acronymsByBookId: (raw['acronymsByBookId'] as Map)
           .cast<int, List<String>>(),
-      bookIdsByBigram: (raw['bookIdsByBigram'] as Map).cast<int, Int32List>(),
+      bookIdsByBigram: (raw['bookIdsByBigram'] as Map).cast<int, List<int>>(),
       rowCount: raw['rowCount'] as int,
       quotedWordsByBookId: (raw['quotedWordsByBookId'] as Map)
           .cast<int, Set<String>>(),
+      aliasRules: raw['aliasRules'] as BookAliasRules,
     );
   }
 
@@ -718,18 +728,24 @@ List<int> matchAltTocFlatIndex(
   List<String> queryTokens, {
   int? maxRefTokens,
 }) {
-  // הסינון המוקדם אינו תלוי בכתיב: מעבר החלופות עובר רק על מי שעבר אותו.
-  List<int>? candidates;
-  return altTocFlatMatchesAll(
-    (variants) => _matchAltTocFlatIndex(
-      index,
-      queryTokens,
-      maxRefTokens: maxRefTokens,
-      variants: variants,
-      candidates: candidates,
-      onCandidates: (found) => candidates = found,
-    ),
-  );
+  List<int> match(List<String> tokens) {
+    // הסינון המוקדם משותף לשני הכתיבים.
+    List<int>? candidates;
+    return altTocFlatMatchesAll(
+      (variants) => _matchAltTocFlatIndex(
+        index,
+        tokens,
+        maxRefTokens: maxRefTokens,
+        variants: variants,
+        candidates: candidates,
+        onCandidates: (found) => candidates = found,
+      ),
+    );
+  }
+
+  return index.hasChapterNumbers
+      ? altTocFlatMatchChapter(queryTokens, match)
+      : match(queryTokens);
 }
 
 List<int> _matchAltTocFlatIndex(
@@ -818,10 +834,21 @@ List<int> _matchAltTocFlatIndex(
     return titleBits[book] = bits;
   }
 
+  // לערכים אחים בסדר הקאש יש אותה מסכת אבות.
+  var lastParent = -1;
+  var lastParentBits = 0;
   bool coversRequired(int i) {
-    var bits = 0;
-    for (var j = i; j >= 0; j = index.parentOf(j)) {
-      bits |= bitsOf(index.textSlotOf(j));
+    var bits = bitsOf(index.textSlotOf(i));
+    if (bits != allBits) {
+      final parent = index.parentOf(i);
+      if (parent != lastParent) {
+        lastParent = parent;
+        lastParentBits = 0;
+        for (var j = parent; j >= 0; j = index.parentOf(j)) {
+          lastParentBits |= bitsOf(index.textSlotOf(j));
+        }
+      }
+      bits |= lastParentBits;
     }
     if (bits == allBits) {
       return !variants ||
@@ -1159,28 +1186,51 @@ void _workerMain(_Bootstrap bootstrap) {
           throw StateError('seforim.db unavailable for allLocalBooksSlim');
         }
         return repo.database.bookDao.selectAllLocalBooksSlim();
+      case 'bookBaseTexts':
+        final repo = await ensureRepo();
+        if (repo == null) {
+          throw StateError('seforim.db unavailable for bookBaseTexts');
+        }
+        return repo.loadBookBaseTexts();
       case 'bookAcronymCache':
         final repo = await ensureRepo();
         if (repo == null) {
           throw StateError('seforim.db unavailable for bookAcronymCache');
         }
         final db = await repo.database.database;
-        final rows = (await repo.database.capabilities).hasAcronyms
+        final capabilities = await repo.database.capabilities;
+        final rows = capabilities.hasAcronyms
             ? db.select('SELECT bookId, term FROM book_acronym ORDER BY bookId')
             : const <Map<String, Object?>>[];
+        var aliasRules = capabilities.hasAliasRules
+            ? BookAliasRules.fromSqlRows(
+                db.select(
+                  'SELECT id, kind, pattern, replacement FROM book_alias_rule',
+                ),
+              )
+            : BookAliasRules.empty;
         final data = buildAcronymCacheData(
           rows.map(
-            (row) => (
-              row['bookId'] as int,
-              (row['term'] as String?) ?? '',
-            ),
+            (row) => (row['bookId'] as int, (row['term'] as String?) ?? ''),
           ),
+          normalizeForFindRefMatch,
         );
+        if (!aliasRules.isEmpty && capabilities.hasColumn('book', 'title')) {
+          aliasRules = aliasRules.withLegacyAliases().withCatalogBooks([
+            for (final row in db.select('SELECT id, title FROM book'))
+              if ((row['id'], row['title']) case (
+                final int id,
+                final String title,
+              ))
+                (title, data.acronymsByBookId[id]),
+          ]);
+        }
         return {
           'acronymsByBookId': data.acronymsByBookId,
           'bookIdsByBigram': data.bookIdsByBigram,
           'rowCount': data.rowCount,
           'quotedWordsByBookId': data.quotedWordsByBookId,
+          'aliasRules': aliasRules,
         };
       case 'bookToc':
         final repo = await ensureRepo();
@@ -1341,23 +1391,27 @@ void _workerMain(_Bootstrap bootstrap) {
         title,
         queryTokens: (book['queryTokens'] as List).cast<String>(),
       );
-      if (toc.isEmpty && fallback != null) {
+      final tocFellBack = toc.isEmpty && fallback != null;
+      if (tocFellBack) {
         toc = await repo.getTocEntriesForReference(
           bookId,
           title,
           queryTokens: fallback,
         );
       }
-      progress.out.add({
-        'toc': toc,
-        'altToc': altTokens == null
-            ? const <Map<String, dynamic>>[]
-            : await repo.getAltTocEntriesForReference(
-                bookId,
-                title,
-                queryTokens: altTokens,
-              ),
-      });
+      var altToc = const <Map<String, dynamic>>[];
+      for (final tokens in [
+        altTokens,
+        if (altTokens != null && tocFellBack) fallback,
+      ]) {
+        if (tokens == null || altToc.isNotEmpty) continue;
+        altToc = await repo.getAltTocEntriesForReference(
+          bookId,
+          title,
+          queryTokens: tokens,
+        );
+      }
+      progress.out.add({'toc': toc, 'altToc': altToc});
     }
     return progress.out.length >= books.length;
   }

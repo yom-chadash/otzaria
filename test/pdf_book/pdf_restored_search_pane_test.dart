@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -14,12 +15,15 @@ import 'package:otzaria/pdf_book/view/pdf_book_screen.dart';
 import 'package:otzaria/pdf_book/bloc/pdf_book_bloc.dart';
 import 'package:otzaria/pdf_book/bloc/pdf_book_event.dart' as pdf_events;
 import 'package:otzaria/pdf_book/view/pdf_search_screen.dart';
+import 'package:otzaria/pdf_book/utils/centered_text_search_session.dart';
+import 'package:otzaria/pdf_book/utils/pdf_font_fallback.dart';
 import 'package:otzaria/pdf_book/view/pdf_outlines_screen.dart';
 import 'package:otzaria/search/in_book_search_preferences.dart';
 import 'package:otzaria/tabs/models/reading_tab_search_state.dart';
 import 'package:otzaria/settings/engine/settings_bloc.dart';
 import 'package:otzaria/settings/engine/settings_event.dart';
 import 'package:otzaria/settings/engine/settings_state.dart';
+import 'package:otzaria/settings/services/per_book_settings_service.dart';
 import 'package:otzaria/tabs/bloc/tabs_bloc.dart';
 import 'package:otzaria/tabs/bloc/tabs_state.dart';
 import 'package:otzaria/tabs/models/pdf_tab.dart';
@@ -32,6 +36,7 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:pdfrx/pdfrx.dart';
 
 import '../helpers/memory_settings_cache.dart';
+import '../helpers/pdf_non_embedded_hebrew_fixture.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -63,12 +68,18 @@ void main() {
     if (directory.existsSync()) directory.deleteSync(recursive: true);
   });
 
-  Future<void> settle(WidgetTester tester, int rounds) async {
+  Future<void> settle(
+    WidgetTester tester,
+    int rounds, {
+    bool advanceClock = true,
+  }) async {
     for (var i = 0; i < rounds; i++) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump(
+        advanceClock ? const Duration(milliseconds: 50) : Duration.zero,
+      );
     }
   }
 
@@ -78,6 +89,7 @@ void main() {
     double width = 1600,
     bool withOutline = false,
     bool initiallyOpen = false,
+    String? lateFontFace,
     Widget Function(Widget)? wrapScreen,
     void Function(PdfBookTab, TabsBloc)? afterMount,
   }) async {
@@ -85,8 +97,26 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     final file = File('${directory.path}/book.pdf');
+    final book = PdfBook(title: 'ספר בדיקה', path: file.path);
     await tester.runAsync(() async {
       await pdfrxFlutterInitialize();
+      if (lateFontFace != null) {
+        await file.writeAsBytes(
+          nonEmbeddedHebrewPdf(
+            '$lateFontFace${directory.path.hashCode}',
+            blankLeadingPages: 8,
+            fixedPitch: false,
+          ),
+        );
+        await PdfBookPerBookSettings(
+          activeCommentators: ['מפרש שמור'],
+        ).save(book);
+        final listenable = PdfFontFallback.documentRef(file.path)
+            .resolveListenable();
+        addTearDown(listenable.addListener(() {}));
+        await listenable.load();
+        return;
+      }
       final font = pw.Font.ttf(
         File(
           'fonts/FrankRuehlCLM-Medium.ttf',
@@ -111,7 +141,7 @@ void main() {
       await file.writeAsBytes(await pdf.save());
     });
     final saved = PdfBookTab(
-      book: PdfBook(title: 'ספר בדיקה', path: file.path),
+      book: book,
       pageNumber: 1,
       searchText: query,
     );
@@ -156,9 +186,8 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       if (document != null) await tester.runAsync(document.dispose);
     });
-    await settle(tester, 30);
+    await settle(tester, 30, advanceClock: lateFontFace == null);
     expect(tab.showLeftPane.value, initiallyOpen);
-    expect(tab.pinLeftPane.value, initiallyOpen);
     return tab;
   }
 
@@ -166,6 +195,89 @@ void main() {
     final dynamic screen = tester.state(find.byType(PdfBookScreen));
     return screen.textSearcher as PdfTextSearchSession;
   }
+
+  for (final initiallyOpen in [false, true]) {
+    testWidgets('רענון גופן שומר פוקוס ובחירה בלשונית (ניווט=$initiallyOpen)', (
+      tester,
+    ) async {
+      final peerFocus = FocusNode();
+      addTearDown(peerFocus.dispose);
+      final tab = await openRestored(
+        tester,
+        '',
+        initiallyOpen: initiallyOpen,
+        lateFontFace: 'OtzariaReaderLater${initiallyOpen ? 'Open' : 'Closed'}',
+        wrapScreen: (screen) => Row(
+          children: [
+            SizedBox(
+              width: 300,
+              child: Material(child: TextField(focusNode: peerFocus)),
+            ),
+            Expanded(child: screen),
+          ],
+        ),
+      );
+      final controller = tab.pdfViewerController;
+      final original = controller.document;
+      expect(original.pages.last.isLoaded, isFalse);
+      expect(tab.activeCommentators, ['מפרש שמור']);
+      tab.activeCommentators
+        ..clear()
+        ..add('מפרש נבחר');
+      peerFocus.requestFocus();
+      await tester.pump();
+      expect(peerFocus.hasFocus, isTrue);
+
+      await tester.runAsync(() async {
+        unawaited(original.loadPageMetadata(pageNumbers: [9]));
+      });
+      await settle(tester, 30);
+
+      expect(controller.document, isNot(same(original)));
+      expect(
+        [peerFocus.hasFocus, ...tab.activeCommentators],
+        [true, 'מפרש נבחר'],
+      );
+    });
+  }
+
+  testWidgets('בחירת הדגשה מתקדמת שורדת בנייה מחדש של אותו טאב', (
+    tester,
+  ) async {
+    final mount = ValueNotifier(0);
+    addTearDown(mount.dispose);
+    final tab = await openRestored(
+      tester,
+      '',
+      wrapScreen: (screen) => ValueListenableBuilder<int>(
+        valueListenable: mount,
+        builder: (_, value, _) => KeyedSubtree(
+          key: ValueKey(value),
+          child: screen,
+        ),
+      ),
+    );
+    final first = searcherOf(tester) as CenteredTextSearchSession;
+    first.startPageHighlights('page');
+    await settle(tester, 10);
+    final matches = first.pageHighlights(1)!;
+    expect(matches, hasLength(3));
+    final selected = first.goToPageHighlight(matches[1]);
+    await settle(tester, 6);
+    await selected;
+    expect(tab.pdfSearchPageHighlight!.start, matches[1].start);
+    mount.value++;
+    await settle(tester, 30);
+    final restored = searcherOf(tester) as CenteredTextSearchSession;
+    expect(restored, isNot(same(first)));
+    restored.startPageHighlights('page');
+    await settle(tester, 10);
+    expect(restored.pageHighlightAnchor!.start, matches[1].start);
+    final next = restored.navigatePageHighlight(forward: true);
+    await settle(tester, 6);
+    await next;
+    expect(tab.pdfSearchPageHighlight!.start, matches[2].start);
+  });
 
   testWidgets('טעינת סימניות אינה חוטפת פוקוס מחלונית שהופעלה בינתיים', (
     tester,

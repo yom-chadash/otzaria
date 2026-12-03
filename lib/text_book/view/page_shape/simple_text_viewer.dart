@@ -2,6 +2,7 @@ import 'package:otzaria/text_book/view/widgets/selection_gutter_painter.dart';
 import 'package:otzaria/models/book_source.dart';
 import 'package:otzaria/text_book/utils/reader_paragraph_copy.dart';
 import 'package:otzaria/text_book/utils/reader_menu_entries.dart';
+import 'package:otzaria/text_book/utils/text_mark_selection.dart';
 import 'package:otzaria/text_book/utils/reader_plugin_menu_entries.dart';
 import 'package:otzaria/book_common/utils/commentators_menu.dart';
 import 'package:otzaria/shortcuts/dynamic/dynamic_shortcut.dart';
@@ -10,12 +11,14 @@ import 'package:otzaria/text_display/view/copy_as_menu.dart';
 
 import 'dart:async';
 
-import 'package:flutter/gestures.dart' show kPrimaryMouseButton;
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, kPrimaryMouseButton;
 import 'package:flutter/cupertino.dart'
     show cupertinoTextSelectionHandleControls;
 import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, TargetPlatform, visibleForTesting;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show SelectedContent;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -46,6 +49,7 @@ import 'package:otzaria/navigation/bloc/navigation_bloc.dart';
 import 'package:otzaria/navigation/bloc/navigation_state.dart';
 import 'package:otzaria/core/focus_repository.dart';
 import 'package:otzaria/core/windowing/app_window_keys.dart';
+import 'package:otzaria/widgets/selection/pen_selection_gestures.dart';
 import 'package:otzaria/widgets/text/rtl_selection_shortcuts.dart';
 import 'package:otzaria/widgets/text/selection_copy_shortcuts.dart';
 import 'package:otzaria/widgets/misc/app_menu_exports.dart';
@@ -54,6 +58,8 @@ import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:otzaria/utils/ui/context_menu_utils.dart' show ContextMenuUtils;
 import 'package:otzaria/utils/text/global_search_helper.dart';
 import 'package:otzaria/core/messages/text_book_messages.dart';
+import 'package:otzaria/core/share/shared_selection.dart';
+import 'package:otzaria/core/windowing/device_chrome.dart';
 import 'package:otzaria/core/ui_snack.dart';
 import 'package:otzaria/personal_notes/personal_notes_system.dart';
 import 'package:otzaria/personal_notes/utils/note_collection_utils.dart';
@@ -73,11 +79,13 @@ import 'package:otzaria/text_book/view/text_correction_editor.dart'
 import 'package:otzaria/widgets/misc/direct_link_menu_entries.dart';
 import 'package:otzaria/widgets/misc/smooth_wheel_scroll.dart';
 import 'package:otzaria/widgets/misc/progressive_scrolling.dart';
+import 'package:otzaria/widgets/misc/keep_selection_focus_node.dart';
 import 'package:otzaria/widgets/misc/navigation_key_tracker.dart';
 import 'package:otzaria/text_book/view/selection/enhanced_gesture_detector.dart';
 import 'package:otzaria/text_book/view/selection/selection_persistence.dart';
 import 'package:otzaria/book_common/selection/selection_hit_test.dart';
 import 'package:otzaria/text_book/view/selection/selected_text_copy.dart';
+import 'package:otzaria/text_book/services/reader_selection_copy_service.dart';
 import 'package:otzaria/text_book/view/selection/selected_text_drag.dart';
 import 'package:otzaria/book_common/selection/selected_text_restore.dart';
 import 'package:otzaria/book_protection/models/book_protection.dart';
@@ -95,11 +103,14 @@ import 'package:otzaria/text_book/utils/note_inline_render.dart';
 import 'package:otzaria/text_book/utils/inline_notes_utils.dart'
     as inline_notes;
 import 'package:otzaria/book_common/utils/link_anchor_markers.dart';
+import 'package:otzaria/book_common/utils/link_anchor_regions.dart';
 import 'package:otzaria/text_book/utils/link_preview_utils.dart';
 import 'package:otzaria/text_book/utils/numbered_note_markers.dart';
 import 'package:otzaria/text_book/utils/reading_segments.dart';
 import 'package:otzaria/text_book/utils/inline_section_marks_loader.dart';
 import 'package:otzaria/text_book/utils/inline_section_markers.dart';
+import 'package:otzaria/text_book/utils/section_source_links.dart';
+import 'package:otzaria/data/book_identity.dart';
 import 'package:otzaria/data/data_providers/database_library_provider.dart'
     show InlineSectionMarks;
 import 'package:otzaria/data/data_providers/db_read_worker.dart';
@@ -358,8 +369,10 @@ int resolvePageShapeNavigationBaseIndex({
   return selectedIndex ?? 0;
 }
 
-/// סמן הבחירה מצויר בריפוד הימני של הרשימה, מחוץ לטקסט.
-const _readerListPadding = EdgeInsets.all(4);
+/// סמן הבחירה מצויר ב-[_markerGutter] הפנימיים של הריפוד הימני, מחוץ לטקסט;
+/// שאר הריפוד מרחיק את הטקסט מאזור הלחיצה של המסילה.
+const _markerGutter = 4.0;
+const _readerListPadding = EdgeInsets.symmetric(horizontal: 12, vertical: 4);
 
 /// תצוגת טקסט פשוטה - משמשת גם לטקסט המרכזי וגם למפרשים
 class SimpleTextViewer extends StatefulWidget {
@@ -564,6 +577,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
   Map<String, int> _anchorStyleCache = const {};
   late final AppWindowKeys _previewWindow;
   Timer? _previewHoverTimer;
+  final _personalNotesLineIndex = PersonalNotesLineIndex();
   List<PersonalNote> _commentaryNotes = const [];
   int _commentaryNotesLoadGeneration = 0;
 
@@ -602,6 +616,67 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
   // תת-התפריט "מפרשים נוספים על הדף" — רק בטקסט הראשי (ספר המפרש הנקרא).
   SiblingCommentariesController? _siblingController;
   final Object _selectionOwner = Object();
+  ReaderSelectionCopyRegistration? _copyRegistration;
+  int _copySelectionRevision = 0;
+  int _copyMatchingLineCount = 0;
+  int? _copyPointerId;
+  ReaderSelectionCopyDrag? _copyDrag;
+
+  void _registerSelectionCopy() {
+    _copyRegistration?.dispose();
+    final tab = widget.tab;
+    _copyRegistration = widget.isMainText && tab is TextBookTab
+        ? ReaderSelectionCopyRegistry.instance.register(
+            tab,
+            surface: ReaderSelectionCopySurface.pageShape,
+            capture: _captureSelectionCopy,
+          )
+        : null;
+  }
+
+  ReaderSelectionCopySnapshot? _captureSelectionCopy() {
+    if (!mounted || _disposed || !widget.isMainText) return null;
+    final bloc = context.read<TextBookBloc>();
+    final state = bloc.state;
+    final text = _savedSelectedText;
+    if (state is! TextBookLoaded ||
+        !state.showPageShapeView ||
+        text == null ||
+        text.trim().isEmpty) {
+      return null;
+    }
+    final revision = _copySelectionRevision;
+    final tab = widget.tab;
+    final settings = context.read<SettingsBloc>().state;
+    return ReaderSelectionCopySnapshot(
+      state: state,
+      settings: settings,
+      plainText: text,
+      lineStart: _selectionLineStart,
+      lineEnd: _selectionLineEnd,
+      source: _sourceSelection,
+      fontFamily: widget.fontFamily ?? settings.fontFamily,
+      fontSize: widget.fontSize,
+      maxMatchingLineCount: readerCopyMatchingLineCount(
+        maxMatchingLineCount: _copyMatchingLineCount,
+        revision: revision,
+        line: _selectionLineStart,
+        endLine: _selectionLineEnd,
+        startColumn: _selectionStartColumn,
+        length: text.length,
+        drag: _copyDrag,
+      ),
+      isCurrent: () =>
+          mounted &&
+          !_disposed &&
+          widget.isMainText &&
+          revision == _copySelectionRevision &&
+          identical(tab, widget.tab) &&
+          identical(state, bloc.state) &&
+          _savedSelectedText == text,
+    );
+  }
+
   final GlobalKey<SelectableRegionState> _selectionRegionKey = GlobalKey();
   late final FocusNode _selectionFocusNode;
 
@@ -689,6 +764,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     if (anchorLinks.isEmpty) return rawLine;
     return injectLinkAnchorMarkers(
       rawLine: rawLine,
+      sourceRawLine: note == null ? widget.content[lineIndex] : null,
       anchorLinks: anchorLinks,
       styleIndexByCommentator: _anchorStyles(state),
       lineIndex: lineIndex,
@@ -718,7 +794,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
 
   Future<void> _openAnchorTarget(Link link) {
     LinkPreviewOverlay.dismiss(window: _previewWindow);
-    return openLinkTarget(link, (tab) => widget.openBookCallback(tab));
+    return openLinkTarget(link, widget.openBookCallback);
   }
 
   /// ריחוף על סמן-מספר: ההתאמה בין הסמן להערה נעשית לפי תוכן ההערה, ולכן היא
@@ -761,10 +837,24 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     final state = context.read<TextBookBloc>().state;
     if (state is! TextBookLoaded) return false;
     final anchor = _anchorLinkFromUrl(url, state);
-    if (anchor == null) return false;
+    final link = _sectionSourceFromUrl(url, state) ?? anchor?.link;
+    if (link == null) return false;
     _cancelPendingPreview();
-    _openAnchorTarget(anchor.link);
+    _openAnchorTarget(link);
     return true;
+  }
+
+  Link? _sectionSourceFromUrl(String url, TextBookLoaded state) {
+    if (!widget.isMainText ||
+        state.book.versionTitle != null ||
+        !context.read<SettingsBloc>().state.enableHtmlLinks) {
+      return null;
+    }
+    return sectionSourceLinkFromUrl(
+      url,
+      (line) => declaredSectionSourceForLine(state.linksByLine[line + 1]),
+      sourceBookKey: BookIdentity.keyOf(state.book),
+    );
   }
 
   void _handlePreviewHover(String url, Offset globalPosition) {
@@ -785,7 +875,10 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
           anchor.index == _activeAnchorIndex) {
         return;
       }
-      final previewLink = anchor?.link ?? inlineLinkFromPreviewUrl(url);
+      final previewLink =
+          _sectionSourceFromUrl(url, currentState) ??
+          anchor?.link ??
+          inlineLinkFromPreviewUrl(url);
       if (previewLink != null) prefetchLinkPreview(previewLink);
     }
     _previewHoverTimer = Timer(AppTokens.hoverPreviewDelay, () {
@@ -822,10 +915,24 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
             _injectBodyAnchorMarkers(body, line, state, note: note),
       );
       if (note == null) return;
+      final reportFontSize = widget.fontSize;
+      late final reportTarget = bookNotePreviewReportTarget(
+        state.content,
+        url,
+        bookNotes: state.bookNotes,
+      );
       LinkPreviewOverlay.showContent(
         context,
         globalPosition: globalPosition,
         hoverMode: hoverMode,
+        additionalSelectionActions: (previewContext, selectedText) =>
+            ContextMenuUtils.bookNotePreviewReportActions(
+              context: previewContext,
+              book: state.book,
+              target: reportTarget,
+              selectedText: selectedText,
+              fontSize: reportFontSize,
+            ),
         contentBuilder: (_) => InlineBookNotePreviewContent(
           content: note,
           removeNikud: state.removeNikud,
@@ -862,7 +969,10 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     }
 
     final anchor = _anchorLinkFromUrl(url, state);
-    final link = anchor?.link ?? inlineLinkFromPreviewUrl(url);
+    final link =
+        _sectionSourceFromUrl(url, state) ??
+        anchor?.link ??
+        inlineLinkFromPreviewUrl(url);
     if (link == null) return;
     LinkPreviewOverlay.show(
       context,
@@ -1092,11 +1202,14 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
   @override
   void initState() {
     super.initState();
+    _registerSelectionCopy();
     _previewWindow = AppWindowKeys.of(context);
     _activeCommentarySlot = AppWindowKeys.of(context)._activeCommentary;
     _focus = FocusRepository.of(context);
     _configureScrollControllers();
-    _selectionFocusNode = FocusNode(debugLabel: 'SelectionAreaFocus');
+    _selectionFocusNode = KeepSelectionOnWindowBlurFocusNode(
+      debugLabel: 'SelectionAreaFocus',
+    );
     _resolvedKeyboardFocusNode;
     _navigationKeys = NavigationKeyTracker(
       hasNavigationFocus: () =>
@@ -1268,6 +1381,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
 
   @override
   void dispose() {
+    _copyRegistration?.dispose();
     PluginHighlightRevealService.instance.removeListener(
       _handlePluginHighlightReveal,
     );
@@ -1309,6 +1423,11 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
   @override
   void didUpdateWidget(covariant SimpleTextViewer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.tab, widget.tab) ||
+        oldWidget.isMainText != widget.isMainText) {
+      _copySelectionRevision++;
+      _registerSelectionCopy();
+    }
     if (oldWidget.selectionSyncController != widget.selectionSyncController) {
       oldWidget.selectionSyncController?.removeListener(
         _handleExternalSelectionChange,
@@ -1437,7 +1556,8 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
           categoryId: widget.reportBook?.categoryId,
         );
     if (!mounted || generation != _commentaryNotesLoadGeneration) return;
-    setState(() => _commentaryNotes = notes);
+    final snapshot = List<PersonalNote>.unmodifiable(notes);
+    setState(() => _commentaryNotes = snapshot);
   }
 
   void _handleNotesChanged(String bookId) {
@@ -1565,7 +1685,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
               : settingsState.commentatorsFontBold)
           ? FontWeight.bold
           : null,
-      lineHeight: settingsState.lineHeight,
+      lineHeight: settingsState.lineHeightForBook(state.lineHeight),
     );
   }
 
@@ -1576,11 +1696,43 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     return List<int>.generate(widget.content.length, (index) => index);
   }
 
+  /// בחירה ב-SelectableRegion: מהמצביע (עכבר, אצבע) וגם בסיום גרירת עט
+  /// ([PenSelectionGestures]), שאינה עוברת דרך האזור.
+  void _onSelectionRegionChanged(SelectedContent? selection) {
+    // לחיצה ימנית משמרת-בחירה פולטת אירוע בחירה ריקה רגעי;
+    // עיבודו היה מוחק את הטקסט השמור ושובר את Ctrl+C (issue #937).
+    if (selection != null &&
+        selection.plainText.trim().isEmpty &&
+        _isWithinSecondaryTapWindow) {
+      return;
+    }
+    if (selection != null && selection.plainText.trim().isNotEmpty) {
+      widget.selectionSyncController?.activate(
+        _selectionOwner,
+      );
+    } else {
+      widget.selectionSyncController?.clear(
+        _selectionOwner,
+      );
+    }
+    _handleSelectionChange(selection?.plainText);
+    _requestKeyboardFocus('selection-changed');
+    if (!widget.isMainText) {
+      if (selection != null && selection.plainText.isNotEmpty) {
+        _lastActiveCommentary = this;
+      } else if (selection == null && _lastActiveCommentary == this) {
+        // בחירה בוטלה לחלוטין — מנקים כדי לא לאפשר העתקה "רפאים"
+        _lastActiveCommentary = null;
+      }
+    }
+  }
+
   Future<void> _handleSelectionChange(String? plainText) async {
     // עדכון מעקב כיוון הגרירה (ל-RtlSelectionShortcuts).
     trackRtlSelection(plainText);
     // שינוי בחירה זמני בזמן priming — לא לעבד.
     if (rtlSelectionPriming) return;
+    _copySelectionRevision++;
     final persistedText = resolvePersistedSelectedText(
       previousSelectedText: _savedSelectedText,
       latestSelectedText: plainText,
@@ -1660,6 +1812,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
           : null,
     );
     final restoredText = restored.text;
+    _copyMatchingLineCount = restored.maxMatchingLineCount;
 
     final location = resolveSelectionLocation(
       restored: restored,
@@ -1833,11 +1986,30 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     }
   }
 
+  KeyEventResult _onContentKeyEvent(FocusNode _, KeyEvent event) {
+    _navigationKeys.release(event);
+    final isShiftPressed = HardwareKeyboard.instance.isShiftPressed;
+    if (!shouldHandlePageShapeNavigationKeyEvent(
+      event,
+      isShiftPressed: isShiftPressed,
+    )) {
+      return KeyEventResult.ignored;
+    }
+
+    final handled = widget.isMainText
+        ? _handleNavigationLogicalKey(
+            event,
+            isAltPressed: ShortcutHelper.isAltModifierPressed,
+            isShiftPressed: isShiftPressed,
+          )
+        : !widget.useInternalScroll && _scrollCommentaryByKey(event.logicalKey);
+    return handled ? KeyEventResult.handled : KeyEventResult.ignored;
+  }
+
   bool _handleNavigationLogicalKey(
     KeyEvent event, {
     required bool isAltPressed,
     bool isShiftPressed = false,
-    required String source,
   }) {
     if (!widget.isMainText) {
       return false;
@@ -1849,59 +2021,67 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     }
 
     final logicalKey = event.logicalKey;
-    final liveVisibleIndices = _visibleSourceLines();
-    final currentIndex = resolvePageShapeNavigationBaseIndex(
-      selectedIndex: state.selectedIndex,
-      liveVisibleIndices: liveVisibleIndices,
-      stateVisibleIndices: state.visibleIndices,
-    );
+    if (!widget.useInternalScroll) {
+      final liveVisibleIndices = _visibleSourceLines();
+      final currentIndex = resolvePageShapeNavigationBaseIndex(
+        selectedIndex: state.selectedIndex,
+        liveVisibleIndices: liveVisibleIndices,
+        stateVisibleIndices: state.visibleIndices,
+      );
 
-    if (logicalKey == LogicalKeyboardKey.arrowDown) {
-      final nextIndex = (currentIndex + 1).clamp(0, widget.content.length - 1);
-      if (nextIndex == currentIndex) {
+      if (logicalKey == LogicalKeyboardKey.arrowDown) {
+        final nextIndex = (currentIndex + 1).clamp(
+          0,
+          widget.content.length - 1,
+        );
+        if (nextIndex == currentIndex) {
+          return true;
+        }
+        context.read<TextBookBloc>().add(UpdateSelectedIndex(nextIndex));
+        unawaited(
+          _lines?.scrollToLine(
+            nextIndex,
+            duration: const Duration(milliseconds: 200),
+            alignment: 0.5,
+            rememberPosition: !_navigationKeys.isRepeat(event),
+          ),
+        );
+        _requestKeyboardFocusAfterFrame('navigation-arrow-down');
         return true;
       }
-      context.read<TextBookBloc>().add(UpdateSelectedIndex(nextIndex));
-      unawaited(
-        _lines?.scrollToLine(
-          nextIndex,
-          duration: const Duration(milliseconds: 200),
-          alignment: 0.5,
-          rememberPosition: !_navigationKeys.isRepeat(event),
-        ),
-      );
-      _requestKeyboardFocusAfterFrame('navigation-arrow-down');
-      return true;
-    }
 
-    if (logicalKey == LogicalKeyboardKey.arrowUp) {
-      final prevIndex = (currentIndex - 1).clamp(0, widget.content.length - 1);
-      if (prevIndex == currentIndex) {
+      if (logicalKey == LogicalKeyboardKey.arrowUp) {
+        final prevIndex = (currentIndex - 1).clamp(
+          0,
+          widget.content.length - 1,
+        );
+        if (prevIndex == currentIndex) {
+          return true;
+        }
+        context.read<TextBookBloc>().add(UpdateSelectedIndex(prevIndex));
+        unawaited(
+          _lines?.scrollToLine(
+            prevIndex,
+            duration: const Duration(milliseconds: 200),
+            alignment: 0.5,
+            rememberPosition: !_navigationKeys.isRepeat(event),
+          ),
+        );
+        _requestKeyboardFocusAfterFrame('navigation-arrow-up');
         return true;
       }
-      context.read<TextBookBloc>().add(UpdateSelectedIndex(prevIndex));
-      unawaited(
-        _lines?.scrollToLine(
-          prevIndex,
-          duration: const Duration(milliseconds: 200),
-          alignment: 0.5,
-          rememberPosition: !_navigationKeys.isRepeat(event),
-        ),
-      );
-      _requestKeyboardFocusAfterFrame('navigation-arrow-up');
-      return true;
-    }
 
-    if (logicalKey == LogicalKeyboardKey.pageDown) {
-      if (!_scrollPage(event, forward: true)) return false;
-      _requestKeyboardFocusAfterFrame('navigation-page-down');
-      return true;
-    }
+      if (logicalKey == LogicalKeyboardKey.pageDown) {
+        if (!_scrollPage(event, forward: true)) return false;
+        _requestKeyboardFocusAfterFrame('navigation-page-down');
+        return true;
+      }
 
-    if (logicalKey == LogicalKeyboardKey.pageUp) {
-      if (!_scrollPage(event, forward: false)) return false;
-      _requestKeyboardFocusAfterFrame('navigation-page-up');
-      return true;
+      if (logicalKey == LogicalKeyboardKey.pageUp) {
+        if (!_scrollPage(event, forward: false)) return false;
+        _requestKeyboardFocusAfterFrame('navigation-page-up');
+        return true;
+      }
     }
 
     if (logicalKey == LogicalKeyboardKey.home && !isAltPressed) {
@@ -1932,9 +2112,16 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     }
 
     if (logicalKey == LogicalKeyboardKey.space) {
-      final visibleSourceIndices = _visibleSourceLines();
-      final pageSize = visibleSourceIndices.isNotEmpty
-          ? visibleSourceIndices.length
+      final liveVisibleIndices = _visibleSourceLines();
+      final currentIndex = resolvePageShapeNavigationBaseIndex(
+        selectedIndex: state.selectedIndex,
+        liveVisibleIndices: liveVisibleIndices,
+        stateVisibleIndices: liveVisibleIndices.isEmpty
+            ? state.visibleIndices
+            : const [],
+      );
+      final pageSize = liveVisibleIndices.isNotEmpty
+          ? liveVisibleIndices.length
           : 10;
       final delta = isShiftPressed ? -pageSize : pageSize;
       final targetIndex = (currentIndex + delta).clamp(
@@ -1987,17 +2174,60 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
       commentatorItems = _buildCommentatorSwitchMenu(state);
     }
 
-    List<Link> currentLineLinks() => paragraphReferenceLinks(
-      linksByLine: state.linksByLine,
-      paragraphIndex: index,
+    final sourceController = widget.isMainText ? _siblingController : null;
+    final sourceLink = sourceController?.sourceLinkForLine(
+      state.linksByLine,
+      index + 1,
       queriedLinks: _paragraphCommentatorsCache.referenceLinks(
         state.book,
         index,
       ),
     );
+    Link? displayedSourceLink;
+    final sourceEntry = sourceController?.buildSourceEntry(
+      sourceLink: sourceLink,
+      pendingLinks: sourceLink == null
+          ? _paragraphCommentatorsCache.pendingReferenceLinks(
+              state.book,
+              index,
+            )
+          : null,
+      displayProfile: state.commentaryDisplayProfile,
+      maxFontSize: widget.fontSize,
+      onNavigate: (link) =>
+          openLinkTarget(link, (tab) => widget.openBookCallback(tab)),
+      onSourceResolved: (link) => displayedSourceLink = link,
+    );
+
+    List<Link> currentLineLinks({
+      TextBookLoaded? sectionState,
+      LinkAnchorSelection? selection,
+    }) => paragraphReferenceLinks(
+      linksByLine: state.linksByLine,
+      paragraphIndex: index,
+      sectionState: sectionState,
+      selection: selection,
+      queriedLinks: _paragraphCommentatorsCache.referenceLinks(
+        state.book,
+        index,
+      ),
+    );
+    final source = SourceSelection.resolve(
+      _sourceSelection,
+      capturedText,
+      _selectionStartColumn,
+    );
+    final linkSelection =
+        _selectionLineStart == index && _selectionLineEnd == index
+        ? linkAnchorSelection(index, source.text, source.column)
+        : null;
     List<AppContextMenuEntry> buildLinksItems() =>
         buildParagraphLinksMenuChildren(
-          links: currentLineLinks(),
+          links: currentLineLinks(
+            sectionState: widget.isMainText ? state : null,
+            selection: linkSelection,
+          ),
+          displayedSourceLink: displayedSourceLink,
           isLoading: _paragraphCommentatorsCache.isLoading(state.book, index),
           removeNikud: state.commentaryRemoveNikud,
           removePunctuation: state.commentaryRemovePunctuation,
@@ -2021,12 +2251,15 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
         _paragraphCommentatorsCache.isLoading(state.book, index);
 
     final entries = <AppContextMenuEntry>[];
-    final source = SourceSelection.resolve(
-      _sourceSelection,
-      capturedText,
-      _selectionStartColumn,
-    );
     final sourceText = source.text;
+
+    // נקבע עכשיו, כמו בהעתקה: עד הלחיצה הבחירה כבר עשויה להתאפס. שורות מקור
+    // באותה פסקה ממוזגת מופרדות ברווח, ולכן הספירה לפי הטקסט לבדו חסרה.
+    final shareSegmentCount = selectionSegmentCount(
+      start: _selectionLineStart,
+      end: _selectionLineEnd,
+      text: capturedText ?? '',
+    );
 
     if (widget.isMainText) {
       final menuSelection = ReaderMenuSelection(
@@ -2045,9 +2278,29 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
           paragraphIndex: index,
           selectedText: capturedText,
           sourceSelectedText: sourceText,
+          markSelection: buildReaderTextMarkSelection(
+            state: state,
+            lines: widget.content,
+            paragraphIndex: index,
+            selectedText: sourceText,
+            lineStart: _selectionLineStart,
+            lineEnd: _selectionLineEnd,
+            startColumn: source.column,
+            settings: _selectionRenderSettings(
+              state: state,
+              settingsState: menuContext.read<SettingsBloc>().state,
+            ),
+          ),
           protection: state.protection,
           onCopy: () => _copyFormattedText(capturedText),
           onAddNote: () => _createNoteForCurrentLine(index, capturedText),
+          onShare: DeviceChrome.isMobile
+              ? () => shareSelectedText(
+                  capturedText ?? '',
+                  protection: state.protection,
+                  segmentCount: shareSegmentCount,
+                )
+              : null,
         ),
       );
       entries.add(_copyAsEntry(state, capturedText));
@@ -2080,14 +2333,42 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
         lineStart: _selectionLineStart,
         lineEnd: _selectionLineEnd,
       );
+      // אותה שורת אייקונים ואותו סדר כמו במפרשים בתצוגה הרגילה
+      // (ContextMenuUtils.buildCommentaryContextMenu): חיפוש, העתקה, הערה, קישור.
+      // הקישור לפי book_id של המפרש בלבד; categoryId היה פותח ספר אחר.
+      final commentaryBookId = widget.reportBook?.id;
       entries.add(
         AppContextMenuEntry.iconRow([
           buildSearchAllBooksIconAction(
             selection: menuSelection,
             onTap: () => openGlobalSearch(menuContext, menuSelection.cleaned),
           ),
+          AppContextMenuIconAction(
+            label: 'העתקה',
+            icon: FluentIcons.copy_24_regular,
+            enabled: capturedText != null && capturedText.trim().isNotEmpty,
+            onTap: () => _copyFormattedText(capturedText),
+          ),
+          AppContextMenuIconAction(
+            label: 'הערה',
+            icon: FluentIcons.note_add_24_regular,
+            onTap: () => _createNoteForCurrentLine(index, capturedText),
+          ),
+          if (commentaryBookId != null)
+            AppContextMenuIconAction(
+              label: 'קישור',
+              icon: OtzariaIcons.link_24_regular,
+              submenuBuilder: () => buildDirectLinkSubmenuActions(
+                bookId: commentaryBookId,
+                source: widget.reportBook?.source ?? BookSource.official,
+                index: index,
+                selectedText: sourceText,
+                protection: () => _textProtection(state),
+              ),
+            ),
         ]),
       );
+      entries.add(_copyAsEntry(state, capturedText));
     }
 
     if (commentatorItems.isNotEmpty) {
@@ -2121,12 +2402,8 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
       entries.addAll(_buildTargetLineEntries(state, index));
     }
 
-    if (widget.isMainText && _siblingController != null) {
-      final sourceLink = _siblingController!.sourceLinkForLine(
-        state.linksByLine,
-        index + 1,
-      );
-      final siblingEntry = _siblingController!.buildEntry(
+    if (sourceController != null) {
+      final siblingEntry = sourceController.buildEntry(
         lineIndex: index,
         sourceLink: sourceLink,
         removeNikud: state.commentaryRemoveNikud,
@@ -2134,7 +2411,13 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
         maxFontSize: widget.fontSize,
         onNavigate: (link) =>
             openLinkTarget(link, (tab) => widget.openBookCallback(tab)),
+        onOpenAll: (link, commentators) => openLinkTarget(
+          link,
+          (tab) => widget.openBookCallback(tab),
+          commentators: [state.book.title, ...commentators],
+        ),
       );
+      if (sourceEntry != null) entries.add(sourceEntry);
       if (siblingEntry != null) entries.add(siblingEntry);
     }
 
@@ -2156,14 +2439,8 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
           icon: FluentIcons.bookmark_add_24_regular,
           onTap: () => addTextSectionBookmark(context, state, index),
         ),
-      // בטקסט ראשי "הוסף הערה" ו"העתק" קיימים כאייקונים למעלה; במפרשים
-      // (ללא שורת אייקונים) הם נשארים כאן ברשימה.
-      if (!widget.isMainText && !widget.isBookNotesColumn)
-        AppContextMenuEntry(
-          label: 'הוסף הערה אישית ',
-          icon: FluentIcons.note_add_24_regular,
-          onTap: () => _createNoteForCurrentLine(index, capturedText),
-        ),
+      // "הוסף הערה" ו"העתק" מוצגים כאייקונים בשורה העליונה (בטקסט הראשי
+      // ובמפרשים); רק בעמודת ההערות, שאין בה שורת אייקונים, "העתק" נשאר כאן.
       if (reportTargetBook.isOfficialLibraryBook)
         AppContextMenuEntry(
           label: 'דווח על טעות בספר',
@@ -2171,7 +2448,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
           onTap: () => _openErrorReportDialog(capturedText ?? ''),
         ),
       const AppContextMenuEntry.divider(),
-      if (!widget.isMainText) ...[
+      if (widget.isBookNotesColumn) ...[
         AppContextMenuEntry(
           label: 'העתק',
           icon: FluentIcons.copy_24_regular,
@@ -2188,8 +2465,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
       ),
     ]);
 
-    // העתק קישור ישיר — בטקסט ראשי מוצג כאייקון בשורה העליונה; במפרשים
-    // (ללא שורת אייקונים) נשאר כתת-תפריט ברשימה לפי book_id של widget.reportBook.
+    // העתק קישור ישיר מוצג כאייקון "קישור" בשורה העליונה, בטקסט הראשי ובמפרשים.
     if (widget.isMainText) {
       entries.addAll(
         buildReaderPluginMenuEntries(
@@ -2223,20 +2499,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
         ),
       );
     } else {
-      // רק book_id של המפרש; categoryId אינו תחליף — הוא היה פותח ספר אחר.
-      final commentaryBookId = widget.reportBook?.id;
-      if (commentaryBookId != null) {
-        entries.add(const AppContextMenuEntry.divider());
-        entries.add(
-          buildCopyDirectLinkEntry(
-            bookId: commentaryBookId,
-            source: widget.reportBook?.source ?? BookSource.official,
-            index: index,
-            selectedText: capturedText,
-            protection: () => _textProtection(state),
-          ),
-        );
-      }
+      // העתק קישור ישיר במפרשים מוצג כאייקון "קישור" בשורה העליונה.
       entries.addAll(
         _commentaryPluginEntries(state, index, sourceText, menuContext),
       );
@@ -2544,6 +2807,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
       bookId: personalNotesBookKey(state.book),
       categoryId: state.book.categoryId,
       lineNumber: lineIndex + 1,
+      visibleLineIndices: state.visibleIndices,
     );
     if (widget.onOpenSidebarTab != null) {
       widget.onOpenSidebarTab!(kNotesTabIndex);
@@ -2829,35 +3093,44 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     try {
       final textBookState = context.read<TextBookBloc>().state;
       if (textBookState is! TextBookLoaded) return;
+      final selectedIndex = _savedSelectedIndex;
+      final lineStart = _selectionLineStart;
+      final lineEnd = _selectionLineEnd;
+      final sourceWidget = widget;
+      final source = _sourceSelection;
+      final headerIndex = _sourceIndex(selectedIndex);
+      final copyTarget = _textTarget;
       final protection = await _textProtection(textBookState);
       if (!mounted) return;
       final settingsState = context.read<SettingsBloc>().state;
 
       await copySelectedTextForBook(
         plainText: plainText,
-        selectedIndex: _savedSelectedIndex,
-        sourceContent: widget.content,
+        selectedIndex: selectedIndex,
+        selectionLineStart: lineStart,
+        selectionLineEnd: lineEnd,
+        sourceContent: sourceWidget.content,
         textBookState: textBookState,
         protection: protection,
         segmentCount: selectionSegmentCount(
-          start: _selectionLineStart,
-          end: _selectionLineEnd,
+          start: lineStart,
+          end: lineEnd,
           text: plainText,
         ),
         settingsState: settingsState,
-        fontFamily: widget.fontFamily ?? settingsState.fontFamily,
-        fontSize: widget.fontSize,
-        headerBookOverride: widget.reportBook,
-        headerIndexOverride: _sourceIndex(_savedSelectedIndex),
-        headerContentOverride: widget.isBookNotesColumn
+        fontFamily: sourceWidget.fontFamily ?? settingsState.fontFamily,
+        fontSize: sourceWidget.fontSize,
+        headerBookOverride: sourceWidget.reportBook,
+        headerIndexOverride: headerIndex,
+        headerContentOverride: sourceWidget.isBookNotesColumn
             ? textBookState.content
-            : widget.reportBook != null
-            ? widget.content
+            : sourceWidget.reportBook != null
+            ? sourceWidget.content
             : null,
         removeNikud: removeNikud,
         copyProfile: profile,
-        copyTarget: _textTarget,
-        source: _sourceSelection,
+        copyTarget: copyTarget,
+        source: source,
         plainTextOnly: plainTextOnly,
       );
     } catch (e) {
@@ -2868,21 +3141,21 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
   }
 
   /// Prepares native drag content under the same protection as regular copy.
-  SelectedTextDragPreparation? _captureSelectedTextDrag(
-    String capturedText,
-  ) {
+  SelectedTextDragPreparation? _captureSelectedTextDrag(String capturedText) {
     if (capturedText.trim().isEmpty) return null;
     final state = context.read<TextBookBloc>().state;
     if (state is! TextBookLoaded) return null;
     final sourceWidget = widget;
     final settings = context.read<SettingsBloc>().state;
     final selectedIndex = _savedSelectedIndex;
+    final lineStart = _selectionLineStart;
+    final lineEnd = _selectionLineEnd;
     final source = _sourceSelection;
     final copyTarget = _textTarget;
     final headerIndex = _sourceIndex(selectedIndex);
     final segmentCount = selectionSegmentCount(
-      start: _selectionLineStart,
-      end: _selectionLineEnd,
+      start: lineStart,
+      end: lineEnd,
       text: capturedText,
     );
     return () async {
@@ -2894,6 +3167,8 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
       final content = await buildSelectedTextCopy(
         plainText: capturedText,
         selectedIndex: selectedIndex,
+        selectionLineStart: lineStart,
+        selectionLineEnd: lineEnd,
         sourceContent: sourceWidget.content,
         textBookState: state,
         settingsState: settings,
@@ -2930,7 +3205,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
               border: Border(
                 bottom: BorderSide(
                   color: Theme.of(context).dividerColor,
-                  width: 0.5,
+                  width: AppTokens.borderHairline,
                 ),
               ),
             ),
@@ -2965,7 +3240,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
                     (previous.bookId != current.bookId ||
                         previous.locatedNotes != current.locatedNotes),
                 builder: (context, notesState) {
-                  final noteMap = indexPersonalNotesByLine(
+                  final noteMap = _personalNotesLineIndex.forSnapshot(
                     widget.isMainText
                         ? (notesState.bookId == personalNotesBookKey(state.book)
                               ? notesState.locatedNotes
@@ -2995,129 +3270,87 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
                         // ביטול תפריט ברירת המחדל של Flutter - נשתמש רק ב-ContextMenuRegion
                         contextMenuBuilder: (context, selectableRegionState) =>
                             const SizedBox.shrink(),
-                        onSelectionChanged: (selection) {
-                          // לחיצה ימנית משמרת-בחירה פולטת אירוע בחירה ריקה רגעי;
-                          // עיבודו היה מוחק את הטקסט השמור ושובר את Ctrl+C (issue #937).
-                          if (selection != null &&
-                              selection.plainText.trim().isEmpty &&
-                              _isWithinSecondaryTapWindow) {
-                            return;
-                          }
-                          if (selection != null &&
-                              selection.plainText.trim().isNotEmpty) {
-                            widget.selectionSyncController?.activate(
-                              _selectionOwner,
-                            );
-                          } else {
-                            widget.selectionSyncController?.clear(
-                              _selectionOwner,
-                            );
-                          }
-                          _handleSelectionChange(selection?.plainText);
-                          _requestKeyboardFocus('selection-changed');
-                          if (!widget.isMainText) {
-                            if (selection != null &&
-                                selection.plainText.isNotEmpty) {
-                              _lastActiveCommentary = this;
-                            } else if (selection == null &&
-                                _lastActiveCommentary == this) {
-                              // בחירה בוטלה לחלוטין — מנקים כדי לא לאפשר העתקה "רפאים"
-                              _lastActiveCommentary = null;
-                            }
-                          }
-                        },
-                        child: Actions(
-                          actions: {
-                            _CopyTextIntent: CallbackAction<_CopyTextIntent>(
-                              onInvoke: (_) {
-                                _copyFormattedText();
-                                return null;
-                              },
-                            ),
-                            CopySelectionTextIntent: FormattedCopyAction(
-                              _copyFormattedText,
-                            ),
-                          },
-                          child: Shortcuts(
-                            shortcuts: {
-                              LogicalKeySet(
-                                LogicalKeyboardKey.control,
-                                LogicalKeyboardKey.keyC,
-                              ): const _CopyTextIntent(),
-                              LogicalKeySet(
-                                LogicalKeyboardKey.meta,
-                                LogicalKeyboardKey.keyC,
-                              ): const _CopyTextIntent(),
+                        onSelectionChanged: _onSelectionRegionChanged,
+                        child: PenSelectionGestures(
+                          onSelectionChanged: _onSelectionRegionChanged,
+                          child: Actions(
+                            actions: {
+                              _CopyTextIntent: CallbackAction<_CopyTextIntent>(
+                                onInvoke: (_) {
+                                  _copyFormattedText();
+                                  return null;
+                                },
+                              ),
+                              CopySelectionTextIntent: FormattedCopyAction(
+                                _copyFormattedText,
+                              ),
                             },
-                            child: Focus(
-                              focusNode: _resolvedKeyboardFocusNode,
-                              autofocus:
-                                  widget.isMainText && _isTabInForeground(),
-                              onFocusChange: (hasFocus) {
-                                if (!hasFocus) {
-                                  _ensureKeyboardFocusAfterLoss(
-                                    'focus-widget-lost',
-                                  );
-                                }
-                              },
-                              onKeyEvent: (_, event) {
-                                _navigationKeys.release(event);
-                                if (!shouldHandlePageShapeNavigationKeyEvent(
-                                  event,
-                                  isShiftPressed:
-                                      HardwareKeyboard.instance.isShiftPressed,
-                                )) {
-                                  return KeyEventResult.ignored;
-                                }
-
-                                final handled = widget.isMainText
-                                    ? _handleNavigationLogicalKey(
-                                        event,
-                                        isAltPressed:
-                                            ShortcutHelper.isAltModifierPressed,
-                                        isShiftPressed: HardwareKeyboard
-                                            .instance
-                                            .isShiftPressed,
-                                        source: 'content-focus',
-                                      )
-                                    : _scrollCommentaryByKey(event.logicalKey);
-                                return handled
-                                    ? KeyEventResult.handled
-                                    : KeyEventResult.ignored;
+                            child: Shortcuts(
+                              shortcuts: {
+                                LogicalKeySet(
+                                  LogicalKeyboardKey.control,
+                                  LogicalKeyboardKey.keyC,
+                                ): const _CopyTextIntent(),
+                                LogicalKeySet(
+                                  LogicalKeyboardKey.meta,
+                                  LogicalKeyboardKey.keyC,
+                                ): const _CopyTextIntent(),
                               },
                               child: widget.useInternalScroll
-                                  ? ScrollablePositionedListScrollbar(
+                                  ? ProgressiveScroll(
+                                      focusNode: _resolvedKeyboardFocusNode,
                                       scrollController: _scrollController,
-                                      onNavigationStart:
-                                          _lines?.beginUserNavigation,
-                                      itemCount: itemCount,
-                                      labelForIndex: widget.labelForIndex,
-                                      child: SmoothWheelScroll(
-                                        child: _trackUserScroll(
-                                          _buildInternalList(
-                                            state,
-                                            noteMap,
-                                            segments,
-                                            continuous,
+                                      onNavigationStart: widget.isMainText
+                                          ? _lines?.beginUserNavigation
+                                          : null,
+                                      onKeyEvent: _onContentKeyEvent,
+                                      child: ScrollablePositionedListScrollbar(
+                                        scrollController: _scrollController,
+                                        onNavigationStart:
+                                            _lines?.beginUserNavigation,
+                                        itemCount: itemCount,
+                                        labelForIndex: widget.labelForIndex,
+                                        child: SmoothWheelScroll(
+                                          child: _trackUserScroll(
+                                            _buildInternalList(
+                                              state,
+                                              noteMap,
+                                              segments,
+                                              continuous,
+                                            ),
                                           ),
                                         ),
                                       ),
                                     )
-                                  : ListView.builder(
-                                      shrinkWrap: true,
-                                      physics:
-                                          const NeverScrollableScrollPhysics(),
-                                      itemCount: itemCount,
-                                      padding: const EdgeInsets.all(4),
-                                      itemBuilder: (context, index) =>
-                                          _buildLineItem(
-                                            context,
-                                            index,
-                                            state,
-                                            noteMap,
-                                            segments,
-                                            continuous,
-                                          ),
+                                  : Focus(
+                                      focusNode: _resolvedKeyboardFocusNode,
+                                      autofocus:
+                                          widget.isMainText &&
+                                          _isTabInForeground(),
+                                      onFocusChange: (hasFocus) {
+                                        if (!hasFocus) {
+                                          _ensureKeyboardFocusAfterLoss(
+                                            'focus-widget-lost',
+                                          );
+                                        }
+                                      },
+                                      onKeyEvent: _onContentKeyEvent,
+                                      child: ListView.builder(
+                                        shrinkWrap: true,
+                                        physics:
+                                            const NeverScrollableScrollPhysics(),
+                                        itemCount: itemCount,
+                                        padding: const EdgeInsets.all(4),
+                                        itemBuilder: (context, index) =>
+                                            _buildLineItem(
+                                              context,
+                                              index,
+                                              state,
+                                              noteMap,
+                                              segments,
+                                              continuous,
+                                            ),
+                                      ),
                                     ),
                             ),
                           ),
@@ -3141,7 +3374,12 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     bool continuous,
   ) {
     final currentAnchor = _lines?.captureAnchor();
-    final anchor = currentAnchor ?? _initialAnchor;
+    final tab = widget.tab;
+    final anchor =
+        currentAnchor ??
+        (widget.isMainText && tab is TextBookTab && tab.markerReference != null
+            ? tab.openingReadingAnchor(state)
+            : _initialAnchor);
     TargetRectResolver? initialResolver;
     if (segments != null &&
         anchor != null &&
@@ -3214,7 +3452,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
             family,
             weight ?? FontWeight.normal,
           ),
-          lineHeight: settings.lineHeight,
+          lineHeight: settings.lineHeightForBook(state.lineHeight),
           textWidth: (width) => width > 8 ? width - 8 : width,
           crossAxisPadding: _readerListPadding.horizontal,
           builder: buildList,
@@ -3267,10 +3505,12 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
         segment != null &&
         !segment.isHeader &&
         segment.sourceLineIndices.length > 1;
-    if (isMultiLine && !segment.isLoaded) {
+    // גם שורה בודדת: בגובה אפס, קפיצה לאזור שלא נטען בונה אלפי שורות בפריים.
+    if (segment != null && !segment.isLoaded) {
       return UnloadedParagraphPlaceholder(
         lineCount: segment.sourceLineIndices.length,
         fontSize: widget.fontSize,
+        lineHeight: state.lineHeight,
       );
     }
     final itemLines = segment?.sourceLineIndices ?? [primaryLineIndex];
@@ -3410,9 +3650,8 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
                     book: TextBook(title: widget.bookTitle!),
                     index: primaryLineIndex,
                     openLeftPane:
-                        (Settings.getValue<bool>('key-pin-sidebar') ?? false) ||
                         (Settings.getValue<bool>('key-default-sidebar-open') ??
-                            false),
+                        false),
                   ),
                 );
               }
@@ -3420,6 +3659,12 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
         child: Listener(
           onPointerDown: (event) {
             if (event.buttons != kPrimaryMouseButton) return;
+            _copyDrag = null;
+            _copyPointerId =
+                event.kind == PointerDeviceKind.mouse &&
+                    !HardwareKeyboard.instance.isShiftPressed
+                ? event.pointer
+                : null;
             _focusKeyboardAfterPointerDown();
             final hit = hitAt(itemContext, event.position);
             final root = context.findRenderObject();
@@ -3439,6 +3684,30 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
                   _selectionPointerColumn! +
                   _selectionBlockPrefixLength(primaryLineIndex, state);
             }
+          },
+          onPointerUp: (event) {
+            if (_copyPointerId != event.pointer) return;
+            _copyPointerId = null;
+            if (!widget.isMainText ||
+                state.protection.allowsCopyOf(_copyMatchingLineCount)) {
+              return;
+            }
+            final root = itemContext.findRenderObject();
+            final hit = root == null
+                ? null
+                : readerLineAt(root, event.position);
+            if (hit == null || hit.lineIndex != _selectionPointerLineIndex) {
+              return;
+            }
+            _copyDrag = (
+              revision: _copySelectionRevision,
+              line: hit.lineIndex,
+              fromColumn: _selectionPointerColumn,
+              toColumn: hit.column == null
+                  ? null
+                  : hit.column! +
+                        _selectionBlockPrefixLength(primaryLineIndex, state),
+            );
           },
           child: AppContextMenuRegion(
             // שמירת האינדקס דרך ה-Listener של AppContextMenuRegion (מחוסן מהזירה),
@@ -3509,14 +3778,14 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
                 ? ReaderLineGutter(
                     color: markerColor,
                     selectedLines: selectedLines,
-                    gutter: _readerListPadding.right,
+                    gutter: _markerGutter,
                     child: gutterChild,
                   )
                 : CustomPaint(
                     foregroundPainter: isSelected
                         ? SelectionGutterPainter(
                             markerColor,
-                            gutter: _readerListPadding.right,
+                            gutter: _markerGutter,
                           )
                         : null,
                     child: gutterChild,
@@ -3588,7 +3857,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
             fontSize: widget.fontSize,
             fontFamily: widget.fontFamily ?? settingsState.fontFamily,
             fontWeight: settingsState.fontBold ? FontWeight.bold : null,
-            lineHeight: settingsState.lineHeight,
+            lineHeight: settingsState.lineHeightForBook(state.lineHeight),
           ),
         ),
       );
@@ -3610,7 +3879,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
             : settingsState.commentatorsFontBold)
         ? FontWeight.bold
         : null,
-    lineHeight: settingsState.lineHeight,
+    lineHeight: settingsState.lineHeightForBook(state.lineHeight),
     sectionHeadings: _sectionHeadingsByLine,
     isRelated: widget.isMainText
         ? null
@@ -3654,7 +3923,18 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
         state,
       );
       // סמן חלוקה (אות/סעיף) — תוכן גלוי, אחרי סמני העוגן.
-      data = prependSectionMarker(data, _sectionMarkersByLine[lineIndex]);
+      data = decorateSectionSource(
+        html: data,
+        lines: widget.content,
+        lineIndex: lineIndex,
+        marker: _sectionMarkersByLine[lineIndex],
+        sourceBookKey: BookIdentity.keyOf(state.book),
+        isLineLoaded: state.isContentLineLoaded,
+        sourceAt: (line) =>
+            settingsState.enableHtmlLinks && state.book.versionTitle == null
+            ? declaredSectionSourceForLine(state.linksByLine[line + 1])
+            : null,
+      );
     } else if (widget.anchorLinksByLine != null) {
       data = _injectOwnAnchorMarkers(data, lineIndex, state);
     }

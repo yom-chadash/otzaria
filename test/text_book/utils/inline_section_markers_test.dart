@@ -37,6 +37,27 @@ void main() {
     });
   });
 
+  group('lineOpensWithSeifLetter', () {
+    test('אות זהה בראש השורה, גם אחרי תגיות', () {
+      expect(lineOpensWithSeifLetter('(ג) <b>יתעלף.</b>', 'סעיף ג'), isTrue);
+      expect(lineOpensWithSeifLetter(' <b>(יג)</b> טקסט', 'סעיף יג'), isTrue);
+    });
+
+    test('אות שונה, אות באמצע השורה או שורה בלי אות', () {
+      expect(lineOpensWithSeifLetter('(ה) טקסט', 'סעיף ג'), isFalse);
+      expect(lineOpensWithSeifLetter('טקסט (ג) טקסט', 'סעיף ג'), isFalse);
+      expect(
+        lineOpensWithSeifLetter('<b>ובו סעיף אחד:</b>', 'סעיף א'),
+        isFalse,
+      );
+      expect(lineOpensWithSeifLetter(null, 'סעיף א'), isFalse);
+    });
+
+    test('תווית שאינה סעיף (אות מדרש) אינה מושמטת', () {
+      expect(lineOpensWithSeifLetter('(א) טקסט', 'א'), isFalse);
+    });
+  });
+
   group('sectionHeadingsHtml', () {
     test('כל כותרת נכנסת כבלוק h3 עם מחלקת העיצוב, לפי הסדר', () {
       expect(
@@ -162,6 +183,30 @@ void main() {
       expect(headings, isEmpty);
       expect(read, [10]);
     });
+
+    const yachinLines = ['<h2>פרק א</h2>', '<h3>אות א</h3>', 'תוכן הפירוש'];
+    String? yachinLineAt(int i) =>
+        i >= 0 && i < yachinLines.length ? yachinLines[i] : null;
+
+    test('כותרת בת אינה עולה מעל שורת ההורה (תפארת ישראל, issue #5791)', () {
+      final headings = buildSectionHeadings([
+        (lineIndex: 0, label: 'פרק א'),
+        (lineIndex: 2, label: 'משנה א'),
+      ], yachinLineAt);
+      // מוזרקת לפני שורה 1: פרק א ← משנה א ← אות א ← תוכן.
+      expect(headings, {
+        1: ['משנה א'],
+      });
+    });
+
+    test('בלי רשומה מעוגנת מעליה — עולה מעל רצף הכותרות', () {
+      final headings = buildSectionHeadings([
+        (lineIndex: 2, label: 'משנה א'),
+      ], yachinLineAt);
+      expect(headings, {
+        0: ['משנה א'],
+      });
+    });
   });
 
   group('parashaHeadingLabel', () {
@@ -187,6 +232,46 @@ void main() {
       expect(
         isSectionHeadingVisible(label, ['<b>בראשית.</b> אמר רבי יצחק']),
         isFalse,
+      );
+    });
+  });
+
+  group('monthlyCycleHeadingLabel (issue #2720)', () {
+    test('כותרת ספריא בעברית מקבלת "לחודש"', () {
+      expect(monthlyCycleHeadingLabel('יום ד׳'), 'יום ד׳ לחודש');
+      expect(monthlyCycleHeadingLabel("יום ד'"), 'יום ד׳ לחודש');
+      expect(monthlyCycleHeadingLabel('יום י"א'), 'יום י״א לחודש');
+      expect(monthlyCycleHeadingLabel('יום כ״ו לחודש'), 'יום כ״ו לחודש');
+    });
+
+    test('כותרת באנגלית או מספר בלבד מוצגת בעברית', () {
+      expect(monthlyCycleHeadingLabel('Day 4'), 'יום ד׳ לחודש');
+      expect(monthlyCycleHeadingLabel('Day 15'), 'יום ט״ו לחודש');
+      expect(monthlyCycleHeadingLabel('30'), 'יום ל׳ לחודש');
+      expect(monthlyCycleHeadingLabel('ל'), 'יום ל׳ לחודש');
+    });
+
+    test('כותרת שאינה יום בחודש נשארת כמות שהיא', () {
+      expect(monthlyCycleHeadingLabel('Day 31'), 'Day 31');
+      final largeLabel = 'Day ${'9' * 30}';
+      expect(monthlyCycleHeadingLabel(largeLabel), largeLabel);
+      expect(monthlyCycleHeadingLabel(' ספר ראשון '), 'ספר ראשון');
+    });
+  });
+
+  group('injectsSectionHeadings', () {
+    test('ספרים וימים מוזרקים רק בתהילים', () {
+      expect(injectsSectionHeadings('Topic'), isTrue);
+      expect(injectsSectionHeadings('Parasha'), isTrue);
+      expect(injectsSectionHeadings(kMonthlyCycleStructureKey), isTrue);
+      expect(kMonthlyCycleStructureKey, '30 Day Cycle');
+      expect(injectsSectionHeadings('Simanim'), isFalse);
+      expect(injectsSectionHeadings('Book'), isFalse);
+      expect(injectsSectionHeadings('7 Day Cycle'), isFalse);
+      expect(injectsSectionHeadings('Book', bookTitle: 'תהלים'), isTrue);
+      expect(
+        injectsSectionHeadings('7 Day Cycle', bookTitle: 'תהילים'),
+        isTrue,
       );
     });
   });

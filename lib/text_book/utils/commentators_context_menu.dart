@@ -1,7 +1,8 @@
 import 'dart:async';
 
+import 'package:otzaria/book_common/utils/link_anchor_regions.dart';
+import 'package:otzaria/text_book/bloc/text_book_state.dart';
 import 'package:otzaria/text_book/models/book_notes.dart';
-import 'package:otzaria/models/book_source.dart';
 import 'package:otzaria/models/books.dart';
 import 'package:otzaria/models/link_types.dart';
 import 'package:otzaria/models/links.dart';
@@ -22,7 +23,7 @@ const String kParagraphCommentatorsMenuLabel = 'מפרשים על פסקה זו'
 class ParagraphCommentatorsCache {
   final Map<(Object, int), List<String>> _values = {};
   final Map<(Object, int), List<Link>> _referenceLinks = {};
-  final Set<(Object, int)> _pending = {};
+  final Map<(Object, int), Completer<List<Link>?>> _pending = {};
   final StreamController<Object?> _changes = StreamController.broadcast();
 
   Stream<Object?> get changes => _changes.stream;
@@ -34,8 +35,14 @@ class ParagraphCommentatorsCache {
   List<Link>? referenceLinks(TextBook book, int paragraphIndex) =>
       _referenceLinks[_key(book, paragraphIndex)];
 
+  /// קישורים מהבקשה הקיימת, לפני שמיון הדורות הושלם.
+  Future<List<Link>?>? pendingReferenceLinks(
+    TextBook book,
+    int paragraphIndex,
+  ) => _pending[_key(book, paragraphIndex)]?.future;
+
   bool isLoading(TextBook book, int paragraphIndex) =>
-      _pending.contains(_key(book, paragraphIndex));
+      _pending.containsKey(_key(book, paragraphIndex));
 
   Future<void> prefetch({
     required TextBookRepository repository,
@@ -43,7 +50,9 @@ class ParagraphCommentatorsCache {
     required int paragraphIndex,
   }) async {
     final key = _key(book, paragraphIndex);
-    if (_values.containsKey(key) || !_pending.add(key)) return;
+    if (_values.containsKey(key) || _pending.containsKey(key)) return;
+    final pending = Completer<List<Link>?>();
+    _pending[key] = pending;
     try {
       final links = await repository.getBookLinksInRange(
         book,
@@ -55,6 +64,7 @@ class ParagraphCommentatorsCache {
         for (final link in links)
           if (!LinkTypes.isDependentTextLink(link.connectionType)) link,
       ];
+      pending.complete(referenceLinks);
       // המיון בתפריט סינכרוני — הדורות חייבים להיות במטמון לפני ההודעה.
       await CommentaryService.preloadErasForLinks(
         referenceLinks,
@@ -66,6 +76,7 @@ class ParagraphCommentatorsCache {
       }.toList();
       _referenceLinks[key] = referenceLinks;
     } finally {
+      if (!pending.isCompleted) pending.complete(null);
       _pending.remove(key);
       if (!_changes.isClosed) _changes.add(key);
     }
@@ -110,35 +121,71 @@ List<String> paragraphCommentators({
   return availableCommentators.where(onParagraph.contains).toList();
 }
 
-/// קישורי תת-התפריט "קישורים": [linksByLine] (חלון הטעינה) מאוחד עם
-/// [queriedLinks] (שאילתת הפסקה), בלי מפרשים וקישורים פנימיים, לפי דורות.
+// בלי כתובת מפורטת, שורות יעד שונות נשארות פריטים נפרדים.
+(String, String?, String?, Object) _linkMenuEntryKey(Link link) {
+  final heRef = link.heRef.trim();
+  final hasRef = heRef.isNotEmpty && heRef != getTitleFromPath(link.path2);
+  return (
+    link.targetIdentityKey,
+    link.targetBookId == null ? link.path2 : null,
+    link.targetFileType,
+    hasRef ? link.fallbackDisplayReference : (link.index2, link.index2End),
+  );
+}
+
+/// קישורי הפסקה לפי דורות. פריטים באותה כתובת מתאחדים תוך מתן קדימות לסעיף הנבחר.
 List<Link> paragraphReferenceLinks({
   required Map<int, List<Link>> linksByLine,
   required int paragraphIndex,
   List<Link>? queriedLinks,
+  TextBookLoaded? sectionState,
+  LinkAnchorSelection? selection,
 }) {
-  final seen =
-      <(int, String, int, BookSource, int?, int?, String?, int?, String)>{};
-  final links = [
-    for (final link in [
-      ...?linksByLine[paragraphIndex + 1],
-      ...?queriedLinks,
-    ])
+  final candidates = [
+    for (final link in [...?linksByLine[paragraphIndex + 1], ...?queriedLinks])
       if (!LinkTypes.isDependentTextLink(link.connectionType) &&
           link.start == null &&
-          link.end == null &&
-          seen.add((
-            link.index1,
-            link.path2,
-            link.index2,
-            link.targetSource,
-            link.targetBookId,
-            link.targetCategoryId,
-            link.targetFileType,
-            link.index2End,
-            link.connectionType,
-          )))
+          link.end == null)
         link,
   ];
-  return CommentaryService.sortLinksByEraSync(links);
+  final priorities = sectionState == null
+      ? null
+      : sectionLinkPriorities(candidates, sectionState, selection: selection);
+  final preferred = priorities?.preferred ?? const <Link>{};
+  final sections = priorities?.sections ?? const <Link>{};
+  final byEntry = <(String, String?, String?, Object), List<Link>>{};
+  for (final link in candidates) {
+    byEntry.putIfAbsent(_linkMenuEntryKey(link), () => []).add(link);
+  }
+  final representatives = <Link>[];
+  for (final group in byEntry.values) {
+    final covering = group.length > 1
+        ? lastSectionsByCoveringRange(group, sections)
+        : const <Link, Link>{};
+    representatives.add(
+      group
+          .where((link) => !covering.containsKey(link))
+          .reduce(
+            (kept, link) =>
+                _precedesInMenu(link, kept, preferred) ? link : kept,
+          ),
+    );
+  }
+  final sorted = CommentaryService.sortLinksByEraSync(representatives);
+  return withPreferredFirst(withSectionLinksFirst(sorted, sections), preferred);
 }
+
+bool _precedesInMenu(Link link, Link kept, Set<Link> preferred) {
+  final linkPreferred = preferred.contains(link);
+  if (linkPreferred != preferred.contains(kept)) return linkPreferred;
+  if (link.index2 != kept.index2) return link.index2 < kept.index2;
+  final end = link.index2End ?? link.index2;
+  final keptEnd = kept.index2End ?? kept.index2;
+  if (end != keptEnd) return end > keptEnd;
+  return _hasAnchor(link) && !_hasAnchor(kept);
+}
+
+bool _hasAnchor(Link link) =>
+    link.anchorStart != null ||
+    link.anchorSpans.isNotEmpty ||
+    link.linkedAnchorStart != null;

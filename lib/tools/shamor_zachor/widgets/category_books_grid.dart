@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
@@ -6,10 +8,12 @@ import 'package:logging/logging.dart';
 import 'package:otzaria/core/messages/tools_messages.dart';
 import 'package:otzaria/core/ui_snack.dart';
 import 'package:otzaria/widgets/dialogs/dialogs_exports.dart';
+
 import '../providers/shamor_zachor_data_provider.dart';
 import '../providers/shamor_zachor_progress_provider.dart';
 import '../models/book_model.dart';
 import 'book_card_widget.dart'; // Using the rich card
+
 import 'package:otzaria/widgets/feedback/otzaria_empty_state.dart';
 
 class CategoryBooksGrid extends StatefulWidget {
@@ -250,7 +254,7 @@ class _CategoryBooksGridState extends State<CategoryBooksGrid> {
     switch (widget.selectedFilter) {
       case 'in_progress':
         return const OtzariaEmptyState(
-          icon: FluentIcons.hourglass_24_regular,
+          icon: OtzariaIcons.book_progress_24_regular,
           title: 'אין ספרים בתהליך',
           message:
               'ניתן להוסיף ספרים למעקב באמצעות לחצן ההוספה (+) שליד הסינון, '
@@ -347,12 +351,13 @@ class _CategoryBooksGridState extends State<CategoryBooksGrid> {
         padding: shrinkWrap ? EdgeInsets.zero : const EdgeInsets.all(16),
         physics: shrinkWrap ? const NeverScrollableScrollPhysics() : null,
         shrinkWrap: shrinkWrap,
-        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
           maxCrossAxisExtent: 350,
-          childAspectRatio: 1.5,
           crossAxisSpacing: 16,
           mainAxisSpacing: 16,
-          mainAxisExtent: 192,
+          // scale(1) תומך בהגדלה לא-לינארית, והטבעות והריפוד לא מצטמצמים.
+          mainAxisExtent:
+              264 * math.max(1.0, MediaQuery.textScalerOf(context).scale(1)),
         ),
         itemCount: books.length,
         itemBuilder: (context, index) {
@@ -402,7 +407,7 @@ class _CategoryBooksGridState extends State<CategoryBooksGrid> {
     final isBaseBook = !details.isCustom;
     final confirmed = await showWarningDialog(
       context: context,
-      title: isBaseBook ? 'הסרה מרשימת המעקב' : 'הסרת ספר משמור וזכור',
+      title: isBaseBook ? 'להסיר מרשימת המעקב?' : 'להסיר את הספר משמור וזכור?',
       content: isBaseBook
           ? 'האם להסיר את "$bookName" מרשימת "בתהליך"?'
           : 'האם להסיר את "$bookName" משמור וזכור?',

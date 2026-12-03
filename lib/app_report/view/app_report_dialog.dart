@@ -2,6 +2,10 @@ import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:otzaria/app_report/bloc/app_report_bloc.dart';
+import 'package:otzaria/app_report/repository/app_report_collector.dart';
+import 'package:otzaria/core/diagnostics/app_context_snapshot.dart';
+import 'package:otzaria/core/windowing/app_window_keys.dart';
+import 'package:otzaria/tabs/bloc/tabs_bloc.dart';
 import 'package:otzaria/reports/view_scope.dart';
 import 'package:otzaria/settings/l10n/settings_l10n_exports.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
@@ -14,15 +18,18 @@ import 'package:otzaria/app_report/view/widgets/app_report_images_section.dart';
 import 'package:otzaria/app_report/view/widgets/app_report_preview_section.dart';
 import 'package:otzaria/core/messages/report_messages.dart';
 import 'package:otzaria/core/ui_snack.dart';
+import 'package:otzaria/shortcuts/shortcut_helper.dart';
 import 'package:otzaria/theme/theme_exports.dart';
 import 'package:otzaria/widgets/dialogs/app_dialog_frame.dart';
-import 'package:otzaria/widgets/dialogs/app_dialog_header.dart';
 import 'package:otzaria/widgets/controls/action_buttons.dart';
+import 'package:otzaria/widgets/feedback/app_info_banner.dart';
+import 'package:otzaria/widgets/feedback/loading_indicator.dart';
 import 'package:otzaria/widgets/controls/segmented_control.dart';
 import 'package:otzaria/widgets/layout/panel_scrollable_content.dart';
 import 'package:otzaria/widgets/text/rtl_text_field.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:otzaria_report_contract/otzaria_report_contract.dart';
+import 'package:otzaria/widgets/dialogs/dialog_teardown.dart';
 
 /// פותח את טופס הדיווח על התוכנה. מחזיר את תוצאת השליחה, או null בביטול.
 Future<AppReportDeliveryResult?> showAppReportDialog(
@@ -30,14 +37,33 @@ Future<AppReportDeliveryResult?> showAppReportDialog(
   AppReportBloc Function()? createBloc,
   WidgetBuilder Function(BuildContext, WidgetBuilder)? dialogBuilder,
 }) {
-  WidgetBuilder builder = (_) => AppReportDialog(createBloc: createBloc);
+  // שומרים את מצב החלון הפותח לפני שהמסלול נבנה והפוקוס עשוי לעבור.
+  final readingSync = createBloc == null ? _captureReadingSync(context) : null;
+  WidgetBuilder builder = (_) =>
+      AppReportDialog(createBloc: createBloc, readingSync: readingSync);
   if (dialogBuilder != null) builder = dialogBuilder(context, builder);
   builder = reportDialogBuilder(context, builder);
-  return showDialog<AppReportDeliveryResult>(
+  return showDialogUntilTornDown<AppReportDeliveryResult>(
     context: context,
     barrierDismissible: false,
     builder: builder,
   );
+}
+
+Map<String, Object?>? _captureReadingSync(BuildContext context) {
+  try {
+    final tabs = context.read<TabsBloc?>()?.state;
+    if (tabs == null) return null;
+    final sync = describeReadingSync(tabs);
+    if (sync == null) return null;
+    return {
+      'windowId': AppWindowKeys.of(context).id.value,
+      'capturedAt': DateTime.now().toUtc().toIso8601String(),
+      ...sync,
+    };
+  } catch (error) {
+    return {'error': error.runtimeType.toString()};
+  }
 }
 
 /// תוויות סוגי הדיווח בטופס.
@@ -57,12 +83,16 @@ IconData appReportTypeIcon(AppReportType type) => switch (type) {
   AppReportType.suggestion => FluentIcons.lightbulb_24_regular,
 };
 
+/// קיצור השליחה, כמו בדיווח על טעות בספר ובעורך ההערות.
+const String _sendShortcut = 'ctrl+enter';
+
 /// טופס דיווח ידני על התוכנה: סוג, כותרת, תיאור, שלבי שחזור, מייל (חובה)
 /// ותצוגה מקדימה של הצרופות.
 class AppReportDialog extends StatefulWidget {
-  const AppReportDialog({super.key, this.createBloc});
+  const AppReportDialog({super.key, this.createBloc, this.readingSync});
 
   final AppReportBloc Function()? createBloc;
+  final Map<String, Object?>? readingSync;
 
   @override
   State<AppReportDialog> createState() => _AppReportDialogState();
@@ -80,7 +110,10 @@ class _AppReportDialogState extends State<AppReportDialog> {
     super.initState();
     _bloc =
         (widget.createBloc?.call() ??
-              AppReportBloc(trigger: AppReportTrigger.manual))
+              AppReportBloc(
+                trigger: AppReportTrigger.manual,
+                collector: AppReportCollector(readingSync: widget.readingSync),
+              ))
           ..add(const AppReportAttachmentsRequested());
   }
 
@@ -105,10 +138,6 @@ class _AppReportDialogState extends State<AppReportDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final size = MediaQuery.sizeOf(context);
-    final isNarrow = WindowClass.of(context).isCompact;
-    final maxWidth = isNarrow ? size.width * 0.95 : 640.0;
-
     return BlocProvider.value(
       value: _bloc,
       child: BlocConsumer<AppReportBloc, AppReportState>(
@@ -155,68 +184,49 @@ class _AppReportDialogState extends State<AppReportDialog> {
         },
         builder: (context, state) {
           if (state is AppReportEditing) _syncControllers(state);
-          final dialog = Dialog(
-            insetPadding: isNarrow ? AppDialogSize.compactInset : null,
-            clipBehavior: Clip.antiAlias,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: maxWidth,
-                maxHeight: size.height * 0.9,
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _buildHeader(context, state),
-                  Flexible(
-                    child: switch (state) {
-                      AppReportCollecting() => const Padding(
-                        padding: EdgeInsets.all(AppTokens.spaceXL),
-                        child: Center(child: CircularProgressIndicator()),
-                      ),
-                      // הפס גלוי מההתחלה: בחלון נמוך אין סימן אחר לכך שיש
-                      // עוד שדות מתחת.
-                      AppReportEditing() => PanelScrollableContent(
-                        thumbVisibility: true,
-                        padding: const EdgeInsets.fromLTRB(
-                          AppTokens.spaceLG,
-                          AppTokens.spaceMD,
-                          AppTokens.spaceLG,
-                          0,
-                        ),
-                        child: _buildForm(context, state),
-                      ),
-                    },
-                  ),
-                  const Divider(height: 1),
-                  _buildActions(context, state),
-                ],
-              ),
-            ),
-          );
-          return PopScope(
-            canPop: false,
-            onPopInvokedWithResult: (didPop, result) {
-              if (!didPop) _leave();
+          final send = _sendAction(state);
+          return CallbackShortcuts(
+            bindings: {
+              if (send != null)
+                for (final activator in ShortcutHelper.activatorsFromShortcut(
+                  _sendShortcut,
+                ))
+                  activator: send,
             },
-            child: dialog,
+            child: AppDialogFrame(
+              size: AppDialogSize.large,
+              icon: FluentIcons.person_feedback_24_regular,
+              title: context.settingsText('דיווח על תקלה בתוכנה'),
+              subtitle: context.settingsText(
+                'ככל שהתיאור מדויק יותר, כך קל יותר לאתר את התקלה ולתקן אותה',
+              ),
+              closeEnabled: !(state is AppReportEditing && state.isSending),
+              // X, Escape ולחיצה בחוץ עוברים ב-_leave: טיוטה, או סגירה.
+              onDismissRequest: _leave,
+              actions: _buildActions(context, state),
+              padding: EdgeInsets.zero,
+              child: switch (state) {
+                AppReportCollecting() => const Padding(
+                  padding: EdgeInsets.all(AppTokens.spaceXL),
+                  child: LoadingIndicator(),
+                ),
+                // הפס גלוי מההתחלה: בחלון נמוך אין סימן אחר לכך שיש עוד שדות
+                // מתחת.
+                AppReportEditing() => PanelScrollableContent(
+                  thumbVisibility: true,
+                  padding: const EdgeInsets.fromLTRB(
+                    AppTokens.spaceLG,
+                    AppTokens.spaceMD,
+                    AppTokens.spaceLG,
+                    0,
+                  ),
+                  child: _buildForm(context, state),
+                ),
+              },
+            ),
           );
         },
       ),
-    );
-  }
-
-  /// כותרת הטופס: אייקון מסומל, שם הטופס ומשפט שמסביר מה עוזר בדיווח.
-  /// הפס הצבוע מפריד אותה מהטופס עצמו, כמו בשאר הדיאלוגים המורכבים.
-  Widget _buildHeader(BuildContext context, AppReportState state) {
-    return AppDialogHeader(
-      icon: FluentIcons.person_feedback_24_regular,
-      title: context.settingsText('דיווח על תקלה בתוכנה'),
-      onClose: _leave,
-      subtitle: context.settingsText(
-        'ככל שהתיאור מדויק יותר, כך קל יותר לאתר את התקלה ולתקן אותה',
-      ),
-      closeEnabled: !(state is AppReportEditing && state.isSending),
     );
   }
 
@@ -277,6 +287,14 @@ class _AppReportDialogState extends State<AppReportDialog> {
           _buildDraftNotice(context, enabled: enabled),
           const SizedBox(height: AppTokens.spaceMD),
         ],
+        AppInfoBanner(
+          message: context.settingsText(
+            'כאן מדווחים על התוכנה ועל הכלים המובנים בה (למשל לוח השנה '
+            'והגימטריה). תוספים הם רכיבים שהותקנו בנפרד ופותחו על ידי '
+            'אחרים — על תקלה בתוסף יש לדווח למפתח התוסף, דרך התוסף עצמו.',
+          ),
+        ),
+        const SizedBox(height: AppTokens.spaceMD),
         _fieldLabel(context, FluentIcons.tag_24_regular, 'סוג הדיווח'),
         AppSegmentedControl<AppReportType>(
           options: [
@@ -434,78 +452,72 @@ class _AppReportDialogState extends State<AppReportDialog> {
       Settings.isInitialized &&
       (Settings.getValue<bool>(SettingsRepository.keyOfflineMode) ?? false);
 
-  Widget _buildActions(BuildContext context, AppReportState state) {
+  /// הפעולה של כפתור השליחה, או null כשהוא כבוי או מוסתר. משותפת לכפתור
+  /// ולקיצור, כדי שלא יפעלו בתנאים שונים.
+  VoidCallback? _sendAction(AppReportState state) {
+    if (state is! AppReportEditing ||
+        state.isSending ||
+        state.invalidField == 'draftLoad') {
+      return null;
+    }
+    return () => _bloc.add(AppReportSubmitted(queueOnly: _offline));
+  }
+
+  List<Widget> _buildActions(BuildContext context, AppReportState state) {
     final editing = state is AppReportEditing ? state : null;
     final busy = editing?.isSending ?? false;
     final finalizing = editing?.invalidField == 'draftFinalize';
     final loadFailed = editing?.invalidField == 'draftLoad';
-    return Padding(
-      padding: const EdgeInsets.all(AppTokens.spaceMD),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (_offline && !finalizing)
-            Padding(
-              padding: const EdgeInsets.only(bottom: AppTokens.spaceSM),
-              child: Text(
-                context.settingsText(
-                  'מצב מנותק: הדיווח יישמר בתור לשליחה או להעברה, לאחר השלמת השדות הנדרשים.',
-                ),
-              ),
+    return [
+      // ההודעה בשורה משלה מעל הכפתורים.
+      if (_offline && !finalizing)
+        SizedBox(
+          width: double.infinity,
+          child: Text(
+            context.settingsText(
+              'מצב מנותק: הדיווח יישמר בתור לשליחה או להעברה, לאחר השלמת השדות הנדרשים.',
             ),
-          Wrap(
-            alignment: WrapAlignment.end,
-            spacing: AppTokens.spaceSM,
-            runSpacing: AppTokens.spaceSM,
-            children: [
-              if (_bloc.supportsDraft && !finalizing && !loadFailed)
-                ActionButton.ghost(
-                  key: const ValueKey('app-report-discard'),
-                  text: context.settingsText('השלך טיוטה'),
-                  onPressed: editing == null || busy ? null : _discardDraft,
-                ),
-              ActionButton.neutral(
-                key: const ValueKey('app-report-save-draft'),
-                text: context.settingsText(
-                  _bloc.supportsDraft && !loadFailed
-                      ? 'שמור טיוטה וצא זמנית'
-                      : 'סגור',
-                ),
-                onPressed: busy || finalizing ? null : _leave,
-              ),
-              if (!_offline && !finalizing && !loadFailed)
-                ActionButton.neutral(
-                  key: const ValueKey('app-report-queue'),
-                  text: context.settingsText('שמור בתור'),
-                  onPressed: editing == null || busy
-                      ? null
-                      : () => _bloc.add(
-                          const AppReportSubmitted(queueOnly: true),
-                        ),
-                ),
-              if (!loadFailed)
-                ActionButton.recommended(
-                  key: const ValueKey('app-report-send'),
-                  text: context.settingsText(
-                    finalizing
-                        ? 'סיים שמירה מקומית'
-                        : _offline
-                        ? 'שמור בתור'
-                        : 'שלח',
-                  ),
-                  icon: FluentIcons.send_24_regular,
-                  isLoading: busy,
-                  onPressed: editing == null || busy
-                      ? null
-                      : () =>
-                            _bloc.add(AppReportSubmitted(queueOnly: _offline)),
-                ),
-            ],
           ),
-        ],
+        ),
+      if (_bloc.supportsDraft && !finalizing && !loadFailed)
+        ActionButton.ghost(
+          key: const ValueKey('app-report-discard'),
+          text: context.settingsText('השלך טיוטה'),
+          onPressed: editing == null || busy ? null : _discardDraft,
+        ),
+      ActionButton.neutral(
+        key: const ValueKey('app-report-save-draft'),
+        text: context.settingsText(
+          _bloc.supportsDraft && !loadFailed ? 'שמור טיוטה וצא זמנית' : 'סגור',
+        ),
+        onPressed: busy || finalizing ? null : _leave,
       ),
-    );
+      if (!_offline && !finalizing && !loadFailed)
+        ActionButton.neutral(
+          key: const ValueKey('app-report-queue'),
+          text: context.settingsText('שמור בתור'),
+          onPressed: editing == null || busy
+              ? null
+              : () => _bloc.add(
+                  const AppReportSubmitted(queueOnly: true),
+                ),
+        ),
+      if (!loadFailed)
+        ActionButton.recommended(
+          key: const ValueKey('app-report-send'),
+          text: context.settingsText(
+            finalizing
+                ? 'סיים שמירה מקומית'
+                : _offline
+                ? 'שמור בתור'
+                : 'שלח',
+          ),
+          icon: FluentIcons.send_24_regular,
+          tooltip: ShortcutHelper.formatShortcutForDisplay(_sendShortcut),
+          isLoading: busy,
+          onPressed: _sendAction(state),
+        ),
+    ];
   }
 
   void _leave() {

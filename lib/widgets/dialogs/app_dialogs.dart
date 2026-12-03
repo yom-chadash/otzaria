@@ -57,6 +57,10 @@ class AppDialog extends StatefulWidget {
   /// הגלילה יושב בשוליים ולא מעל הטקסט. להודעה ארוכה ב-[customContent].
   final bool scrollable;
 
+  /// מגביל את שורות הכותרת (עם "…"). לכותרת שמכילה שם שהמשתמש בחר: בהגדלת
+  /// טקסט כותרת ארוכה תופסת את כל החלון ודוחקת את התוכן והכפתורים החוצה.
+  final int? titleMaxLines;
+
   // מאפשר לעצור סגירת הדיאלוג — למשל כשוולידציה נכשלת. null = סגור תמיד.
   final bool Function()? onConfirm;
 
@@ -74,6 +78,7 @@ class AppDialog extends StatefulWidget {
     this.headerTrailing,
     this.size = AppDialogSize.small,
     this.scrollable = false,
+    this.titleMaxLines,
   }) : assert(
          content != null || customContent != null,
          'content או customContent חייבים להיות מוגדרים',
@@ -97,13 +102,14 @@ class AppDialog extends StatefulWidget {
     this.headerTrailing,
     this.size = AppDialogSize.small,
     this.scrollable = false,
+    this.titleMaxLines,
+    this.onConfirm,
   }) : assert(
          content != null || customContent != null,
          'content או customContent חייבים להיות מוגדרים',
        ),
        _variant = _DialogVariant.twoActions,
-       subtitle = null,
-       onConfirm = null;
+       subtitle = null;
 
   const AppDialog.warning({
     super.key,
@@ -120,6 +126,7 @@ class AppDialog extends StatefulWidget {
        handleEnterKey = true,
        onConfirm = null,
        isDirty = null,
+       titleMaxLines = null,
        scrollable = false;
 
   @override
@@ -140,6 +147,7 @@ class _AppDialogState extends State<AppDialog> {
     final isWarning = widget._variant == _DialogVariant.warning;
     return AppDialogFrame(
       title: widget.title,
+      titleMaxLines: widget.titleMaxLines,
       icon:
           widget.icon ??
           switch (widget._variant) {
@@ -152,6 +160,7 @@ class _AppDialogState extends State<AppDialog> {
       size: widget.size,
       scrollable: widget.scrollable,
       isDirty: widget.isDirty,
+      confirmDiscard: confirmDiscardChanges,
       onClose: _cancel,
       onConfirm: _handleConfirm,
       handleEnterKey: widget.handleEnterKey,
@@ -217,7 +226,7 @@ class _AppDialogState extends State<AppDialog> {
       ActionButton.recommended(
         autofocus: true,
         text: _confirmLabel,
-        onPressed: () => Navigator.of(context).pop(true),
+        onPressed: _handleConfirm,
       ),
     ],
     _DialogVariant.warning => [
@@ -286,6 +295,7 @@ Future<bool?> showTwoActionsDialog({
   IconData? icon,
   AppDialogSize size = AppDialogSize.small,
   bool scrollable = false,
+  bool Function()? onConfirm,
 }) => showDialogUntilTornDown<bool>(
   context: context,
   barrierDismissible: barrierDismissible,
@@ -302,6 +312,7 @@ Future<bool?> showTwoActionsDialog({
       icon: icon,
       size: size,
       scrollable: scrollable,
+      onConfirm: onConfirm,
     ),
   ),
 );
@@ -329,6 +340,16 @@ Future<bool?> showWarningDialog({
       icon: icon,
     ),
   ),
+);
+
+/// שאלת הסגירה של טופס עם שינויים שלא נשמרו (`DialogDismissGuard`). true =
+/// לסגור בלי לשמור.
+Future<bool?> confirmDiscardChanges(BuildContext context) => showWarningDialog(
+  context: context,
+  title: context.settingsText('לסגור בלי לשמור?'),
+  content: context.settingsText('השינויים שלא נשמרו יאבדו.'),
+  cancelText: context.settingsText('המשך לערוך'),
+  confirmText: context.settingsText('סגור בלי לשמור'),
 );
 
 // ── showChoiceDialog ─────────────────────────────────────────────────────────

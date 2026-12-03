@@ -17,6 +17,11 @@ import 'package:otzaria/widgets/widgets_exports.dart';
 import 'package:otzaria/core/messages/settings_messages.dart';
 import 'package:otzaria/core/ui_snack.dart';
 import 'package:otzaria/settings/widgets/settings_tab_scroll_view.dart';
+import 'package:otzaria/text_book/bloc/text_book_bloc.dart';
+import 'package:otzaria/text_book/bloc/text_book_event.dart'
+    show UpdateBookReadingMetrics;
+import 'package:otzaria/text_book/bloc/text_book_state.dart';
+import 'package:otzaria/text_book/utils/per_book_display_settings.dart';
 import 'package:otzaria/text_book/view/page_shape/page_shape_commentary_font_slider.dart';
 
 /// אילו הגדרות [TextSettingsTab] מציג.
@@ -50,11 +55,16 @@ class TextSettingsTab extends StatelessWidget {
   /// מוצג במקום המחוון הכללי המחוון של צורת הדף, באותה שורה (#3244).
   final bool pageShapeCommentaryFontSize;
 
+  /// הספר הפתוח. כש"שמירת התאמות לכל ספר בנפרד" מופעלת, מרווח השורות וגודל
+  /// גופן המפרשים משתנים ונשמרים לספר הזה בלבד (#2306).
+  final TextBookBloc? book;
+
   const TextSettingsTab({
     super.key,
     this.isDialog = false,
     this.pageShapeCommentaryFontSize = false,
     this.scope = TextSettingsScope.all,
+    this.book,
   });
 
   /// פריטי חיפוש בהגדרות. נסרק על-ידי tool/generate_search_index.dart.
@@ -133,8 +143,7 @@ class TextSettingsTab extends StatelessWidget {
     SettingsSearchEntry(
       id: 'text.nikud.display_mode',
       title: 'תצוגת הטקסט',
-      subtitle:
-          'ניקוד, טעמים, פיסוק, שם הוי"ה וציוני המפרשים — בתצוגה, בהעתקה ובייצוא',
+      subtitle: 'ניקוד, טעמים, פיסוק, שם הוי"ה וציוני המפרשים — בתצוגה, בהעתקה ובייצוא',
       tab: SettingsTab.text,
       cardId: 'text.nikud',
       keywords: [
@@ -269,6 +278,24 @@ class TextSettingsTab extends StatelessWidget {
   }
 
   Widget _buildFontSection(BuildContext context, SettingsState state) {
+    final bookState = state.enablePerBookSettings ? book?.state : null;
+    final perBook = bookState is TextBookLoaded ? bookState : null;
+    void setBookLineHeight(double lineHeight) {
+      final settings = context.read<SettingsBloc>().state;
+      book!.add(
+        UpdateBookReadingMetrics(
+          lineHeight: lineHeight,
+          // אותה הבחנה שבה savePerBookDisplaySettings מוחק את השדה מהקובץ.
+          inherit: lineHeight == settings.lineHeight,
+        ),
+      );
+      savePerBookDisplaySettings(
+        context,
+        perBook!,
+        lineHeight: lineHeight,
+      );
+    }
+
     final bookFontSize = _FontSizeSlider(
       applyWhileDragging: isDialog,
       icon: OtzariaIcons.alef_near_alef_24_filled,
@@ -298,13 +325,13 @@ class TextSettingsTab extends StatelessWidget {
       applyWhileDragging: isDialog,
       icon: FluentIcons.text_align_distributed_vertical_24_regular,
       label: context.settingsText('מרווח בין שורות'),
-      value: state.lineHeight.clamp(1.0, 3.0),
+      value: state.lineHeightForBook(perBook?.lineHeight).clamp(1.0, 3.0),
       min: 1.0,
       max: 3.0,
       divisions: 20,
-      onChanged: (value) {
-        context.read<SettingsBloc>().add(UpdateLineHeight(value));
-      },
+      onChanged: (value) => perBook != null
+          ? setBookLineHeight(value)
+          : context.read<SettingsBloc>().add(UpdateLineHeight(value)),
     );
     final resultsFontSize = _FontSizeSlider(
       applyWhileDragging: isDialog,
@@ -344,11 +371,9 @@ class TextSettingsTab extends StatelessWidget {
                   value: state.commentatorsFontSize.clamp(10, 40),
                   min: 10,
                   max: 40,
-                  onChanged: (value) {
-                    context.read<SettingsBloc>().add(
-                      UpdateCommentatorsFontSize(value),
-                    );
-                  },
+                  onChanged: (value) => context.read<SettingsBloc>().add(
+                    UpdateCommentatorsFontSize(value),
+                  ),
                 ),
           _FontDropdown(
             icon: OtzariaIcons.beit_behind_alef_24_filled,
@@ -543,7 +568,7 @@ class TextSettingsTab extends StatelessWidget {
           title: context.settingsText('שמירת התאמות לכל ספר בנפרד'),
           subtitle: context.settingsText(
             state.enablePerBookSettings
-                ? 'גודל הגופן, הניקוד והמפרשים שנקבעו בספר יישמרו לו בנפרד. סוג הגופן נשאר כללי'
+                ? 'גודל הגופן, גודל המפרשים, מרווח השורות, הניקוד והמפרשים שנקבעו בספר יישמרו לו בנפרד. סוג הגופן נשאר כללי'
                 : 'כל הספרים ישתמשו בהגדרות הכלליות',
           ),
           value: state.enablePerBookSettings,
@@ -681,37 +706,57 @@ class _FontDropdown extends StatelessWidget {
     required this.onBoldChanged,
   });
 
+  /// מתחת לרוחב הזה שדה הגופן היה נדחס לכמה פיקסלים בין התווית לכפתור
+  /// ההדגשה, ולכן התווית וההדגשה עוברות לשורה משלהן והשדה מתחתיהן.
+  static const double _inlineMinWidth = 340;
+
   @override
   Widget build(BuildContext context) {
-    return Row(
-      children: [
-        RtlIcon(icon),
-        const SizedBox(width: 8),
-        SizedBox(
-          width: 100,
-          child: Text(
-            label,
-            style: AppTextStyles.settingTitle,
-          ),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: FontDropdownField(
-            value: value,
-            onChanged: onChanged,
-          ),
-        ),
-        const SizedBox(width: 8),
-        IconButton(
-          tooltip: context.settingsText(
-            bold ? 'הצגה במשקל רגיל' : 'הדגשת הגופן (בולד)',
-          ),
-          isSelected: bold,
-          onPressed: () => onBoldChanged(!bold),
-          icon: const Icon(FluentIcons.text_bold_24_regular),
-          selectedIcon: const Icon(FluentIcons.text_bold_24_filled),
-        ),
-      ],
+    final boldButton = IconButton(
+      tooltip: context.settingsText(
+        bold ? 'הצגה במשקל רגיל' : 'הדגשת הגופן (בולד)',
+      ),
+      isSelected: bold,
+      onPressed: () => onBoldChanged(!bold),
+      icon: const Icon(FluentIcons.text_bold_24_regular),
+      selectedIcon: const Icon(FluentIcons.text_bold_24_filled),
+    );
+    final field = FontDropdownField(value: value, onChanged: onChanged);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < _inlineMinWidth) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  RtlIcon(icon),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(label, style: AppTextStyles.settingTitle),
+                  ),
+                  boldButton,
+                ],
+              ),
+              field,
+            ],
+          );
+        }
+        return Row(
+          children: [
+            RtlIcon(icon),
+            const SizedBox(width: 8),
+            SizedBox(
+              width: 100,
+              child: Text(label, style: AppTextStyles.settingTitle),
+            ),
+            const SizedBox(width: 12),
+            Expanded(child: field),
+            const SizedBox(width: 8),
+            boldButton,
+          ],
+        );
+      },
     );
   }
 }

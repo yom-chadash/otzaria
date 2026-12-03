@@ -29,18 +29,42 @@ class Category {
   /// Defaults to 999 if no order is specified for this category.
   int order;
 
-  /// returns the path of this category e.g תנך/ראשונים/רשי/תורה
-  String get path {
-    if (title == 'ספריית אוצריא') {
-      return '/';
+  /// מדף מקטלוג הספרייה הרשמית, גם כשספרים אישיים מצטרפים אליו.
+  final bool isOfficial;
+
+  /// מזהה נתיב אופציונלי כשהכותרת אינה ייחודית בין קטגוריות אחיות.
+  final String? pathSegment;
+
+  static const _attachedRootPrefix = '@attached:';
+
+  static String attachedRootPathSegment(String normalizedTitle) =>
+      '$_attachedRootPrefix${Uri.encodeComponent(normalizedTitle)}';
+
+  /// מחזיר כותרת קריאה כשמוצג מקטע נתיב בלי אובייקט הקטגוריה.
+  static String displayNameForPathSegment(String segment) {
+    if (!segment.startsWith(_attachedRootPrefix)) return segment;
+    final encoded = segment.substring(_attachedRootPrefix.length);
+    return Uri.tryParse('/$encoded')?.pathSegments.firstOrNull ?? segment;
+  }
+
+  /// נתיב יציב לניווט, להסתרה ולחיפוש.
+  String get path => _path(useTitles: false);
+
+  /// נתיב קריא שמורכב מכותרות הקטגוריות.
+  String get displayPath => _path(useTitles: true);
+
+  String _path({required bool useTitles}) {
+    final segments = <String>[];
+    Category? category = this;
+    while (category != null &&
+        (category.title != 'ספריית אוצריא' || category.pathSegment != null)) {
+      segments.add(
+        useTitles ? category.title : category.pathSegment ?? category.title,
+      );
+      final parent = category.parent;
+      category = identical(parent, category) ? null : parent;
     }
-    String path = title;
-    Category? parent = this.parent;
-    while (parent != null && parent.title != 'ספריית אוצריא') {
-      path = '${parent.title}/$path';
-      parent = parent.parent;
-    }
-    return '/$path';
+    return '/${segments.reversed.join('/')}';
   }
 
   ///the list of sub categories that are contained in this category
@@ -106,12 +130,14 @@ class Category {
   /// in this category, and [parent] is the parent category.
   Category({
     required this.title,
+    this.pathSegment,
     required this.description,
     required this.shortDescription,
     required this.order,
     required this.subCategories,
     required this.books,
     required this.parent,
+    this.isOfficial = false,
   });
 }
 
@@ -156,7 +182,7 @@ class Library extends Category {
       final companions = book.category!.books
           .where(
             (b) =>
-                _normalizeTitle(b.title) == normalizedTitle &&
+                _normalizedTitleOf(b) == normalizedTitle &&
                 b.runtimeType == companionType,
           )
           .toList();
@@ -188,7 +214,7 @@ class Library extends Category {
     void collect(Category category) {
       for (final candidate in category.books) {
         if (candidate.runtimeType == companionType &&
-            _normalizeTitle(candidate.title) == normalizedTitle &&
+            _normalizedTitleOf(candidate) == normalizedTitle &&
             !_isCrossTraditionConflict(book, candidate)) {
           candidates.add(candidate);
         }
@@ -227,14 +253,23 @@ class Library extends Category {
       : book.externalLibraryId;
 
   String _normalizeTitle(String title) => normalizeBookTitle(title);
+
+  // כל חיפוש מלווה עובר על כל הספרייה (#5138). העץ משתנה במקום מכמה מסלולים,
+  // ולכן הזיכרון צמוד לספר עצמו, שכותרתו קבועה, ולא לאינדקס שעלול להתיישן.
+  static final Expando<String> _normalizedTitles = Expando('normalizedTitle');
+
+  static String _normalizedTitleOf(Book book) =>
+      _normalizedTitles[book] ??= normalizeBookTitle(book.title);
 }
+
+final _whitespaceRun = RegExp(r'\s+');
 
 /// מנרמל כותרת ספר להשוואה: רווחים עודפים, גרשיים וסוגריים משולשים.
 String normalizeBookTitle(String title) {
   if (_isNormalizedBookTitle(title)) return title;
   return title
       .trim()
-      .replaceAll(RegExp(r'\s+'), ' ')
+      .replaceAll(_whitespaceRun, ' ')
       .replaceAll('"', '')
       .replaceAll("'", '')
       .replaceAll('״', '')

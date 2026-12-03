@@ -16,6 +16,9 @@ import 'package:otzaria/tabs/bloc/tabs_event.dart';
 import 'package:otzaria/tabs/bloc/tabs_state.dart';
 import 'package:otzaria/tabs/models/tab.dart';
 import 'package:otzaria/tabs/reading_screen.dart';
+import 'package:otzaria/widgets/controls/action_buttons.dart';
+import 'package:otzaria/widgets/controls/app_icon_button.dart';
+import 'package:otzaria/widgets/text/otzaria_search_field.dart';
 
 class _StubTab extends OpenedTab {
   _StubTab(super.title);
@@ -142,6 +145,75 @@ void main() {
     expect(find.text('נסגרו לאחרונה'), findsNothing);
   });
 
+  group('רכיבי הקטלוג בחלונית', () {
+    testWidgets('שדה החיפוש הוא OtzariaSearchField, וה-X מנקה את הסינון', (
+      tester,
+    ) async {
+      await openMenu(tester);
+      expect(find.byType(OtzariaSearchField), findsOneWidget);
+      expect(find.byTooltip('נקה'), findsNothing);
+
+      await tester.enterText(find.byType(TextField), 'שמו');
+      await tester.pumpAndSettle();
+      expect(find.text('בראשית'), findsNothing);
+
+      await tester.tap(find.byTooltip('נקה'));
+      await tester.pumpAndSettle();
+      expect(find.text('בראשית'), findsOneWidget);
+      expect(find.byTooltip('נקה'), findsNothing);
+    });
+
+    testWidgets('כפתורי השורה הם AppIconButton עם tooltip', (tester) async {
+      await openMenu(tester);
+      for (final tooltip in [
+        'סגור כרטיסייה',
+        'שחזר כרטיסייה',
+        'נקה את הרשימה',
+      ]) {
+        final buttons = find.ancestor(
+          of: find.byTooltip(tooltip),
+          matching: find.byType(AppIconButton),
+        );
+        expect(buttons, findsWidgets, reason: tooltip);
+      }
+    });
+
+    testWidgets('"הצג את כל ההיסטוריה" הוא ActionButton.ghost', (tester) async {
+      await openMenu(tester);
+      expect(
+        find.ancestor(
+          of: find.text('הצג את כל ההיסטוריה'),
+          matching: find.byType(ActionButton),
+        ),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('בשולחן עבודה שורה היא לפחות בגובה פריט תפריט (36)', (
+      tester,
+    ) async {
+      await openMenu(tester);
+      final row = find.ancestor(
+        of: find.text('שמות'),
+        matching: find.byType(InkWell),
+      );
+      expect(tester.getSize(row.first).height, greaterThanOrEqualTo(36));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+    testWidgets(
+      'במגע שורה היא לפחות 48',
+      (tester) async {
+        await openMenu(tester);
+        final row = find.ancestor(
+          of: find.text('שמות'),
+          matching: find.byType(InkWell),
+        );
+        expect(tester.getSize(row.first).height, greaterThanOrEqualTo(48));
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+  });
+
   testWidgets('שאילתה ללא התאמות מציגה הודעה', (tester) async {
     await openMenu(tester);
 
@@ -169,7 +241,7 @@ void main() {
   ) async {
     await openMenu(tester);
 
-    await tester.tap(find.byTooltip('סגור כרטיסיה').first);
+    await tester.tap(find.byTooltip('סגור כרטיסייה').first);
     await tester.pumpAndSettle();
 
     expect(
@@ -218,7 +290,7 @@ void main() {
       paneFocusNodes: nodes,
       contentFocusRequests: focusRequests,
     );
-    await tester.tap(find.byTooltip('סגור כרטיסיה').first);
+    await tester.tap(find.byTooltip('סגור כרטיסייה').first);
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('הצג את כל ההיסטוריה'));
@@ -414,7 +486,7 @@ void main() {
       await openMenu(tester);
 
       await press(tester, arrowDown);
-      await tester.tap(find.byTooltip('סגור כרטיסיה').first);
+      await tester.tap(find.byTooltip('סגור כרטיסייה').first);
       await tester.pumpAndSettle();
       expect(find.text('בראשית'), findsNothing);
 
@@ -544,7 +616,7 @@ void main() {
       );
       expect(fieldFocus(tester).hasFocus, isTrue);
 
-      await tester.tap(find.byTooltip('סגור כרטיסיה').at(1));
+      await tester.tap(find.byTooltip('סגור כרטיסייה').at(1));
       await tester.pumpAndSettle();
       expect(fieldFocus(tester).hasFocus, isTrue);
       expect(focusRequests, isEmpty);
@@ -573,13 +645,13 @@ void main() {
           paneFocusNodes: nodes,
           contentFocusRequests: focusRequests,
         );
-        await tester.tap(find.byTooltip('סגור כרטיסיה').first);
+        await tester.tap(find.byTooltip('סגור כרטיסייה').first);
         await tester.pumpAndSettle();
         expect(tabsBloc.state.activePane, same(tabs[1]));
         expect(fieldFocus(tester).hasFocus, isTrue);
         expect(focusRequests, isEmpty);
 
-        await tester.tap(find.byTooltip('שחזר כרטיסיה'));
+        await tester.tap(find.byTooltip('שחזר כרטיסייה'));
         await tester.pumpAndSettle();
         expect(tabsBloc.state.activePane, same(closedTabs.single));
         expect(fieldFocus(tester).hasFocus, isTrue);
@@ -605,7 +677,7 @@ void main() {
         paneFocusNodes: nodes,
         contentFocusRequests: focusRequests,
       );
-      await tester.tap(find.byTooltip('סגור כרטיסיה').first);
+      await tester.tap(find.byTooltip('סגור כרטיסייה').first);
       await tester.pumpAndSettle();
       expect(fieldFocus(tester).hasFocus, isTrue);
       expect(focusRequests, isEmpty);

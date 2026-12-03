@@ -2,6 +2,7 @@ import 'package:otzaria/core/download_network_policy.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:otzaria/core/app_paths.dart';
@@ -16,12 +17,14 @@ import 'package:otzaria/utils/file/download_space.dart';
 import 'package:otzaria/utils/file/zstd_stream_extractor.dart';
 import 'package:path/path.dart' as p;
 import 'package:otzaria/data/sqlite/sqlite3_api.dart' as sqlite3;
+import 'package:otzaria/empty_library/services/archive_size_probe.dart';
 import 'package:otzaria/empty_library/services/library_space_estimate.dart'
-    show isSameVolume;
+    show estimatedDatabaseExtractedSize, isSameVolume, withSafetyMargin;
 import 'package:seforim_library_updater/seforim_library_updater.dart'
     hide StreamingPatchDownloader;
 
 import '../services/library_access_gate.dart';
+import '../services/library_db_locks.dart';
 import '../services/library_runtime_refresh_service.dart';
 import '../services/streaming_patch_downloader.dart';
 import '../services/update_sqlite_setup.dart';
@@ -106,6 +109,30 @@ class LibraryUpdateReadOnlyException implements Exception {
       'או בטל את סימון "קריאה בלבד" של התיקייה ושל קובצי הספרייה.';
 }
 
+/// מסד הספרייה נעול על ידי חיבור אחר, והצעד לא נכתב אליו. קובץ ה-patch שהורד
+/// נשמר לניסיון הבא.
+class LibraryUpdateDatabaseBusyException implements Exception {
+  /// `write-lock` — לא הושגה נעילת כתיבה לפני ההחלה; `apply` — נכשלה בתוכה.
+  final String stage;
+  final int? primaryCode;
+  final int? extendedCode;
+
+  /// החריגה המקורית של SQLite.
+  final Object? cause;
+
+  const LibraryUpdateDatabaseBusyException({
+    required this.stage,
+    this.primaryCode,
+    this.extendedCode,
+    this.cause,
+  });
+
+  @override
+  String toString() =>
+      'LibraryUpdateDatabaseBusyException(stage: $stage, '
+      'code: $primaryCode/$extendedCode, cause: $cause)';
+}
+
 /// תוצאת מסלול דלתא ברמת האפליקציה.
 ///
 /// מעבר למזהי הספרים, נשמר גם האם השתנו טבלאות שלא ניתן למפות לספרים
@@ -150,8 +177,7 @@ class LibraryDeltaContentDriftException implements Exception {
 
 /// כשל אחרי שלפחות צעד דלתא אחד כבר הושלם ונכתב ל-DB.
 ///
-/// הצעד שנכשל עצמו אטומי ולא נכתב, אך הצעדים שקדמו לו נשארים תקינים ויש
-/// לדווח עליהם ל-BLoC כדי שלא יאבד ריענון הספרייה/האינדקס.
+/// מדווח ל-BLoC על כל הצעדים שנשמרו, כולל כשהכשל הוא ברענון שאחרי השמירה.
 class PartiallyAppliedLibraryDeltaException implements Exception {
   final Object cause;
   final LibraryDeltaApplyResult appliedResult;
@@ -213,7 +239,9 @@ class LibraryUpdateRepository implements LibraryUpdateService {
   final Future<DiskSpaceInfo> Function(String dirPath) diskSpaceProvider;
   final Future<PatchApplier> Function() applierProvider;
   final Future<void> Function() sqliteTempDirectoryInitializer;
+  final Future<int?> Function(ReleaseAsset) fullDbSizeProbe;
   final bool isAndroid;
+  final LibraryUpdateLockPolicy lockPolicy;
 
   LibraryUpdateRepository({
     required this.discovery,
@@ -233,8 +261,11 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     Future<DiskSpaceInfo> Function(String dirPath)? diskSpaceProvider,
     Future<PatchApplier> Function()? applierProvider,
     Future<void> Function()? sqliteTempDirectoryInitializer,
+    Future<int?> Function(ReleaseAsset)? fullDbSizeProbe,
     bool? isAndroid,
+    this.lockPolicy = const LibraryUpdateLockPolicy(),
   }) : isAndroid = isAndroid ?? Platform.isAndroid,
+       fullDbSizeProbe = fullDbSizeProbe ?? _probeReleaseDbSize,
        dbPathProvider = dbPathProvider ?? DatabaseConstants.getDatabasePath,
        dataRootProvider = dataRootProvider ?? AppPaths.getDataRootPath,
        nowTimestamp = nowTimestamp ?? (() => DateTime.now().toIso8601String()),
@@ -263,12 +294,19 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     }
   }
 
+  static Future<int?> _probeReleaseDbSize(ReleaseAsset asset) {
+    final split = asset.split;
+    final url = split != null && split.parts.isNotEmpty
+        ? split.parts.first.downloadUrl
+        : asset.downloadUrl;
+    return probeZstdFrameContentSize(url);
+  }
+
   /// גודל הקובץ, או null כשהוא חסר/ריק — ה-planner מתעלם מגודל לא ידוע.
-  static int? _fileSizeOrNull(String path) {
+  /// אסינכרוני: stat סינכרוני כאן תוקע את הממשק לשניות בדיסק עמוס (#6396).
+  static Future<int?> _fileSizeOrNull(String path) async {
     try {
-      final file = File(path);
-      if (!file.existsSync()) return null;
-      final size = file.lengthSync();
+      final size = await File(path).length();
       return size > 0 ? size : null;
     } catch (_) {
       return null;
@@ -314,7 +352,7 @@ class LibraryUpdateRepository implements LibraryUpdateService {
         : await _readLocalVersion(versionReader, dbPath);
     final result = await discovery.discover(allowPrerelease: allowPrerelease);
     return planner.plan(
-      localDbSizeBytes: _fileSizeOrNull(dbPath),
+      localDbSizeBytes: await _fileSizeOrNull(dbPath),
       localVersion: local.dbVersion,
       localSchemaVersion: local.schemaVersion,
       hasLocalVersionMeta: local.hasVersionMeta,
@@ -359,7 +397,7 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     // סך-הבתים של ה-hash מהריצה הקודמת — total מדויק למד ההתקדמות (גודל
     // הקובץ הוא הערכת-יתר של ~25%). בריצה הראשונה נופלים לגודל הקובץ.
     final hintFile = File(p.join(cacheDir.path, 'verify_total_bytes.txt'));
-    var verifyTotalHint = _readIntQuietly(hintFile);
+    var verifyTotalHint = await _readIntQuietly(hintFile);
     var lastVerifyDone = 0;
 
     // רמז בתים לכל טבלה — נדרש כשהמניפסט מאפשר אימות חלקי, שאז ה-total הוא
@@ -367,13 +405,14 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     final tableBytesFile = File(
       p.join(cacheDir.path, 'verify_table_bytes.json'),
     );
-    var verifyTableBytes = _readTableBytesQuietly(tableBytesFile);
+    var verifyTableBytes = await _readTableBytesQuietly(tableBytesFile);
 
     // הטבלאות שאף צעד לא אימת — מועמדות לבדיקת סטייה אחרי סיום השרשרת.
     Set<String>? deferredIntersection;
     DeltaManifest? lastAppliedManifest;
 
     var result = const LibraryDeltaApplyResult();
+    final runId = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
     final steps = plan.deltaSteps;
     // לפני בדיקת המקום: patch של תוכנית אחרת שנשאר בקאש תופס גיגה-בייטים
     // שבלעדיהם הבדיקה תיכשל, והניקוי שבסוף לא היה מגיע לעולם.
@@ -455,6 +494,7 @@ class LibraryUpdateRepository implements LibraryUpdateService {
                   report(LibraryUpdatePhase.downloading, waitingForWifi: true),
             );
 
+        var keepPatch = false;
         try {
           // ביטול בדיוק אחרי החילוץ ולפני ההחלה — עוצרים לפני שנוגעים ב-DB.
           _throwIfCancelled(isCancelled);
@@ -472,6 +512,10 @@ class LibraryUpdateRepository implements LibraryUpdateService {
             dbPath: dbPath,
             patchPath: patchPath,
             step: step,
+            runId: runId,
+            stepIndex: i,
+            totalSteps: steps.length,
+            isCancelled: isCancelled,
             verifyTotalBytesHint: verifyTotalHint,
             verifyTableBytesHint: verifyTableBytes,
             onStage: (stage) {
@@ -505,17 +549,20 @@ class LibraryUpdateRepository implements LibraryUpdateService {
               ...stepResult.verifyTableBytes,
             };
             verifyTableBytes = mergedTableBytes;
-            _writeTableBytesQuietly(tableBytesFile, mergedTableBytes);
+            await _writeTableBytesQuietly(tableBytesFile, mergedTableBytes);
           }
           // באימות מלא הדיווח האחרון הוא ה-total המדויק לריצה הבאה.
           if (lastVerifyDone > 0 && deferred.isEmpty) {
             verifyTotalHint = lastVerifyDone;
-            _writeIntQuietly(hintFile, lastVerifyDone);
+            await _writeIntQuietly(hintFile, lastVerifyDone);
           }
+        } on LibraryUpdateDatabaseBusyException {
+          // ה-patch אומת, והנעילה זמנית; הניסיון הבא משתמש בו בלי הורדה מחדש.
+          keepPatch = true;
+          rethrow;
         } finally {
-          await _deleteQuietlyAsync(
-            patchPath,
-          ); // מנקה גם בכשל apply, לא רק בהצלחה.
+          // מנקה גם בכשל apply, לא רק בהצלחה.
+          if (!keepPatch) await _deleteQuietlyAsync(patchPath);
         }
       }
     } catch (error, stackTrace) {
@@ -556,7 +603,19 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     onProgress?.call(
       const LibraryUpdateProgress(phase: LibraryUpdatePhase.refreshing),
     );
-    await refreshService.refreshAfterDbUpdate();
+    try {
+      await refreshService.refreshAfterDbUpdate();
+    } catch (error, stackTrace) {
+      if (!result.hasDatabaseChanges) rethrow;
+      Error.throwWithStackTrace(
+        PartiallyAppliedLibraryDeltaException(
+          cause: error,
+          appliedResult: result,
+          refreshError: error,
+        ),
+        stackTrace,
+      );
+    }
 
     // אחרי שחיבור ה-RO נפתח מחדש והריענון הסתיים — מעבר קריאה
     // בלבד, בלי תור פעולות, כך שניתן להמשיך לקרוא בזמן הבדיקה.
@@ -694,11 +753,11 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     required String dbDir,
     required bool reusableExtracted,
   }) async {
-    if (!cacheDir.existsSync()) cacheDir.createSync(recursive: true);
+    await cacheDir.create(recursive: true);
     int cacheNeeded = 0;
     if (!reusableExtracted) {
       final partial = File(p.join(cacheDir.path, patchFile.file));
-      final resumed = _resumablePatchBytes(partial, patchFile);
+      final resumed = await _resumablePatchBytes(partial, patchFile);
       cacheNeeded =
           (patchFile.size - resumed).clamp(0, patchFile.size) +
           patchFile.uncompressedSize;
@@ -741,13 +800,16 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     }
   }
 
-  int _resumablePatchBytes(File partial, PatchFileEntry patchFile) {
+  Future<int> _resumablePatchBytes(
+    File partial,
+    PatchFileEntry patchFile,
+  ) async {
     try {
-      if (!partial.existsSync()) return 0;
-      final length = partial.lengthSync();
+      if (!await partial.exists()) return 0;
+      final length = await partial.length();
       final sidecar = File(PatchDownloader.resumeSidecarPath(partial.path));
-      if (!sidecar.existsSync()) return 0;
-      final lines = sidecar.readAsStringSync().split('\n');
+      if (!await sidecar.exists()) return 0;
+      final lines = (await sidecar.readAsString()).split('\n');
       if (lines.first != patchFile.sha256) return 0;
       if (length == patchFile.size) return length;
       if (length <= 0 || length > patchFile.size || lines.length < 2) return 0;
@@ -823,9 +885,15 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     // מחולץ ליד ה-DB (אותו filesystem) כדי שה-rename יהיה אטומי.
     final newDbPath = '$dbPath.new';
     final resumeToken = _fullDbResumeToken(asset);
+    final frameSize = await fullDbSizeProbe(asset);
+    _throwIfCancelled(isCancelled);
+    final extractedDbSize = withSafetyMargin(
+      estimatedDatabaseExtractedSize(asset.size, firstFrameSize: frameSize),
+    );
     await ensureDiskSpaceForFullDownload(
       archivePath: archivePath,
-      archiveNeeded: await additionalDownloadBytes(
+      extractedDbSize: extractedDbSize,
+      archiveSpace: await additionalDownloadSpace(
         destPath: archivePath,
         identity: resumeToken,
         size: asset.size,
@@ -949,7 +1017,7 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     for (final step in plan.deltaSteps) {
       final patchFile = step.manifest.patchFiles.first;
       final partial = File(p.join(cacheDir, patchFile.file));
-      if (_resumablePatchBytes(partial, patchFile) > 0) return true;
+      if (await _resumablePatchBytes(partial, patchFile) > 0) return true;
     }
     return false;
   }
@@ -962,17 +1030,14 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     _deleteQuietly('$dbPath-shm');
   }
 
-  /// אומדן גודל ה-DB המחולץ — ה-release מדווח רק את הגודל הדחוס, לכן קבוע
-  /// עם מרווח ביטחון. יש להגדילו אם ה-DB יגדל מעבר לכך.
-  static const int _extractedDbSizeEstimate = 6979321856; // 6.5GB
-
   /// זורק [LibraryUpdateDiskSpaceException] אם אין מקום להורדה ולחילוץ.
   /// מקום פנוי לא-ידוע (freeBytes==-1) אינו חוסם — עדיף לנסות מלחסום בטעות.
   @visibleForTesting
   Future<void> ensureDiskSpaceForFullDownload({
     required String archivePath,
-    required int archiveNeeded,
+    required DownloadSpace archiveSpace,
     required String dbDir,
+    required int extractedDbSize,
   }) async {
     final archiveInfo = await diskSpaceProvider(p.dirname(archivePath));
     final extractInfo = await diskSpaceProvider(dbDir);
@@ -986,7 +1051,10 @@ class LibraryUpdateRepository implements LibraryUpdateService {
       isAndroid: isAndroid,
     );
     if (sameVolume) {
-      final needed = archiveNeeded + _extractedDbSizeEstimate;
+      final needed = math.max(
+        archiveSpace.peak,
+        archiveSpace.retained + extractedDbSize,
+      );
       if (archiveInfo.freeBytes >= 0 && archiveInfo.freeBytes < needed) {
         throw LibraryUpdateDiskSpaceException(
           'אין מספיק מקום פנוי בכונן: נדרש ~${gb(needed)}GB להורדה ולחילוץ '
@@ -995,17 +1063,17 @@ class LibraryUpdateRepository implements LibraryUpdateService {
       }
       return;
     }
-    if (archiveInfo.freeBytes >= 0 && archiveInfo.freeBytes < archiveNeeded) {
+    if (archiveInfo.freeBytes >= 0 &&
+        archiveInfo.freeBytes < archiveSpace.peak) {
       throw LibraryUpdateDiskSpaceException(
-        'אין מספיק מקום פנוי להורדת הספרייה: נדרש ~${gb(archiveNeeded)}GB, '
+        'אין מספיק מקום פנוי להורדת הספרייה: נדרש ~${gb(archiveSpace.peak)}GB, '
         'פנוי ${gb(archiveInfo.freeBytes)}GB',
       );
     }
-    if (extractInfo.freeBytes >= 0 &&
-        extractInfo.freeBytes < _extractedDbSizeEstimate) {
+    if (extractInfo.freeBytes >= 0 && extractInfo.freeBytes < extractedDbSize) {
       throw LibraryUpdateDiskSpaceException(
         'אין מספיק מקום פנוי לחילוץ הספרייה: '
-        'נדרש ~${gb(_extractedDbSizeEstimate)}GB, '
+        'נדרש ~${gb(extractedDbSize)}GB, '
         'פנוי ${gb(extractInfo.freeBytes)}GB',
       );
     }
@@ -1083,8 +1151,9 @@ class LibraryUpdateRepository implements LibraryUpdateService {
       // ייתכן שהפעולה המתינה זמן רב מאחורי כתיבה אחרת. ביטול שהגיע בזמן
       // ההמתנה חייב לעצור לפני סגירת ה-runtime ולפני יצירת גיבוי כבד.
       _throwIfCancelled(isCancelled);
+      Future<void>? backupCleanup;
       // rename על מסד פתוח נכשל ב-Windows.
-      await accessGate.runExclusive(
+      final replacement = accessGate.runExclusive<void>(
         dbPath: dbPath,
         body: (scope) async {
           var recoveryStarted = false;
@@ -1101,22 +1170,11 @@ class LibraryUpdateRepository implements LibraryUpdateService {
             _throwIfCancelled(isCancelled);
             _deleteDbWithSidecarsQuietly(dbPath);
             File(newDbPath).renameSync(dbPath);
-            scope.markDbReplaced();
             _deleteQuietly('$newDbPath-wal');
             _deleteQuietly('$newDbPath-shm');
-            recovery.finishSuccess(dbPath);
-            DbReadWorker.corruptDatabaseDetected.value = false;
-            // מסמנים את נקודת האל-חזור לפני ה-await של reopen. כך ה-BLoC חוסם
-            // Cancel/Reset גם אם הפתיחה מחדש או ריענון ה-runtime נמשכים/נכשלים.
-            try {
-              onDbReplaced?.call();
-            } catch (error, stackTrace) {
-              // callback הוא התראה בלבד; אסור שכשל במאזין יגלגל לאחור DB תקין
-              // אחרי שגיבוי ההתאוששות כבר נוקה.
-              debugPrint(
-                'Full DB replacement callback failed: $error\n$stackTrace',
-              );
-            }
+            final cleanup = recovery.finishSuccessAsync(dbPath);
+            cleanup.ignore();
+            backupCleanup = cleanup;
           } catch (error) {
             // לפני beginApply אין לפעולה הזו artifacts משלה; rollback בשלב הזה
             // עלול לגעת בטעות בגיבוי ישן שאינו שייך לריצה הנוכחית.
@@ -1126,8 +1184,23 @@ class LibraryUpdateRepository implements LibraryUpdateService {
             }
             rethrow;
           }
+
+          scope.markDbReplaced();
+          DbReadWorker.corruptDatabaseDetected.value = false;
+          // מסמנים את נקודת האל-חזור לפני ה-await של reopen. כך ה-BLoC חוסם
+          // Cancel/Reset גם אם הפתיחה מחדש או ריענון ה-runtime נמשכים/נכשלים.
+          try {
+            onDbReplaced?.call();
+          } catch (error, stackTrace) {
+            // ההודעה למאזין היא best-effort אחרי השלמת ההחלפה.
+            debugPrint(
+              'Full DB replacement callback failed: $error\n$stackTrace',
+            );
+          }
         },
       );
+      // פותחים את המסד לפני ההמתנה לניקוי, שעדיין מוגן בתור ובנעילות.
+      await replacement.whenComplete(() => backupCleanup);
     });
   }
 
@@ -1137,6 +1210,10 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     required String dbPath,
     required String patchPath,
     required PatchEdge step,
+    required String runId,
+    required int stepIndex,
+    required int totalSteps,
+    bool Function()? isCancelled,
     int? verifyTotalBytesHint,
     Map<String, int>? verifyTableBytesHint,
     void Function(String stage)? onStage,
@@ -1145,19 +1222,44 @@ class LibraryUpdateRepository implements LibraryUpdateService {
   }) {
     return DatabaseLibraryProvider.operationQueue.enqueue(() async {
       await initializeSqliteTempDirectory();
+      _throwIfCancelled(isCancelled);
+      final report = LibraryUpdateLockReport(
+        runId: runId,
+        fromVersion: step.fromVersion,
+        toVersion: step.toVersion,
+        stepIndex: stepIndex,
+        totalSteps: totalSteps,
+        dbPath: dbPath,
+      );
+      final journalTimeout = lockPolicy.journalModeBusyTimeout;
       // WAL מאפשר לקוראים להמשיך לקרוא את ה-snapshot שלפני העדכון בזמן
       // שהאיזולייט כותב — בלי לסגור את חיבור ה-RO (שחסם פתיחת ספרים לדקות).
       // קריאה ארוכה חוסמת את ההמרה, ולכן סוגרים את הקוראים רק לרגע ההמרה.
-      var walFailure = await _trySetJournalMode(dbPath, 'WAL');
-      final readersClosed = walFailure != null;
+      var walAttempt = await LibraryDbLocks.setJournalMode(
+        dbPath,
+        'WAL',
+        journalTimeout,
+      );
+      report.walAttempts.add(walAttempt);
+      final readersClosed = walAttempt.failure != null;
       if (readersClosed) {
         await SqliteDataProvider.instance.closeForExternalWrite();
-        walFailure = await _trySetJournalMode(dbPath, 'WAL');
+        walAttempt = await LibraryDbLocks.setJournalMode(
+          dbPath,
+          'WAL',
+          journalTimeout,
+        );
+        report.walAttempts.add(walAttempt);
       }
+      final walFailure = walAttempt.failure;
       final concurrentReads = walFailure == null;
-      if (!concurrentReads) {
+      if (walFailure != null) {
         // הקוראים נשארים סגורים למשך הכתיבה (המסלול הישן).
-        _logJournalModeFailure('WAL', walFailure);
+        _logJournalModeFailure(
+          'WAL',
+          walFailure,
+          details: report.toDetails(applyStarted: false),
+        );
       }
       SqliteDataProvider.instance.keepWalJournal = concurrentReads;
       if (concurrentReads && readersClosed) {
@@ -1168,9 +1270,20 @@ class LibraryUpdateRepository implements LibraryUpdateService {
           rethrow;
         }
       }
+      Object? failure;
+      LibraryUpdateDatabaseBusyException? busyFailure;
+      var applyStarted = false;
+      final applyTimer = Stopwatch()..start();
       try {
+        // PatchApplier פותח transaction רגיל, שתופס נעילת כתיבה רק בכתיבה
+        // הראשונה; לכן במסלול ללא WAL מוודאים מראש שאפשר לתפוס אותה.
+        if (!concurrentReads) {
+          await _requireWriteLock(dbPath, report, isCancelled);
+        }
+        _throwIfCancelled(isCancelled);
         // ללא גיבוי מלא: ה-apply עטוף ב-transaction יחיד של SQLite, אז קריסה
         // באמצע מתגלגלת אחורה אוטומטית — ה-DB תמיד נשאר תקין (מקור או יעד).
+        applyStarted = true;
         await recovery.beginApply(
           dbPath: dbPath,
           fromVersion: step.fromVersion,
@@ -1185,21 +1298,44 @@ class LibraryUpdateRepository implements LibraryUpdateService {
           manifest: step.manifest,
           verifyTotalBytesHint: verifyTotalBytesHint,
           verifyTableBytesHint: verifyTableBytesHint,
-          onStage: onStage,
+          onStage: (stage) {
+            report.lastStage = stage;
+            onStage?.call(stage);
+          },
           onVerifyProgress: onVerifyProgress,
           onApplyProgress: onApplyProgress,
         );
         DbReadWorker.clearBookCacheIfRunning();
         recovery.finishSuccess(dbPath);
         return booksTouched;
-      } catch (error) {
-        await recovery.rollback(dbPath);
+      } catch (error, stackTrace) {
+        failure = error;
+        report.applyElapsedMs = applyTimer.elapsedMilliseconds;
+        if (applyStarted) {
+          report.rollbackResult = await _rollbackQuietly(dbPath);
+        }
         if (error is sqlite3.SqliteException && error.resultCode == 8) {
           throw LibraryUpdateReadOnlyException(p.dirname(dbPath));
         }
-        rethrow;
+        final sqliteError = sqliteBusyCause(error);
+        busyFailure = switch (error) {
+          LibraryUpdateDatabaseBusyException() => error,
+          _ when sqliteError != null => LibraryUpdateDatabaseBusyException(
+            stage: 'apply',
+            primaryCode: sqliteError.resultCode,
+            extendedCode: sqliteError.extendedResultCode,
+            cause: sqliteError,
+          ),
+          _ => null,
+        };
+        final busy = busyFailure;
+        if (busy == null) rethrow;
+        await _collectBusyDiagnostics(dbPath, patchPath, busy, report);
+        Error.throwWithStackTrace(busy, stackTrace);
       } finally {
         SqliteDataProvider.instance.keepWalJournal = false;
+        Object? cleanupError;
+        StackTrace? cleanupStack;
         try {
           if (concurrentReads) {
             // היציאה מ-WAL דורשת שאין חיבורים אחרים — סוגרים לרגע את ה-RO,
@@ -1214,59 +1350,158 @@ class LibraryUpdateRepository implements LibraryUpdateService {
               // העדכון כבר נשמר; worker תקוע רק מונע את החזרה ל-DELETE.
               _logJournalModeFailure('DELETE', error.message);
             }
-            final revertFailure = await _trySetJournalMode(
+            final revert = await LibraryDbLocks.setJournalMode(
               dbPath,
               'DELETE',
+              journalTimeout,
             );
-            if (revertFailure != null) {
-              _logJournalModeFailure('DELETE', revertFailure);
+            if (revert.failure != null) {
+              _logJournalModeFailure('DELETE', revert.failure!);
             }
           }
-        } finally {
+        } catch (error, stackTrace) {
+          cleanupError = error;
+          cleanupStack = stackTrace;
+        }
+        try {
           await SqliteDataProvider.instance.reopenAfterExternalWrite();
+          report.reopenResult = 'ok';
+        } catch (error, stackTrace) {
+          report.reopenResult = 'failed: ${error.runtimeType}';
+          cleanupError ??= error;
+          cleanupStack ??= stackTrace;
+        }
+        final busy = busyFailure;
+        if (busy != null) _logBusyFailure(busy, report);
+        if (cleanupError != null) {
+          // כשל ההחלה המקורי הוא הסיבה שהמשתמש צריך לראות; ניקוי שנכשל אחריו
+          // נרשם בלבד.
+          if (failure == null) {
+            Error.throwWithStackTrace(cleanupError, cleanupStack!);
+          }
+          _logUpdateCleanupFailure(cleanupError);
         }
       }
     });
   }
 
-  // ב-release אין debugPrint, ורק errors.txt יכול להסביר למה פתיחת ספרים
-  // נחסמה בזמן העדכון (נסיגה לסגירת חיבור ה-RO).
-  void _logJournalModeFailure(String mode, String reason) {
+  /// מוודא שאף חיבור אחר לא מחזיק את המסד, בניסיונות חוזרים מוגבלים. נכשל
+  /// רק על SQLITE_BUSY: שגיאה אחרת (הרשאות, קובץ פגום) מתגלה ב-apply עצמו.
+  Future<void> _requireWriteLock(
+    String dbPath,
+    LibraryUpdateLockReport report,
+    bool Function()? isCancelled,
+  ) async {
+    final policy = lockPolicy;
+    for (var attempt = 1; ; attempt++) {
+      // עדיין לפני כל שינוי במסד, ולכן ביטול כאן בטוח.
+      _throwIfCancelled(isCancelled);
+      final timer = Stopwatch()..start();
+      try {
+        await LibraryDbLocks.acquireExclusiveWriteLock(
+          dbPath,
+          policy.writeLockBusyTimeout,
+        );
+        report.writeLockAttempts.add((
+          acquired: true,
+          code: null,
+          extendedCode: null,
+          elapsedMs: timer.elapsedMilliseconds,
+        ));
+        return;
+      } on sqlite3.SqliteException catch (error, stackTrace) {
+        _throwIfCancelled(isCancelled);
+        report.writeLockAttempts.add((
+          acquired: false,
+          code: error.resultCode,
+          extendedCode: error.extendedResultCode,
+          elapsedMs: timer.elapsedMilliseconds,
+        ));
+        if (error.resultCode != sqliteBusyCode) return;
+        if (attempt >= policy.writeLockAttempts) {
+          Error.throwWithStackTrace(
+            LibraryUpdateDatabaseBusyException(
+              stage: 'write-lock',
+              primaryCode: error.resultCode,
+              extendedCode: error.extendedResultCode,
+              cause: error,
+            ),
+            stackTrace,
+          );
+        }
+      }
+      await Future<void>.delayed(policy.writeLockRetryDelay);
+    }
+  }
+
+  /// rollback שנכשל אינו מחליף את הכשל המקורי של ההחלה.
+  Future<String> _rollbackQuietly(String dbPath) async {
+    try {
+      await recovery.rollback(dbPath);
+      return 'ok';
+    } catch (error) {
+      _logUpdateCleanupFailure(error);
+      return 'failed: ${error.runtimeType}';
+    }
+  }
+
+  Future<void> _collectBusyDiagnostics(
+    String dbPath,
+    String patchPath,
+    LibraryUpdateDatabaseBusyException busy,
+    LibraryUpdateLockReport report,
+  ) async {
+    report.failureStage = busy.stage;
+    try {
+      report.afterFailureProbe = await LibraryDbLocks.probeAfterFailure(
+        dbPath: dbPath,
+        patchPath: patchPath,
+      );
+      report.dbVersionAfter = (await _readLocalVersion(
+        versionReader,
+        dbPath,
+      )).dbVersion;
+    } catch (_) {
+      // האבחון הוא best-effort ואינו מחליף את שגיאת הנעילה.
+    }
+  }
+
+  void _logBusyFailure(
+    LibraryUpdateDatabaseBusyException busy,
+    LibraryUpdateLockReport report,
+  ) {
     try {
       ErrorLogFile.appendInBackground(
-        title: 'Library Update: journal_mode=$mode failed',
-        error: reason,
+        title: 'Library Update: database busy',
+        error: describeSqliteError(busy.cause ?? busy),
+        details: report.toDetails(),
       );
     } catch (_) {}
   }
 
-  /// ממיר את מצב היומן של [dbPath]; מחזיר null בהצלחה, אחרת את סיבת הכשל.
-  /// רץ ב-isolate: פתיחת הכתיבה וה-busy_timeout לא יחסמו את ה-UI.
-  static Future<String?> _trySetJournalMode(String dbPath, String mode) =>
-      Isolate.run(() => _setJournalMode(dbPath, mode));
-
-  /// ההמרה דורשת נעילה בלעדית קצרה — busy_timeout מכסה קריאות קצרות שבאמצע.
-  static String? _setJournalMode(String dbPath, String mode) {
+  void _logUpdateCleanupFailure(Object error) {
     try {
-      final db = sqlite3.sqlite3.open(dbPath);
-      try {
-        db.execute('PRAGMA busy_timeout = 5000');
-        if (mode == 'DELETE') {
-          db.execute('PRAGMA wal_checkpoint(TRUNCATE)');
-        }
-        final result = db.select('PRAGMA journal_mode=$mode');
-        final actual = result.isEmpty
-            ? null
-            : result.first.values.first?.toString().toLowerCase();
-        return actual == mode.toLowerCase()
-            ? null
-            : 'journal_mode stayed ${actual ?? 'unknown'}';
-      } finally {
-        db.close();
-      }
-    } catch (e) {
-      return e.toString();
-    }
+      ErrorLogFile.appendInBackground(
+        title: 'Library Update: cleanup after failed apply',
+        error: error,
+      );
+    } catch (_) {}
+  }
+
+  // ב-release אין debugPrint, ורק errors.txt יכול להסביר למה פתיחת ספרים
+  // נחסמה בזמן העדכון (נסיגה לסגירת חיבור ה-RO).
+  void _logJournalModeFailure(
+    String mode,
+    String reason, {
+    Map<String, String?> details = const {},
+  }) {
+    try {
+      ErrorLogFile.appendInBackground(
+        title: 'Library Update: journal_mode=$mode failed',
+        error: reason,
+        details: details,
+      );
+    } catch (_) {}
   }
 
   // מאזין לתת-שלבי ה-apply דרך ReceivePort ומעביר ל-onStage (רץ ב-main isolate).
@@ -1421,27 +1656,27 @@ class LibraryUpdateRepository implements LibraryUpdateService {
   static double? _fraction(int done, int total) =>
       total > 0 ? (done / total).clamp(0.0, 1.0) : null;
 
-  static int? _readIntQuietly(File file) {
+  static Future<int?> _readIntQuietly(File file) async {
     try {
-      if (!file.existsSync()) return null;
-      final value = int.tryParse(file.readAsStringSync().trim());
+      if (!await file.exists()) return null;
+      final value = int.tryParse((await file.readAsString()).trim());
       return (value != null && value > 0) ? value : null;
     } catch (_) {
       return null;
     }
   }
 
-  static void _writeIntQuietly(File file, int value) {
+  static Future<void> _writeIntQuietly(File file, int value) async {
     try {
-      file.parent.createSync(recursive: true);
-      file.writeAsStringSync('$value');
+      await file.parent.create(recursive: true);
+      await file.writeAsString('$value');
     } catch (_) {}
   }
 
-  static Map<String, int>? _readTableBytesQuietly(File file) {
+  static Future<Map<String, int>?> _readTableBytesQuietly(File file) async {
     try {
-      if (!file.existsSync()) return null;
-      final decoded = jsonDecode(file.readAsStringSync());
+      if (!await file.exists()) return null;
+      final decoded = jsonDecode(await file.readAsString());
       if (decoded is! Map) return null;
       final result = <String, int>{};
       decoded.forEach((key, value) {
@@ -1453,10 +1688,13 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     }
   }
 
-  static void _writeTableBytesQuietly(File file, Map<String, int> value) {
+  static Future<void> _writeTableBytesQuietly(
+    File file,
+    Map<String, int> value,
+  ) async {
     try {
-      file.parent.createSync(recursive: true);
-      file.writeAsStringSync(jsonEncode(value));
+      await file.parent.create(recursive: true);
+      await file.writeAsString(jsonEncode(value));
     } catch (_) {}
   }
 }

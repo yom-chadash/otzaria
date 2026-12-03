@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:positioned_sliver_list/positioned_sliver_list.dart'
+    show SuperListView;
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria/theme/theme_exports.dart';
 import 'package:otzaria/widgets/layout/tool_results_header.dart';
@@ -175,14 +177,16 @@ class _AcronymsDictionaryScreenState extends State<AcronymsDictionaryScreen>
       loadError: _loadFailed ? 'טעינת המילון נכשלה' : null,
       onRetry: _loadDictionary,
       topBar: AppTopBar(
-        center: OtzariaSearchField(
-          controller: _searchController,
-          focusNode: _searchFocusNode,
-          icon: OtzariaIcons.search_in_quote_24_regular,
-          hintText: 'חפש ראשי תיבות...',
-          autofocus: true,
-          onChanged: _performSearch,
-          onClear: () => setState(() => _filteredResults = []),
+        center: AppTopBarField(
+          child: OtzariaSearchField(
+            controller: _searchController,
+            focusNode: _searchFocusNode,
+            icon: OtzariaIcons.search_in_quote_24_regular,
+            hintText: 'חפש ראשי תיבות...',
+            autofocus: true,
+            onChanged: _performSearch,
+            onClear: () => setState(() => _filteredResults = []),
+          ),
         ),
       ),
       body: _buildResultsList(),
@@ -212,7 +216,7 @@ class _AcronymsDictionaryScreenState extends State<AcronymsDictionaryScreen>
               : '${_filteredResults.length} תוצאות',
         ),
         Expanded(
-          child: ListView.builder(
+          child: SuperListView.builder(
             padding: const EdgeInsets.all(AppTokens.spaceMD),
             itemCount: _filteredResults.length,
             itemBuilder: (context, index) {

@@ -30,8 +30,24 @@ BookSearchQuery _query(String text) => BookSearchQuery(
   normalizedQuery: text,
 );
 
-List<int> _direct(List<BookSearchEntry> entries, String text) =>
-    PreparedBookSearchIndex(entries).search(_query(text));
+Matcher _direct(List<BookSearchEntry> entries, String text) {
+  final expected = PreparedBookSearchIndex(entries).search(_query(text));
+  return isA<BookSearchMatches>()
+      .having((m) => m.indices, 'indices', expected.indices)
+      .having((m) => m.kinds, 'kinds', expected.kinds);
+}
+
+class _CountedEntry extends BookSearchEntry {
+  _CountedEntry() : super(index: 0, title: 'שולחן', author: '', topics: '');
+
+  int comparisons = 0;
+
+  @override
+  bool sameAs(BookSearchEntry other) {
+    comparisons++;
+    return super.sameAs(other);
+  }
+}
 
 void main() {
   late BookSearchWorker worker;
@@ -49,6 +65,35 @@ void main() {
     expect(worker.usesWorker, isTrue);
   });
 
+  test('FIFO handles a burst of queued searches without reordering', () async {
+    final entries = _entries();
+    final queries = [
+      'שולחן',
+      'חיים',
+      'הלכה',
+      'מב',
+      'ערוך',
+      'ברורה',
+      'ביאור',
+      'שולחן ערוך',
+      'החפץ',
+      'טור',
+    ];
+    final completionOrder = <String>[];
+    final pending = [
+      for (final text in queries)
+        worker.search(entries, _query(text)).then((result) {
+          completionOrder.add(text);
+          return result;
+        }),
+    ];
+    final results = await Future.wait(pending);
+    expect(completionOrder, queries);
+    for (var i = 0; i < queries.length; i++) {
+      expect(results[i], _direct(entries, queries[i]), reason: queries[i]);
+    }
+  });
+
   test('uploads the index only when the entries change', () async {
     await worker.search(_entries(), _query('שולחן'));
     await worker.search(_entries(), _query('שולחן ערוך'));
@@ -61,6 +106,22 @@ void main() {
     );
     expect(worker.indexUploads, 2);
   });
+
+  test(
+    'only compares an equivalent replacement catalog on its first use',
+    () async {
+      final first = _CountedEntry();
+      final replacement = <BookSearchEntry>[_CountedEntry()];
+      await worker.search([first], _query('שולחן'));
+      for (var i = 0; i < 4; i++) {
+        expect((await worker.search(replacement, _query('שולחן'))).indices, [
+          0,
+        ]);
+      }
+      expect(first.comparisons, 1);
+      expect(worker.indexUploads, 1);
+    },
+  );
 
   test('a newer search with the same key supersedes the older one', () async {
     final key = Object();

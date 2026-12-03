@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -430,6 +431,56 @@ void main() {
       }
     });
 
+    testWidgets('סינון דליל ניגש רק למועמדים ושומר את סדר הקטלוג', (
+      tester,
+    ) async {
+      const path = '/תנ"ך';
+      final library = makeLibraryFrom([
+        makeCategory(
+          'תנ"ך',
+          books: [
+            makeBook(1, 'ספר ראשון', path)..order = 1,
+            makeBook(2, 'ספר שני', path)..order = 2,
+            for (var id = 3; id <= 2000; id++) makeBook(id, 'ספר $id', path),
+          ],
+        ),
+        makeCategory('משנה', books: [makeBook(1, 'ספר משנה', path)]),
+      ]);
+      final counts = _CountingFacetCounts({
+        '$path/id:2': -1,
+        '$path/id:3': 0,
+        '$path/id:1': 3,
+        '/': 3,
+      });
+      List<String> shownTitles() => [
+        for (final tile in tester.widgetList<NavTreeTile>(
+          find.byType(NavTreeTile),
+        ))
+          tile.title,
+      ];
+
+      await pumpTree(
+        tester,
+        library: library,
+        facetCounts: counts,
+        filterQuery: 'ספר',
+      );
+      expect(shownTitles(), ['ספר ראשון', 'ספר שני', 'ספר משנה']);
+      expect(counts.lookups, lessThan(32));
+
+      counts['$path/id:1'] = 0;
+      counts['$path/id:3'] = 3;
+      counts.lookups = 0;
+      await pumpTree(
+        tester,
+        library: library,
+        facetCounts: counts,
+        filterQuery: 'ספר',
+      );
+      expect(shownTitles(), ['ספר שני', 'ספר 3']);
+      expect(counts.lookups, lessThan(32));
+    });
+
     testWidgets(
       'סינון בשתי מילים אינו תלוי בסדר או במילת ביניים (#4464)',
       (tester) async {
@@ -628,6 +679,65 @@ void main() {
     });
   });
 
+  testWidgets('עדכון ספירות וסינון חולקים את סדר הקטלוג', (tester) async {
+    const categoryPath = '/תנ"ך';
+    final books = List.generate(
+      192,
+      (i) => _OrderCountingBook(i + 1, 'ספר ${i + 1}', 192 - i, categoryPath),
+    );
+    final library = makeLibraryFrom([
+      makeCategory(
+        'תנ"ך',
+        books: [...books, makeBook(192, 'כפול', categoryPath)],
+      ),
+    ]);
+    int orderReads() => books.fold(0, (total, book) => total + book.orderReads);
+
+    for (var count = 1; count <= 10; count++) {
+      final readsBefore = orderReads();
+      await pumpTree(
+        tester,
+        library: library,
+        expansion: const {categoryPath: true},
+        facetCounts: {
+          '/': count,
+          categoryPath: count,
+          '$categoryPath/id:192': count,
+        },
+      );
+      expect(find.text('ספר 192'), findsOneWidget);
+      expect(find.text('כפול'), findsNothing);
+      expect(find.text('($count)'), findsWidgets);
+      if (count == 1) {
+        expect(orderReads(), greaterThan(readsBefore));
+      } else {
+        expect(orderReads(), readsBefore);
+      }
+    }
+
+    final readsBeforeFilter = orderReads();
+    await pumpTree(
+      tester,
+      library: library,
+      filterQuery: 'ספר 192',
+      facetCounts: const {'$categoryPath/id:192': 3},
+    );
+    expect(find.text('ספר 192'), findsOneWidget);
+    expect(orderReads(), readsBeforeFilter);
+
+    final replacement = makeLibraryFrom([
+      makeCategory('תנ"ך', books: [makeBook(192, 'מהדורה אחרת', categoryPath)]),
+    ]);
+    await pumpTree(
+      tester,
+      library: replacement,
+      expansion: const {categoryPath: true},
+      facetCounts: const {'/': 1, categoryPath: 1, '$categoryPath/id:192': 1},
+    );
+    expect(find.text('מהדורה אחרת'), findsOneWidget);
+    expect(find.text('ספר 192'), findsNothing);
+  });
+
   group('הסינון הפעיל חייב להישאר גלוי בעץ', () {
     Library nestedLibrary() => makeLibraryFrom([
       makeCategory(
@@ -679,6 +789,58 @@ void main() {
       expect(find.text('תהילים'), findsOneWidget);
       // ענף שאינו בדרך אל הבחירה נשאר סגור.
       expect(find.text('משנה'), findsOneWidget);
+    });
+
+    testWidgets('פתיחת ענפים עוקבת אחרי נתיב הבחירה באותו אוסף בחירות', (
+      tester,
+    ) async {
+      final library = makeLibraryFrom([
+        makeCategory(
+          'תורה',
+          subCategories: [
+            makeCategory(
+              'פירוש',
+              books: [makeBook(7, 'ספר ראשון', '/תורה/פירוש')],
+            ),
+            makeCategory(
+              'פירושים',
+              books: [makeBook(8, 'ספר שני', '/תורה/פירושים')],
+            ),
+          ],
+        ),
+      ]);
+      final selected = {
+        for (var i = 0; i < 2000; i++) '/ארכיון/ענף$i/id:$i',
+        '/תורה/פירושים/id:8',
+      };
+      const counts = {
+        '/': 2,
+        '/תורה': 2,
+        '/תורה/פירוש': 1,
+        '/תורה/פירוש/id:7': 1,
+        '/תורה/פירושים': 1,
+        '/תורה/פירושים/id:8': 1,
+      };
+      await pumpTree(
+        tester,
+        library: library,
+        facetCounts: counts,
+        selectedFacets: selected,
+      );
+      expect(find.text('ספר ראשון'), findsNothing);
+      expect(find.text('ספר שני'), findsOneWidget);
+
+      selected
+        ..remove('/תורה/פירושים/id:8')
+        ..add('/תורה/פירוש/id:7');
+      await pumpTree(
+        tester,
+        library: library,
+        facetCounts: counts,
+        selectedFacets: selected,
+      );
+      expect(find.text('ספר ראשון'), findsOneWidget);
+      expect(find.text('ספר שני'), findsNothing);
     });
 
     testWidgets('כיווץ ידני גובר על הפתיחה האוטומטית', (tester) async {
@@ -844,6 +1006,26 @@ void main() {
       tester,
     ) async {
       const scope = {'/תנ"ך/כתובים/id:7', '/תנ"ך/כתובים/id:8', '/משנה'};
+      await pumpTree(
+        tester,
+        library: ketuvimLibrary(),
+        facetCounts: ketuvimCounts,
+        selectedFacets: scope,
+        scopeFacets: scope,
+      );
+
+      expect(find.text('תהילים'), findsOneWidget);
+      expect(find.text('משלי'), findsNothing);
+      expect(find.text('משנה'), findsNothing);
+    });
+
+    testWidgets('היקף גדול אינו מצמיד ספרים בספירה אפס', (tester) async {
+      final scope = {
+        for (var i = 0; i < 2000; i++) '/ארכיון/ענף$i/id:$i',
+        '/תנ"ך/כתובים/id:7',
+        '/תנ"ך/כתובים/id:8',
+        '/משנה',
+      };
       await pumpTree(
         tester,
         library: ketuvimLibrary(),
@@ -1173,4 +1355,29 @@ void main() {
       expect(find.text('סדר זרעים'), findsNothing);
     });
   });
+}
+
+class _OrderCountingBook extends TextBook {
+  _OrderCountingBook(int id, String title, int order, String categoryPath)
+    : super(id: id, title: title, order: order, categoryPath: categoryPath);
+
+  int orderReads = 0;
+
+  @override
+  int get order {
+    orderReads++;
+    return super.order;
+  }
+}
+
+class _CountingFacetCounts extends MapView<String, int> {
+  _CountingFacetCounts(super.map);
+
+  int lookups = 0;
+
+  @override
+  int? operator [](Object? key) {
+    lookups++;
+    return super[key];
+  }
 }

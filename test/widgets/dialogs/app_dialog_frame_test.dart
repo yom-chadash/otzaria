@@ -101,6 +101,109 @@ void main() {
     expect(find.text('התקנה'), findsNothing);
   });
 
+  group('action rows stay at the directional end (#6262)', () {
+    for (final direction in TextDirection.values) {
+      for (final width in [800.0, 360.0]) {
+        for (final layout in [
+          'single row',
+          'full-width notice',
+          'wrapped actions',
+        ]) {
+          final withNotice = layout == 'full-width notice';
+          testWidgets('$direction / $width / $layout', (
+            tester,
+          ) async {
+            tester.view.physicalSize = Size(width, 700);
+            tester.view.devicePixelRatio = 1;
+            addTearDown(tester.view.reset);
+            const surface = Key('action-alignment-surface');
+            const notice = Key('action-alignment-notice');
+            const cancel = Key('action-alignment-cancel');
+            const submit = Key('action-alignment-submit');
+            await tester.pumpWidget(
+              MaterialApp(
+                home: MediaQuery(
+                  data: MediaQueryData(
+                    size: Size(width, 700),
+                    textScaler: TextScaler.linear(1.3),
+                  ),
+                  child: Directionality(
+                    textDirection: direction,
+                    child: AppDialogFrame(
+                      title: 'Report',
+                      icon: FluentIcons.person_feedback_24_regular,
+                      size: AppDialogSize.large,
+                      surfaceKey: surface,
+                      actions: [
+                        if (withNotice)
+                          const SizedBox(
+                            key: notice,
+                            width: double.infinity,
+                            child: Text('Offline'),
+                          ),
+                        ActionButton.neutral(
+                          key: cancel,
+                          text: 'Cancel',
+                          onPressed: () {},
+                        ),
+                        if (layout == 'wrapped actions')
+                          SizedBox(
+                            width: 200,
+                            child: ActionButton.neutral(
+                              text: 'Save',
+                              onPressed: () {},
+                            ),
+                          ),
+                        ActionButton.recommended(
+                          key: submit,
+                          text: 'Send',
+                          onPressed: () {},
+                        ),
+                      ],
+                      child: const SizedBox(height: 80),
+                    ),
+                  ),
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+            final frame = tester.getRect(find.byKey(surface));
+            final primary = tester.getRect(find.byKey(submit));
+            final secondary = tester.getRect(find.byKey(cancel));
+            final padding = AppTokens.dialogPadding.resolve(direction);
+            final rtl = direction == TextDirection.rtl;
+            expect(
+              rtl ? primary.left : primary.right,
+              closeTo(
+                rtl ? frame.left + padding.left : frame.right - padding.right,
+                0.5,
+              ),
+              reason: 'Every action row stays at the end, including below a full-width notice.',
+            );
+            expect(
+              secondary.top < primary.top ||
+                  (rtl
+                      ? secondary.center.dx > primary.center.dx
+                      : secondary.center.dx < primary.center.dx),
+              isTrue,
+              reason: 'Secondary and primary actions retain their directional order.',
+            );
+            if (withNotice) {
+              expect(
+                primary.top,
+                greaterThan(tester.getRect(find.byKey(notice)).bottom),
+              );
+            }
+            if (layout == 'wrapped actions' && width == 360) {
+              expect(primary.top, greaterThan(secondary.bottom));
+            }
+            expect(tester.takeException(), isNull);
+          });
+        }
+      }
+    }
+  });
+
   group('AppDialogFrame — fitTitle', () {
     testWidgets('הכותרת בשורה אחת ב-FittedBox עם BoxFit.scaleDown', (
       tester,
@@ -478,6 +581,70 @@ void main() {
       );
       expect(size.width, AppDialogSize.large.width);
       expect(size.height, lessThan(600));
+    });
+  });
+
+  // q9 B: קו מעל הכפתורים רק כשהגוף הגולל ממשיך מתחת לחלק הגלוי.
+  group('קו מעל שורת הפעולות', () {
+    Future<void> pumpFrame(
+      WidgetTester tester, {
+      required bool scrollable,
+      int lines = 40,
+    }) async {
+      tester.view.physicalSize = const Size(800, 600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Material(
+            child: AppDialogFrame(
+              title: 'כותרת',
+              icon: FluentIcons.list_24_regular,
+              scrollable: scrollable,
+              actions: [ActionButton.neutral(text: 'סגור', onPressed: () {})],
+              child: Column(
+                children: [
+                  for (var i = 0; i < lines; i++)
+                    SizedBox(height: 30, child: Text('שורה $i')),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Color? lineColor(WidgetTester tester) => tester
+        .widget<ColoredBox>(
+          find.byKey(const ValueKey('app-dialog-more-below-line')),
+        )
+        .color;
+
+    testWidgets('מוצג כשיש עוד תוכן, ונעלם בסוף הגלילה', (tester) async {
+      await pumpFrame(tester, scrollable: true);
+      final cs = Theme.of(
+        tester.element(find.byType(AppDialogFrame)),
+      ).colorScheme;
+      expect(lineColor(tester), cs.outlineVariant);
+
+      await tester.drag(find.text('שורה 2'), const Offset(0, -3000));
+      await tester.pumpAndSettle();
+      expect(lineColor(tester), Colors.transparent);
+    });
+
+    testWidgets('גוף שנכנס כולו: הקו שקוף', (tester) async {
+      await pumpFrame(tester, scrollable: true, lines: 3);
+      expect(lineColor(tester), Colors.transparent);
+    });
+
+    testWidgets('דיאלוג שלא גולל: אין קו', (tester) async {
+      await pumpFrame(tester, scrollable: false, lines: 3);
+      expect(
+        find.byKey(const ValueKey('app-dialog-more-below-line')),
+        findsNothing,
+      );
     });
   });
 }

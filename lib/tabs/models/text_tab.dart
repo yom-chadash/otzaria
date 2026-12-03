@@ -2,14 +2,19 @@ import 'package:otzaria/shortcuts/dynamic/dynamic_shortcut_dispatcher.dart';
 
 import 'dart:async';
 
+import 'package:otzaria/app_report/services/page_shape_sync_diagnostics.dart';
+
 import 'package:otzaria/plugins/services/plugin_correction_session_service.dart';
 import 'package:otzaria/text_book/bloc/text_book_bloc.dart';
+import 'package:otzaria/text_book/bloc/text_book_event.dart';
 import 'package:otzaria/data/repository/text_book_repository.dart';
 import 'package:otzaria/text_book/bloc/text_book_state.dart';
 import 'package:otzaria/data/data_providers/file_system_data_provider.dart';
 import 'package:otzaria/models/books.dart';
+import 'package:otzaria/utils/text/text_highlight_range.dart';
 import 'package:otzaria/tabs/models/reading_tab_search_state.dart';
 import 'package:otzaria/tabs/models/tab.dart';
+import 'package:otzaria/tabs/models/tab_page_shape_layout.dart';
 import 'package:otzaria/text_book/view/page_shape/utils/page_shape_plugin_api.dart';
 import 'package:otzaria/text_book/view/page_shape/utils/page_shape_settings_manager.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
@@ -20,6 +25,8 @@ import 'package:otzaria/utils/ui/reading_left_pane_policy.dart';
 import 'package:otzaria/text_book/view/reading_viewport/line_scroll_controller.dart';
 import 'package:otzaria/text_book/utils/reading_segment_navigation.dart'
     show initialReadingAlignment;
+import 'package:otzaria/text_book/utils/section_search_utils.dart'
+    show bracketMarkerFractionForReference;
 
 /// כרטיסיית קורא טקסט; ה-BLoC שלה נוצר רק בגישה הראשונה אליו.
 class TextBookTab extends OpenedTab {
@@ -37,6 +44,7 @@ class TextBookTab extends OpenedTab {
 
   /// טקסט להדגשה בלבד — לא מפעיל חלונית חיפוש.
   final String highlightText;
+  final TextHighlightRange? highlightRange;
 
   /// שורה להדגשת רקע קבועה — מ-?mark deep link.
   final int? permanentHighlightLine;
@@ -63,6 +71,41 @@ class TextBookTab extends OpenedTab {
   /// הסעיף המודגש, שנשאר קבוע גם כשהמיקום הנוכחי משתנה; null משתמש ב-[index].
   final int? pinpointHighlightSectionIndex;
 
+  /// הפניה שסמן הכותרת שבסופה (`[סעיף ו]`) נמצא בתוך שורת היעד; הפתיחה גוללת אליו.
+  final String? markerReference;
+
+  /// שורה שקישור ביקש לבחור בפתיחה הזאת. הערך אינו נשמר בשולחן העבודה.
+  int? get linkSelectedLine => _linkSelectedLine;
+  int? _linkSelectedLine;
+
+  /// מחליף בחירה ממתינה, גם לפני שנוצר הקורא של הכרטיסייה.
+  void updateLinkSelection(int? line) {
+    final currentBloc = _bloc;
+    if (currentBloc == null) {
+      _linkSelectedLine = line;
+    } else {
+      currentBloc.add(SelectLineWhenVisible(line));
+    }
+  }
+
+  /// שורה שתודגש כשתוצג בפועל (פתיחה מסימניה). הערך אינו נשמר בשולחן העבודה.
+  int? get highlightWhenVisibleLine => _initialBookmarkHighlight?.line;
+  HighlightLineWhenVisible? _initialBookmarkHighlight;
+
+  /// מדגיש לרגע את [line] כשהיא גלויה בטאב הפעיל, גם לפני שנוצר הקורא.
+  void highlightLineWhenVisible(int line) {
+    final request = HighlightLineWhenVisible(
+      line,
+      navigationEpoch: lines.navigationEpoch.value,
+    );
+    final currentBloc = _bloc;
+    if (currentBloc == null) {
+      _initialBookmarkHighlight = request;
+    } else {
+      currentBloc.add(request);
+    }
+  }
+
   /// נבנה בגישה הראשונה בלבד: פענוח ושמירת שולחן עבודה אינם צריכים BLoC חי.
   TextBookBloc get bloc => _bloc ??= _createBloc();
   TextBookBloc? _bloc;
@@ -74,9 +117,27 @@ class TextBookTab extends OpenedTab {
   /// גלילת הקורא ומיקומו, בשורות מקור.
   late final LineScrollController lines;
 
+  /// הטורים נרשמים בעת יצירתם; מצבם נקרא רק בהכנת דוח.
+  late final pageShapeSyncDiagnostics = PageShapeSyncDiagnostics();
+
   ReadingAnchor get readingAnchor =>
       lines.captureAnchor() ??
       ReadingAnchor(line: index, alignment: initialReadingAlignment(index));
+
+  /// עוגן הפתיחה של תוצאת איתור עם סמן בשורה.
+  ReadingAnchor openingReadingAnchor(TextBookLoaded state) {
+    final current = lines.captureAnchor();
+    if (current != null) return current;
+    final line = index;
+    final marker = markerReference;
+    return ReadingAnchor(
+      line: line,
+      alignment: initialReadingAlignment(line),
+      intraLineFraction: marker != null && line < state.content.length
+          ? bracketMarkerFractionForReference(state.content[line], marker)
+          : 0,
+    );
+  }
 
   /// הכותרת הנוכחית של המיקום בספר (למשל "בראשית פרק ד")
   final currentTitle = ValueNotifier<String>("");
@@ -129,21 +190,38 @@ class TextBookTab extends OpenedTab {
   final PageShapePluginController pageShapePluginController =
       PageShapePluginController();
 
+  final pageShapeLayout = TabPageShapeLayout();
+
   List<String>? commentators;
+
+  /// בקשת פתיחה שנצרכת כשהקורא מציג את חלונית המפרשים.
+  final ValueNotifier<bool> commentaryPaneRequest;
+  bool get openCommentaryPane => commentaryPaneRequest.value;
+
+  /// מחיל בחירה מפורשת מפתיחת קישור על הכרטיסייה שמוחזרה.
+  void applyCommentaryOpening(List<String> selection) {
+    commentators = selection;
+    bloc.add(UpdateCommentators.forOpening(selection));
+    commentaryPaneRequest.value = true;
+  }
+
   bool _lastSplitView = false;
   bool _lastShowPageShapeView = false;
 
   // StreamSubscription לניהול ה-listener
   StreamSubscription<TextBookState>? _stateSubscription;
 
+  /// [book] שנשמר בכותרת ישנה מקבל את הכותרת שבקטלוג, כדי שהטאב, ההערות
+  /// והשמירה יחלקו אותה כותרת.
   TextBookTab({
-    required this.book,
+    required TextBook book,
     required int index,
     ReadingAnchor? initialReadingAnchor,
     this.searchText = '',
     this.searchOrigin = InBookSearchOrigin.inBook,
     this.searchTemplate,
     this.highlightText = '',
+    this.highlightRange,
     this.permanentHighlightLine,
     this.searchOptions = const {},
     this.alternativeWords = const {},
@@ -153,6 +231,7 @@ class TextBookTab extends OpenedTab {
     this.matchPolicy = SearchMatchPolicy.standard,
     this.initialSearchResultLines,
     this.commentators,
+    bool openCommentaryPane = false,
     bool openLeftPane = false,
     bool? splitedView,
     bool? showPageShapeView,
@@ -160,14 +239,15 @@ class TextBookTab extends OpenedTab {
     super.dedupeKey,
     this.pinpointHighlight,
     this.pinpointHighlightSectionIndex,
+    this._linkSelectedLine,
+    this.markerReference,
     @visibleForTesting TextBookBloc? blocOverride,
     // מהדורה חלופית מקבלת כותרת טאב עם שם המהדורה, להבחנה מהנוסח הממוזג.
-  }) : _index = initialReadingAnchor?.line ?? index,
-       super(
-         book.versionDisplayTitle == null
-             ? book.title
-             : '${book.title} (${book.versionDisplayTitle})',
-       ) {
+  }) : book = book.withCatalogTitle(),
+       _index = initialReadingAnchor?.line ?? index,
+       commentaryPaneRequest = ValueNotifier(openCommentaryPane),
+       super('') {
+    title = _tabTitle(this.book);
     lines = LineScrollController(initialAnchor: initialReadingAnchor);
     // קביעת ברירת המחדל של splitedView מההגדרות אם לא סופק
     final bool effectiveSplitedView =
@@ -176,17 +256,18 @@ class TextBookTab extends OpenedTab {
     // כשאין בחירה מפורשת, גם פתיחה מהיסטוריה ומקישורים מכבדת את העדפת הספר.
     final bool effectiveShowPageShapeView =
         showPageShapeView ??
-        PageShapeSettingsManager.getViewModePreference(book.title) ??
+        PageShapeSettingsManager.getViewModePreference(this.book.title) ??
         false;
 
     _lastSplitView = effectiveSplitedView;
     _lastShowPageShapeView = effectiveShowPageShapeView;
 
     _initialState = TextBookInitial.named(
-      book,
+      this.book,
       _index,
       openLeftPane,
       commentators ?? [],
+      hasExplicitCommentators: commentators != null,
       searchText: searchText,
       searchOrigin: searchOrigin,
       searchTemplate: searchTemplate,
@@ -200,6 +281,7 @@ class TextBookTab extends OpenedTab {
       splitedView: effectiveSplitedView,
       showPageShapeView: effectiveShowPageShapeView,
       highlightText: highlightText,
+      highlightRange: highlightRange,
       permanentHighlightLine: permanentHighlightLine,
       pinpointHighlightIndex:
           pinpointHighlight != null && pinpointHighlight!.isNotEmpty
@@ -215,12 +297,20 @@ class TextBookTab extends OpenedTab {
     if (blocOverride != null) _bloc = _attachBloc(blocOverride);
   }
 
+  static String _tabTitle(TextBook book) => book.versionDisplayTitle == null
+      ? book.title
+      : '${book.title} (${book.versionDisplayTitle})';
+
   TextBookBloc _createBloc() {
     final created = _attachBloc(
       TextBookBloc(
         repository: TextBookRepository(fileSystem: FileSystemData.instance),
         initialState: _initialState,
         readingPosition: lines.position,
+        linkSelectedLine: linkSelectedLine,
+        readingNavigationEpoch: lines.navigationEpoch,
+        initialBookmarkHighlight: _initialBookmarkHighlight,
+        pageShapeLayout: pageShapeLayout,
       ),
     );
     if (_isDisposed) created.close();
@@ -249,6 +339,11 @@ class TextBookTab extends OpenedTab {
   @override
   OpenedTab clone() => TextReadingSnapshot._capture(this).createTab();
 
+  /// לשונית משוכפלת בצורת הדף שומרת לעצמה את המפרשים שהוצגו במקור.
+  void detachPageShapeLayout() {
+    if (_lastShowPageShapeView) pageShapeLayout.detachFromShared();
+  }
+
   /// Cleanup when the tab is disposed
   @override
   void dispose() {
@@ -260,6 +355,7 @@ class TextBookTab extends OpenedTab {
     _stateSubscription?.cancel();
     currentTitle.dispose();
     toggleCommentatorsPaneNotifier.dispose();
+    commentaryPaneRequest.dispose();
     openNotesTabNotifier.dispose();
     navPreviousSegmentNotifier.dispose();
     navNextSegmentNotifier.dispose();
@@ -267,6 +363,7 @@ class TextBookTab extends OpenedTab {
     navNextTocNotifier.dispose();
     dynamicCopyRequestNotifier.dispose();
     pageShapePluginController.detach();
+    pageShapeLayout.dispose();
     lines.position.removeListener(_onReadingPosition);
     _bloc?.close();
     lines.dispose();
@@ -298,6 +395,16 @@ class TextBookTab extends OpenedTab {
         ? rawResultLines.whereType<int>().toSet()
         : null;
 
+    final rawCommentators = json['commentators'];
+    // שמירות ישנות כללו מערך ריק גם כשהטאב טרם טען בחירה.
+    final commentators =
+        rawCommentators is List &&
+            rawCommentators.every((value) => value is String) &&
+            (rawCommentators.isNotEmpty ||
+                json['hasExplicitCommentators'] == true)
+        ? List<String>.from(rawCommentators)
+        : null;
+
     final tab = TextBookTab(
       index: json['initalIndex'],
       initialReadingAnchor: ReadingAnchor.tryFromJson(json['readingAnchor']),
@@ -308,6 +415,7 @@ class TextBookTab extends OpenedTab {
       permanentHighlightLine: json['permanentHighlightLine'] is int
           ? json['permanentHighlightLine'] as int
           : null,
+      highlightRange: TextHighlightRange.tryFromJson(json['highlightRange']),
       initialSearchResultLines: restoredResultLines,
       pinpointHighlight: json['pinpointHighlight'] is String
           ? json['pinpointHighlight'] as String
@@ -316,7 +424,7 @@ class TextBookTab extends OpenedTab {
           json['pinpointHighlightSectionIndex'] is int
           ? json['pinpointHighlightSectionIndex'] as int
           : null,
-      commentators: List<String>.from(json['commentators']),
+      commentators: commentators,
       splitedView: splitedView,
       showPageShapeView: json['showPageShapeView'] ?? false,
       openLeftPane: shouldOpenLeftPane,
@@ -330,8 +438,14 @@ class TextBookTab extends OpenedTab {
       searchMode: searchState.searchMode,
       searchDistance: searchState.searchDistance,
       matchPolicy: searchState.matchPolicy,
+      markerReference: json['markerReference'] is String
+          ? json['markerReference'] as String
+          : null,
     )..historySlot = json['historySlot'] as String?;
     tab.lines.restoreHistory(json['navigationHistory']);
+    tab.pageShapeLayout.setOverride(
+      PageShapeTabLayout.tryFromJson(json['pageShapeLayout']),
+    );
     return tab;
   }
 
@@ -349,16 +463,20 @@ class TextReadingSnapshot {
     _readingAnchor = tab.lines.captureAnchor();
     _navigationHistory = tab.lines.historyToJson();
     _index = _readingAnchor?.line ?? tab.index;
+    // טאב שטרם הוצג (למשל תוצאה נוספת מאיתור) עדיין לא חישב עוגן מהסמן.
+    _markerReference = _readingAnchor == null ? tab.markerReference : null;
     _isPinned = tab.isPinned;
     _dedupeKey = tab.dedupeKey;
     _historySlot = tab.historySlot;
-    // חלונית צפה אינה נשמרת: חלונית שנפתחת עם הספר נעוצה (issue #3212).
-    _showLeftPane =
-        state.showLeftPane && (state is! TextBookLoaded || state.pinLeftPane);
+    _pageShapeLayout = tab.pageShapeLayout.localLayout;
+    _pageShapeShown = tab.pageShapeLayout.shown;
+    _showLeftPane = state.showLeftPane;
+    _openCommentaryPane = tab.openCommentaryPane;
     _commentators = tab.commentators;
     _persistedSplitView = tab._lastSplitView;
     _persistedPageShapeView = tab._lastShowPageShapeView;
     _highlightText = tab.highlightText;
+    _highlightRange = tab.highlightRange;
     _permanentHighlightLine = tab.permanentHighlightLine;
     _searchResultLines = tab.initialSearchResultLines;
     _pinpointHighlight = tab.pinpointHighlight;
@@ -424,8 +542,12 @@ class TextReadingSnapshot {
     if (state is TextBookLoaded) {
       _splitView = state.showSplitView;
       _pageShapeView = state.showPageShapeView;
-      _commentators = state.activeCommentators;
+      _commentators =
+          state.activeCommentators.isNotEmpty || state.hasExplicitCommentators
+          ? state.activeCommentators
+          : null;
       _highlightText = state.highlightText;
+      _highlightRange = state.highlightRange;
       _permanentHighlightLine = state.permanentHighlightLine;
       _searchResultLines = state.searchResultLines;
       _pinpointHighlight = state.pinpointHighlightText;
@@ -447,11 +569,15 @@ class TextReadingSnapshot {
   late final String _title;
   late final int _index;
   late final ReadingAnchor? _readingAnchor;
+  late final String? _markerReference;
   late final Map<String, Object>? _navigationHistory;
   late final bool _isPinned;
   late final String? _dedupeKey;
   late final String? _historySlot;
+  late final PageShapeTabLayout? _pageShapeLayout;
+  late final PageShapeTabLayout? _pageShapeShown;
   late final bool _showLeftPane;
+  late final bool _openCommentaryPane;
   late final ReadingTabSearchState _search;
   List<String>? _commentators;
   bool? _splitView;
@@ -459,6 +585,7 @@ class TextReadingSnapshot {
   late bool _persistedSplitView;
   late bool _persistedPageShapeView;
   late String _highlightText;
+  TextHighlightRange? _highlightRange;
   int? _permanentHighlightLine;
   Set<int>? _searchResultLines;
   String? _pinpointHighlight;
@@ -481,6 +608,7 @@ class TextReadingSnapshot {
       searchDistance: search.searchDistance,
       matchPolicy: search.matchPolicy,
       highlightText: _highlightText,
+      highlightRange: _highlightRange,
       permanentHighlightLine: _permanentHighlightLine,
       initialSearchResultLines: _searchResultLines == null
           ? null
@@ -489,12 +617,17 @@ class TextReadingSnapshot {
       pinpointHighlightSectionIndex: _pinpointHighlightSectionIndex,
       commentators: _commentators == null ? null : List.of(_commentators!),
       openLeftPane: _showLeftPane,
+      openCommentaryPane: _openCommentaryPane,
       splitedView: _splitView,
       showPageShapeView: _pageShapeView,
       isPinned: _isPinned,
       dedupeKey: _dedupeKey,
+      markerReference: _markerReference,
     )..historySlot = _historySlot;
     tab.lines.restoreHistory(_navigationHistory);
+    tab.pageShapeLayout
+      ..setOverride(_pageShapeLayout)
+      ..noteShown(_pageShapeShown);
     return tab;
   }
 
@@ -504,15 +637,19 @@ class TextReadingSnapshot {
     'book': _persistedBook.toJson(),
     'initalIndex': _index,
     if (_readingAnchor != null) 'readingAnchor': _readingAnchor.toJson(),
+    'markerReference': ?_markerReference,
     'commentators': _commentators ?? <String>[],
+    if (_commentators?.isEmpty ?? false) 'hasExplicitCommentators': true,
     'splitedView': _persistedSplitView,
     'showPageShapeView': _persistedPageShapeView,
     'showLeftPane': _showLeftPane,
     'isPinned': _isPinned,
     'type': 'TextBookTab',
     'historySlot': ?_historySlot,
+    'pageShapeLayout': ?_pageShapeLayout?.toJson(),
     'navigationHistory': ?_navigationHistory,
     if (_highlightText.isNotEmpty) 'highlightText': _highlightText,
+    if (_highlightRange != null) 'highlightRange': _highlightRange!.toJson(),
     'permanentHighlightLine': ?_permanentHighlightLine,
     // null = חיפוש שלא רץ; סט ריק = חיפוש שלא מצא תוצאות.
     if (_searchResultLines != null)

@@ -112,6 +112,30 @@ void main() {
     expect(find.textContaining('רש״י על בראשית'), findsOneWidget);
   });
 
+  testWidgets('קפיצה לסוף קטגוריה עם אלפי ספרים בונה רק את שורות היעד '
+      '(issue #4766)', (tester) async {
+    await _pump(
+      tester,
+      category: _category('גדולה'),
+      books: [for (var i = 0; i < 3000; i++) TextBook(title: 'ספר $i')],
+    );
+
+    var rowBuilds = 0;
+    debugOnRebuildDirtyWidget = (element, _) {
+      if (element.widget is NavTreeTile) rowBuilds++;
+    };
+    addTearDown(() => debugOnRebuildDirtyWidget = null);
+
+    final position = tester
+        .state<ScrollableState>(find.byType(Scrollable))
+        .position;
+    position.jumpTo(position.maxScrollExtent);
+    await tester.pumpAndSettle();
+
+    expect(find.text('ספר 2999'), findsOneWidget);
+    expect(rowBuilds, lessThan(200));
+  });
+
   testWidgets('מציג את התיאור כשקיים ב-DB', (tester) async {
     await _pump(
       tester,
@@ -272,7 +296,7 @@ void main() {
     expect(initialReads, lessThan(25));
     expect(find.byType(NavTreeTile).evaluate().length, lessThan(25));
     final initialIndices = Set<int>.of(books.indices);
-    await tester.drag(find.byType(ListView), const Offset(0, -700));
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -700));
     await tester.pumpAndSettle();
     final scrollReads = books.reads;
     expect(books.indices.difference(initialIndices), isNotEmpty);

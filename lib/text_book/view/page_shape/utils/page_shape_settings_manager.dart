@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:otzaria/book_common/utils/commentator_name_matching.dart';
+import 'package:otzaria/tabs/models/tab_page_shape_layout.dart';
 import 'package:otzaria/book_common/utils/category_settings_utils.dart'
     as category_utils;
 import 'package:otzaria/text_book/view/page_shape/utils/page_shape_commentary_selection.dart';
@@ -11,6 +12,12 @@ enum PageShapeDisplaySettingsScope {
   workspace,
   global,
 }
+
+typedef PageShapeConfiguration = ({
+  String? key,
+  Map<String, String?>? commentators,
+  Map<String, bool> visibility,
+});
 
 /// מנהל הגדרות צורת הדף - שומר ומטעין את בחירת המפרשים
 ///
@@ -53,6 +60,22 @@ class PageShapeSettingsManager {
 
   static const double defaultCommentaryFontSize = 16.0;
 
+  /// שינוי במפתח שעשוי להשפיע על תצורת הקריאה בצורת הדף.
+  static Stream<String> get configurationChanges => Settings.changes.where(
+    (key) =>
+        key == _applyTextMaxWidthKey ||
+        const [
+          _bookConfigPrefix,
+          _workspaceConfigPrefix,
+          _categoryConfigPrefix,
+          _useBookSettingsPrefix,
+          _useWorkspaceSettingsPrefix,
+          _globalVisibilityPrefix,
+          _bookVisibilityPrefix,
+          _workspaceVisibilityPrefix,
+        ].any(key.startsWith),
+  );
+
   // ==================== עזר לקטגוריות ====================
   // הלוגיקה המשותפת (פירוק heCategories, סינון קטגוריות כלליות) יושבת
   // ב-category_settings_utils.dart ומשותפת גם למפרשים הקבועים לקטגוריה.
@@ -80,8 +103,9 @@ class PageShapeSettingsManager {
 
   // ==================== גודל גופן (גלובלי בלבד) ====================
 
+  /// אותו טווח כמו "גודל גופן המפרשים" בהגדרות הכלליות.
   static const double minCommentaryFontSize = 10;
-  static const double maxCommentaryFontSize = 30;
+  static const double maxCommentaryFontSize = 40;
 
   /// מתקדם אחרי כל שמירה של גודל גופן המפרשים. מאזינים לו מסך צורת הדף,
   /// החלונית שלו והחלונית הכללית, כדי ששינוי באחד יופיע בכולם.
@@ -188,6 +212,37 @@ class PageShapeSettingsManager {
     return _parseConfiguration(Settings.getValue<String>(key));
   }
 
+  /// מפתח מדומה לבחירה ששמורה בלשונית ולא ב-Settings.
+  static const String tabConfigurationKey = 'tab';
+
+  /// בחירת המפרשים ונראות הטורים האפקטיביות לספר הפתוח; בחירת הלשונית קודמת.
+  static PageShapeConfiguration loadReaderConfiguration(
+    String bookTitle, {
+    String? heCategories,
+    String? workspaceId,
+    PageShapeTabLayout? tabLayout,
+  }) {
+    if (tabLayout != null) {
+      return (
+        key: tabConfigurationKey,
+        commentators: Map.of(tabLayout.commentators),
+        visibility: Map.of(tabLayout.visibility),
+      );
+    }
+    final key = _activeConfigurationKey(
+      bookTitle,
+      heCategories: heCategories,
+      workspaceId: workspaceId,
+    );
+    return (
+      key: key,
+      commentators: key == null
+          ? null
+          : _parseConfiguration(Settings.getValue<String>(key)),
+      visibility: _getColumnVisibility(bookTitle, workspaceId, key),
+    );
+  }
+
   /// מפתח ההגדרה השמורה שחלה על הספר, או null אם אין (ייטען מ-JSON).
   static String? _activeConfigurationKey(
     String bookTitle, {
@@ -282,9 +337,9 @@ class PageShapeSettingsManager {
     Map<String, bool>? columnVisibility,
   }) async {
     final String key;
+    var savedConfig = config;
     if (saveToWorkspaceId != null && saveToWorkspaceId.isNotEmpty) {
       key = _workspaceConfigKey(saveToWorkspaceId, bookTitle);
-      await Settings.setValue<String>(key, _serializeConfiguration(config));
     } else if (saveToCategory != null) {
       key = '$_categoryConfigPrefix$saveToCategory';
       // שמירה לקטגוריה - שומרים רק את השמות הבסיסיים של המפרשים
@@ -309,19 +364,21 @@ class PageShapeSettingsManager {
           ),
         );
       });
-      await Settings.setValue<String>(key, _serializeConfiguration(baseConfig));
+      savedConfig = baseConfig;
     } else {
       // שמירה לספר ספציפי - שומרים את השמות המלאים
       key = '$_bookConfigPrefix$bookTitle';
-      await Settings.setValue<String>(key, _serializeConfiguration(config));
     }
 
-    if (columnVisibility != null) {
-      await Settings.setValue<String>(
-        '$key$_hiddenColumnsSuffix',
-        _columns.where((c) => columnVisibility[c] == false).join(','),
-      );
-    }
+    // שני הערכים נכנסים למטמון לפני שמאזינים יכולים לקרוא את הצירוף.
+    await Future.wait([
+      Settings.setValue<String>(key, _serializeConfiguration(savedConfig)),
+      if (columnVisibility != null)
+        Settings.setValue<String>(
+          '$key$_hiddenColumnsSuffix',
+          _columns.where((c) => columnVisibility[c] == false).join(','),
+        ),
+    ]);
   }
 
   /// המרת הגדרות למחרוזת
@@ -406,6 +463,14 @@ class PageShapeSettingsManager {
       heCategories: heCategories,
       workspaceId: workspaceId,
     );
+    return _getColumnVisibility(bookTitle, workspaceId, configKey);
+  }
+
+  static Map<String, bool> _getColumnVisibility(
+    String bookTitle,
+    String? workspaceId,
+    String? configKey,
+  ) {
     final hidden = configKey == null
         ? null
         : Settings.getValue<String>('$configKey$_hiddenColumnsSuffix');
@@ -537,8 +602,10 @@ class PageShapeSettingsManager {
 
   /// מחיקת בחירת מפרשים יחד עם הטורים המוסתרים שנשמרו לצידה.
   static Future<void> _removeConfiguration(String key) async {
-    await Settings.setValue<String?>(key, null);
-    await Settings.setValue<String?>('$key$_hiddenColumnsSuffix', null);
+    await Future.wait([
+      Settings.setValue<String?>(key, null),
+      Settings.setValue<String?>('$key$_hiddenColumnsSuffix', null),
+    ]);
   }
 
   /// איפוס הגדרות תצוגה פר-ספר בלבד (הדגשה ונראות טורים)

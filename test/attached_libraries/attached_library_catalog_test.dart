@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
@@ -7,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/attached_libraries/models/attached_library.dart';
 import 'package:otzaria/attached_libraries/repository/attached_libraries_repository.dart';
 import 'package:otzaria/attached_libraries/repository/attached_library_probe.dart';
+import 'package:otzaria/attached_libraries/repository/attached_library_portability.dart';
 import 'package:otzaria/attached_libraries/repository/attached_library_registry.dart';
 import 'package:otzaria/core/app_paths.dart';
 import 'package:otzaria/data/constants/database_constants.dart';
@@ -20,6 +22,7 @@ import 'package:otzaria/data/repository/book_toc_loader.dart';
 import 'package:otzaria/indexing/bloc/indexing_event.dart';
 import 'package:otzaria/indexing/models/index_update_mode.dart';
 import 'package:otzaria/indexing/repository/indexing_repository.dart';
+import 'package:otzaria/library/hidden/hidden_library_filter.dart';
 import 'package:otzaria/library/hidden/hidden_library_selection.dart';
 import 'package:otzaria/library/hidden/hidden_library_store.dart';
 import 'package:otzaria/library/models/library.dart';
@@ -138,6 +141,65 @@ void main() {
     try {
       await tempDir.delete(recursive: true);
     } catch (_) {}
+  });
+
+  test('הקטלוג נחשף לפני העברת מסדים והסריקה קוראת רק את הנתיב החדש', () async {
+    final path = attachedFixture('נייד', SeforimFixtureVariant.full);
+    final original = await attach(path);
+    final newRoot = p.join(tempDir.path, 'attached');
+    final oldRoot = p.join(tempDir.path, 'previous-attached');
+    final oldPath = p.join(oldRoot, p.relative(path, from: newRoot));
+    final saved = original.copyWith(path: oldPath);
+    await Settings.setValue(
+      SettingsRepository.keyAttachedLibraries,
+      jsonEncode([saved.toJson()]),
+    );
+    registry.update([saved]);
+    final previousPortability = AttachedLibraryPortability.instance;
+    final previousGate = AttachedLibraryRegistry.startupGate;
+    final previousMigrationGate =
+        AttachedLibrariesRepository.portableMigrationGate;
+    final portability = AttachedLibraryPortability();
+    AttachedLibraryPortability.instance = portability;
+    final reveal = Completer<void>();
+    AttachedLibrariesRepository.portableMigrationGate = () => reveal.future;
+    AttachedLibraryRegistry.startupGate = () async {
+      await reveal.future;
+      await attached.preparePortablePaths();
+    };
+    final readPaths = <String>[];
+    DatabaseLibraryProvider.attachedCatalogReader = (target) async {
+      readPaths.add(target.path);
+      return readAttachedCatalogSync(target);
+    };
+    await portability.recordMove(oldRoot, newRoot);
+    final scanning = attached.rescan();
+    addTearDown(() async {
+      if (!reveal.isCompleted) reveal.complete();
+      try {
+        await scanning;
+      } finally {
+        AttachedLibraryPortability.instance = previousPortability;
+        AttachedLibraryRegistry.startupGate = previousGate;
+        AttachedLibrariesRepository.portableMigrationGate = previousMigrationGate;
+      }
+    });
+
+    final first = await buildCatalog().timeout(const Duration(seconds: 2));
+    expect(first.getAllBooks().where((book) => book.source.isAttached), isEmpty);
+    expect(first.getAllBooks().where((book) => book.source.isOfficial), isNotEmpty);
+    expect(readPaths, isEmpty);
+    expect(reveal.isCompleted, isFalse);
+
+    reveal.complete();
+    await scanning;
+    expect(registry.libraries.single.path, path);
+    expect(registry.libraries.single.isOk, isTrue);
+    final next = await buildCatalog();
+    expect(next.getAllBooks().where((book) => book.source.isAttached), isNotEmpty);
+    expect(readPaths, [path]);
+    final opened = await registry.repositoryFor(original.slug);
+    expect(await opened!.getBook(SeforimFixtureIds.bereshitId), isNotNull);
   });
 
   test('שורש נפרד: ספרים אישיים/<שם המסד>, עם הקטגוריות והמקור', () async {
@@ -304,6 +366,72 @@ void main() {
         reason: book.title,
       );
     }
+  });
+
+  test(
+    'מדפים רשמיים מסומנים בבניית העץ, גם אחרי מיזוג והסתרה (issue #2691)',
+    () async {
+      final separate = await attach(
+        attachedFixture('נפרד', SeforimFixtureVariant.full),
+      );
+
+      var catalog = await buildCatalog();
+
+      final officialTanach = _child(catalog, 'תנ"ך')!;
+      expect(officialTanach.isOfficial, isTrue);
+      expect(_child(officialTanach, 'תורה')!.isOfficial, isTrue);
+      final personal = _child(catalog, _personalRoot)!;
+      expect(personal.isOfficial, isFalse);
+      final attachedRoot = _child(personal, separate.displayName)!;
+      expect(
+        [attachedRoot, ...attachedRoot.getAllCategories()].where(
+          (c) => c.isOfficial,
+        ),
+        isEmpty,
+      );
+
+      // תיקייה שמשותפת לספרייה הרשמית ולמסד ממוזג נשארת רשמית.
+      await attached.setPlacement(
+        separate,
+        AttachedLibraryPlacement.mergeIntoLibrary,
+      );
+      catalog = await buildCatalog();
+      final mergedTorah = _child(_child(catalog, 'תנ"ך')!, 'תורה')!;
+      expect(mergedTorah.isOfficial, isTrue);
+
+      // העותק שבלי המוסתרים שומר את הסימון.
+      final filtered = filterHiddenFromLibrary(
+        catalog,
+        HiddenLibrarySelection(
+          bookKeys: {PerBookSettings.bookKey(mergedTorah.books.first)},
+        ),
+      );
+      expect(_child(_child(filtered, 'תנ"ך')!, 'תורה')!.isOfficial, isTrue);
+    },
+  );
+
+  test('מדפים אישיים שנשארו ב-seforim.db אינם רשמיים', () async {
+    final db = sqlite3.sqlite3.open(
+      p.join(libraryPath, DatabaseConstants.databaseFileName),
+    );
+    try {
+      db.execute(
+        'INSERT INTO category (id, parentId, title) VALUES '
+        '(-1, NULL, ?), (-2, -1, ?), (-3, -2, ?)',
+        [_personalRoot, 'משנה', 'מפרשים'],
+      );
+    } finally {
+      db.close();
+    }
+
+    final catalog = await buildCatalog();
+    final personal = _child(catalog, _personalRoot)!;
+    expect(personal.isOfficial, isFalse);
+    expect(personal.getAllCategories().map((c) => c.isOfficial), [
+      false,
+      false,
+    ]);
+    expect(_child(catalog, 'תנ"ך')!.isOfficial, isTrue);
   });
 
   test('מיזוג: ספרי המסד נכנסים לקטגוריות הספרייה לפי שם', () async {
@@ -483,6 +611,160 @@ void main() {
       registry.libraries.map((l) => l.status),
       contains(AttachedLibraryStatus.unreachable),
     );
+  });
+
+  String declaringFolder(String name, String folder) {
+    final path = attachedFixture(name, SeforimFixtureVariant.full);
+    final db = sqlite3.sqlite3.open(path);
+    db.execute("INSERT INTO schema_meta VALUES ('library_folder', ?)", [
+      folder,
+    ]);
+    db.close();
+    return path;
+  }
+
+  test(
+    'תיקייה מוצהרת: בשורש העץ, בלי קשר למיקום שנבחר ולהגדרת המיזוג',
+    () async {
+      await Settings.setValue<bool>(
+        SettingsRepository.keyMergeUserBooksIntoLibrary,
+        true,
+      );
+      final library = await attach(declaringFolder('מוצהר', 'ספריית רני'));
+      expect(library.rootFolder, 'ספריית רני');
+      await attached.setPlacement(
+        library,
+        AttachedLibraryPlacement.mergeIntoLibrary,
+      );
+
+      final catalog = await buildCatalog();
+
+      final folder = _child(catalog, 'ספריית רני')!;
+      expect(folder.parent, same(catalog));
+      final torah = _child(_child(folder, 'תנ"ך')!, 'תורה')!;
+      expect(
+        [for (final b in torah.books) b.source],
+        everyElement(library.source),
+      );
+      expect(torah.books, hasLength(2));
+      expect(_child(catalog, _personalRoot), isNull);
+      final officialTorah = _child(_child(catalog, 'תנ"ך')!, 'תורה')!;
+      expect(officialTorah.books.every((b) => b.source.isOfficial), isTrue);
+    },
+  );
+
+  test('מיזוג מסד רגיל שומר על תיקייה מוצהרת נפרדת', () async {
+    final root = await attach(declaringFolder('מוצהר', 'ספריית רני'));
+    final regularPath = attachedFixture('רגיל', SeforimFixtureVariant.full);
+    final db = sqlite3.sqlite3.open(regularPath);
+    db.execute("UPDATE category SET title='ספריית רני' WHERE parentId IS NULL");
+    db.close();
+    final regular = await attach(regularPath);
+    await attached.setPlacement(
+      regular,
+      AttachedLibraryPlacement.mergeIntoLibrary,
+    );
+    final catalog = await buildCatalog();
+    final roots = catalog.subCategories.where((c) => c.title == 'ספריית רני');
+    expect(roots.map((c) => _booksUnder(c).map((b) => b.source).toSet()), [
+      {root.source},
+      {regular.source},
+    ]);
+  });
+
+  test('רענוני קטלוג מקבילים בונים שורשים נפרדים', () async {
+    await attach(declaringFolder('מוצהר', 'ספריית רני'));
+    await provider.initialize();
+    final catalogs = await Future.wait([
+      provider.buildLibraryCatalog({}, libraryPath),
+      provider.buildLibraryCatalog({}, libraryPath),
+    ]);
+    final roots = catalogs
+        .map((catalog) => _child(catalog, 'ספריית רני'))
+        .toList();
+    expect(roots.whereType<Category>(), hasLength(2));
+    expect(roots[0]!.parent, same(catalogs[0]));
+    expect(roots[1]!.parent, same(catalogs[1]));
+    expect(roots.map((c) => _booksUnder(c!).length), [2, 2]);
+  });
+
+  test('הסתרת תיקייה מוצהרת אינה מסתירה קטגוריה באותו שם', () async {
+    await attach(declaringFolder('מתנגש', 'תנ"ך'));
+    final catalog = await buildCatalog();
+    final matches = catalog.subCategories.where((c) => c.title == 'תנ"ך');
+    expect(matches, hasLength(2));
+    expect(matches.map((c) => c.path).toSet(), hasLength(2));
+    expect(matches.map((c) => c.displayPath).toSet(), {'/תנ"ך'});
+    final declared = matches.singleWhere(
+      (category) => category.personalSource?.isAttached == true,
+    );
+    final regular = matches.singleWhere(
+      (category) => !identical(category, declared),
+    );
+    final hidden = HiddenLibrarySelection(categoryPaths: {declared.path});
+    final filtered = filterHiddenFromLibrary(catalog, hidden);
+    expect(
+      filtered.subCategories
+          .singleWhere((category) => category.title == 'תנ"ך')
+          .path,
+      regular.path,
+    );
+    final filteredRegular = filterHiddenFromLibrary(
+      catalog,
+      HiddenLibrarySelection(categoryPaths: {regular.path}),
+    );
+    expect(
+      filteredRegular.subCategories
+          .singleWhere((category) => category.title == 'תנ"ך')
+          .path,
+      declared.path,
+    );
+  });
+
+  test('שני מסדים שמצהירים על אותה תיקייה חולקים אותה', () async {
+    await attach(declaringFolder('ראשון', 'ספריית רני'));
+    await attach(declaringFolder('שני', 'ספריית רני'));
+
+    final catalog = await buildCatalog();
+
+    expect(
+      catalog.subCategories.where((c) => c.title == 'ספריית רני'),
+      hasLength(1),
+    );
+    final folder = _child(catalog, 'ספריית רני')!;
+    expect(folder.subCategories.where((c) => c.title == 'תנ"ך'), hasLength(1));
+    expect(
+      {for (final b in _booksUnder(folder)) b.source},
+      hasLength(2),
+    );
+  });
+
+  test('תיקייה בשם קטגוריה רשמית אינה מתמזגת לתוכה', () async {
+    final library = await attach(declaringFolder('מתנגש', 'תנך'));
+
+    final catalog = await buildCatalog();
+
+    final official = _child(catalog, 'תנ"ך')!;
+    expect(_booksUnder(official).every((b) => b.source.isOfficial), isTrue);
+    final folder = _child(catalog, 'תנך')!;
+    expect(folder.parent, same(catalog));
+    expect(
+      _booksUnder(folder).map((b) => b.source),
+      everyElement(library.source),
+    );
+  });
+
+  test('מסד שצורף לפני התכונה נבדק שוב ומקבל את התיקייה', () async {
+    final library = await attach(declaringFolder('ותיק', 'ספריית רני'));
+    registry.update([
+      library.copyWith(clearRootFolder: true, rootFolderProbed: false),
+    ]);
+
+    await attached.rescan();
+
+    final refreshed = attached.libraries.single;
+    expect(refreshed.rootFolder, 'ספריית רני');
+    expect(refreshed.rootFolderProbed, isTrue);
   });
 
   test('מסד בלי טבלת קטגוריות — הספרים ישירות תחת שם המסד', () async {

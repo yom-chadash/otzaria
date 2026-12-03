@@ -42,8 +42,6 @@ class GematriaSearchScreen extends StatefulWidget {
 
 class GematriaSearchScreenState extends State<GematriaSearchScreen>
     with ToolQueryConsumer {
-  static const double _settingsPanelWidth = 400;
-
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocusNode = FocusNode();
   List<GematriaSearchResult> _searchResults = [];
@@ -373,16 +371,18 @@ class GematriaSearchScreenState extends State<GematriaSearchScreen>
       // חלונית ההגדרות מכסה את כל רוחב הגוף; רק התוצאות ממורכזות.
       centerContent: false,
       topBar: AppTopBar(
-        center: OtzariaSearchField(
-          controller: _searchController,
-          focusNode: _searchFocusNode,
-          hintText: 'חפש גימטריה...',
-          autofocus: true,
-          onSubmitted: (_) => _performSearch(),
-          onClear: _clearResults,
-          icon: OtzariaIcons.search_in_numbered_list_24_regular,
-          onIconPressed: _performSearch,
-          iconTooltip: 'חפש',
+        center: AppTopBarField(
+          child: OtzariaSearchField(
+            controller: _searchController,
+            focusNode: _searchFocusNode,
+            hintText: 'חפש גימטריה...',
+            autofocus: true,
+            onSubmitted: (_) => _performSearch(),
+            onClear: _clearResults,
+            icon: OtzariaIcons.search_in_numbered_list_24_regular,
+            onIconPressed: _performSearch,
+            iconTooltip: 'חפש',
+          ),
         ),
         trailingItems: [
           AppTopBarItem(
@@ -430,7 +430,6 @@ class GematriaSearchScreenState extends State<GematriaSearchScreen>
     return ContextOverlayPanel(
       isOpen: _showingSettings,
       onClose: _toggleSettings,
-      width: _settingsPanelWidth,
       title: 'הגדרות',
       child: const Expanded(
         child: SingleChildScrollView(

@@ -2,7 +2,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:otzaria/models/book_source.dart';
 import 'package:otzaria/theme/app_tokens.dart';
-import 'package:otzaria/theme/app_surfaces.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
@@ -13,18 +12,21 @@ import 'package:otzaria/text_book/view/page_shape/utils/page_shape_commentary_se
 import 'package:otzaria/text_book/view/page_shape/page_shape_commentary_font_slider.dart';
 import 'package:otzaria/text_book/view/page_shape/utils/page_shape_settings_manager.dart';
 import 'package:otzaria/book_common/models/commentator_group.dart';
+import 'package:otzaria/tabs/models/tab_page_shape_layout.dart';
 import 'package:otzaria/book_common/utils/commentator_group_builder.dart';
 import 'package:otzaria/widgets/controls/action_buttons.dart';
+import 'package:otzaria/widgets/controls/app_icon_button.dart';
 import 'package:otzaria/widgets/dialogs/dialogs_exports.dart';
 import 'package:otzaria/widgets/controls/segmented_control.dart';
 import 'package:otzaria/widgets/misc/app_menu_exports.dart';
-import 'package:otzaria/widgets/text/app_section_label.dart';
+import 'package:otzaria/settings/widgets/settings_widgets_exports.dart';
 
 /// סוג שמירת הגדרות מפרשים
 enum CommentatorSaveScope {
   book, // לספר הנוכחי בלבד
   workspace, // לספר הנוכחי בשולחן העבודה הנוכחי בלבד
   category, // לכל הספרים בקטגוריה
+  tab, // ללשונית הנוכחית בלבד, בלי לגעת בהגדרות המשותפות
 }
 
 /// ערך פנימי שמייצג "ללא מפרש" כפריט נבחר בתפריט (מומר ל-null בשמירה).
@@ -45,6 +47,8 @@ class PageShapeSettingsPanel extends StatefulWidget {
   final String? currentBottom;
   final String? currentBottomRight;
   final String? currentWorkspaceId;
+  final int configurationGeneration;
+  final bool? applyTextMaxWidth;
 
   /// מפרשי-על שאפשר להציג בטור יחיד: מפרש-על ← המפרש שעליו הוא מפרש.
   final Map<String, String> superCommentatorParents;
@@ -54,6 +58,9 @@ class PageShapeSettingsPanel extends StatefulWidget {
 
   /// נקרא אחרי איפוס בחירת המפרשים, כדי שהמסך יטען מחדש את ברירות המחדל.
   final VoidCallback? onReset;
+
+  /// בחירת הלשונית; כשהיא קיימת אפשר לשמור את המפרשים ללשונית זו בלבד.
+  final TabPageShapeLayout? tabLayout;
 
   const PageShapeSettingsPanel({
     super.key,
@@ -66,9 +73,12 @@ class PageShapeSettingsPanel extends StatefulWidget {
     this.currentBottom,
     this.currentBottomRight,
     this.currentWorkspaceId,
+    this.configurationGeneration = 0,
+    this.applyTextMaxWidth,
     this.superCommentatorParents = const {},
     this.onSettingsChanged,
     this.onReset,
+    this.tabLayout,
   });
 
   @override
@@ -112,6 +122,14 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
   @override
   void didUpdateWidget(covariant PageShapeSettingsPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.configurationGeneration != widget.configurationGeneration) {
+      _loadCurrentSettings();
+    }
+    if (oldWidget.applyTextMaxWidth != widget.applyTextMaxWidth) {
+      _applyTextMaxWidth =
+          widget.applyTextMaxWidth ??
+          PageShapeSettingsManager.getApplyTextMaxWidth();
+    }
     if (oldWidget.currentLeft != widget.currentLeft) {
       _leftCommentator = widget.currentLeft;
     }
@@ -171,12 +189,16 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
     _selectedCategory =
         activeCategory ??
         (_availableCategories.isNotEmpty ? _availableCategories.first : null);
-    if (PageShapeSettingsManager.hasWorkspaceCommentatorConfig(
+    final tabOverride = widget.tabLayout?.localLayout;
+    if (tabOverride != null) {
+      _commentatorSaveScope = CommentatorSaveScope.tab;
+    } else if (PageShapeSettingsManager.hasWorkspaceCommentatorConfig(
       widget.currentWorkspaceId,
       widget.bookTitle,
     )) {
       _commentatorSaveScope = CommentatorSaveScope.workspace;
-    } else if (activeCategory != null) {
+    } else if (activeCategory != null &&
+        PageShapeSettingsManager.loadConfiguration(widget.bookTitle) == null) {
       _commentatorSaveScope = CommentatorSaveScope.category;
     } else {
       _commentatorSaveScope = CommentatorSaveScope.book;
@@ -197,16 +219,22 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
             SettingsRepository.keyPageShapeBottomFont,
           ) ??
           AppFonts.defaultFont;
-      _applyTextMaxWidth = PageShapeSettingsManager.getApplyTextMaxWidth();
+      _applyTextMaxWidth =
+          widget.applyTextMaxWidth ??
+          PageShapeSettingsManager.getApplyTextMaxWidth();
       _highlightRelatedCommentators =
           PageShapeSettingsManager.getHighlightSetting(
             widget.bookTitle,
             workspaceId: widget.currentWorkspaceId,
           );
-      _columnVisibility = PageShapeSettingsManager.getColumnVisibility(
-        widget.bookTitle,
-        heCategories: widget.heCategories,
-        workspaceId: widget.currentWorkspaceId,
+      _columnVisibility = Map.of(
+        widget.tabLayout?.shown?.visibility ??
+            tabOverride?.visibility ??
+            PageShapeSettingsManager.getColumnVisibility(
+              widget.bookTitle,
+              heCategories: widget.heCategories,
+              workspaceId: widget.currentWorkspaceId,
+            ),
       );
     });
   }
@@ -227,8 +255,12 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
     }
   }
 
-  Future<void> _saveSettings() async {
-    // שמירת הגדרות מפרשים - לספר או לקטגוריה לפי הבחירה
+  Future<void> _saveCommentatorSettings() async {
+    await _writeCommentatorSettings();
+    if (mounted) widget.onSettingsChanged?.call();
+  }
+
+  Future<void> _writeCommentatorSettings() async {
     final config = {
       'left': _leftCommentator,
       'right': _rightCommentatorSelection,
@@ -236,7 +268,15 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
       'bottomRight': _bottomRightCommentator,
     };
 
-    if (_commentatorSaveScope == CommentatorSaveScope.workspace &&
+    if (_commentatorSaveScope == CommentatorSaveScope.tab &&
+        widget.tabLayout != null) {
+      widget.tabLayout!.setOverride(
+        PageShapeTabLayout(
+          commentators: config,
+          visibility: _columnVisibility,
+        ),
+      );
+    } else if (_commentatorSaveScope == CommentatorSaveScope.workspace &&
         _hasWorkspace) {
       // שמירה לספר בשולחן העבודה הנוכחי - בלי לגעת בהגדרת הספר, כדי
       // ששולחנות עבודה אחרים ימשיכו לראות את הבחירה שלהם.
@@ -267,23 +307,22 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
         columnVisibility: _columnVisibility,
       );
     }
+  }
 
-    // שמירת הגופן של המפרשים התחתונים בלבד (תמיד גלובלי)
-    await Settings.setValue<String>(
-      SettingsRepository.keyPageShapeBottomFont,
-      _bottomFontFamily,
-    );
-
-    // שמירת הגדרת הדגשה - גלובלי או פר-ספר לפי הבחירה
+  Future<void> _saveHighlightSetting() async {
+    final highlight = _highlightRelatedCommentators;
+    final scope = _displaySettingsScope;
+    if (_commentatorSaveScope != CommentatorSaveScope.tab) {
+      await _writeCommentatorSettings();
+    }
     await PageShapeSettingsManager.saveHighlightSetting(
       widget.bookTitle,
-      _highlightRelatedCommentators,
-      scope: _displaySettingsScope,
+      highlight,
+      scope: scope,
       workspaceId: widget.currentWorkspaceId,
     );
 
-    // עדכון חי: מודיעים למסך לטעון מחדש את ההגדרות
-    widget.onSettingsChanged?.call();
+    if (mounted) widget.onSettingsChanged?.call();
   }
 
   void _onCommentatorChanged(
@@ -305,32 +344,41 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
         _columnVisibility[visibilityKey] = true;
       }
     });
-    _saveSettings();
+    _saveCommentatorSettings();
   }
 
-  void _onFontChanged(String value) {
+  Future<void> _onFontChanged(String value) async {
     setState(() {
       _bottomFontFamily = value;
     });
     // גופן מערכת (שאינו מוטמע באפליקציה) חייב להיטען לפני השמירה,
     // אחרת העדכון החי יציג fallback במקום הגופן שנבחר.
-    AppFonts.ensureFontLoaded(value).then((_) => _saveSettings());
+    await AppFonts.ensureFontLoaded(value);
+    if (_bottomFontFamily != value) return;
+    if (_commentatorSaveScope != CommentatorSaveScope.tab) {
+      await _writeCommentatorSettings();
+    }
+    if (_bottomFontFamily != value) return;
+    await Settings.setValue<String>(
+      SettingsRepository.keyPageShapeBottomFont,
+      value,
+    );
+    if (mounted) widget.onSettingsChanged?.call();
   }
 
-  void _onApplyTextMaxWidthChanged(bool value) {
+  Future<void> _onApplyTextMaxWidthChanged(bool value) async {
     setState(() {
       _applyTextMaxWidth = value;
     });
-    PageShapeSettingsManager.saveApplyTextMaxWidth(
-      value,
-    ).then((_) => widget.onSettingsChanged?.call());
+    await PageShapeSettingsManager.saveApplyTextMaxWidth(value);
+    if (mounted) widget.onSettingsChanged?.call();
   }
 
   void _toggleColumnVisibility(String column, bool visible) {
     setState(() {
       _columnVisibility[column] = visible;
     });
-    _saveSettings();
+    _saveCommentatorSettings();
   }
 
   Future<void> _onDisplayScopeChanged(
@@ -345,7 +393,7 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
         content: 'האם לאפס את הגדרות התצוגה המקומיות ולחזור להגדרות הגלובליות?',
         confirmText: 'אפס',
       );
-      if (confirm == true) {
+      if (mounted && confirm == true) {
         await _resetDisplaySettingsToGlobal();
       }
       return;
@@ -357,10 +405,11 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
       );
     }
 
+    if (!mounted) return;
     setState(() {
       _displaySettingsScope = scope;
     });
-    await _saveSettings();
+    await _saveHighlightSetting();
   }
 
   /// איפוס הגדרות תצוגה מקומיות וחזרה לגלובלי (לא משפיע על בחירת מפרשים)
@@ -413,22 +462,6 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
     }
   }
 
-  Widget _buildDisplaySettingsIcon(BuildContext context) {
-    final color = Theme.of(context).colorScheme.primary;
-    if (_displaySettingsScope == PageShapeDisplaySettingsScope.book) {
-      return Icon(
-        OtzariaIcons.book_24_regular,
-        size: 20,
-        color: color,
-      );
-    }
-    return Icon(
-      _displaySettingsIcon,
-      size: 20,
-      color: color,
-    );
-  }
-
   List<SegmentOption<CommentatorSaveScope>> get _commentatorSaveScopeOptions {
     return [
       // תמיד לספר הנוכחי — בבורר התצוגה "שולחן עבודה" חל על כל ספרי השולחן.
@@ -446,6 +479,11 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
           value: CommentatorSaveScope.category,
           label: 'קטגוריה',
         ),
+      if (widget.tabLayout != null)
+        SegmentOption(
+          value: CommentatorSaveScope.tab,
+          label: context.settingsText('לשונית זו'),
+        ),
     ];
   }
 
@@ -454,6 +492,11 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
       widget.currentWorkspaceId!.isNotEmpty;
 
   String get _commentatorSaveScopeSubtitle {
+    if (_commentatorSaveScope == CommentatorSaveScope.tab) {
+      return context.settingsText(
+        'המפרשים והטורים המוסתרים יחולו על לשונית זו בלבד',
+      );
+    }
     if (_commentatorSaveScope == CommentatorSaveScope.workspace) {
       return 'המפרשים והטורים המוסתרים יחולו על "${widget.bookTitle}" בשולחן העבודה הנוכחי בלבד';
     }
@@ -466,21 +509,31 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
 
   Future<void> _onCommentatorScopeChanged(CommentatorSaveScope scope) async {
     if (scope == _commentatorSaveScope) return;
+    final tabLayout = widget.tabLayout;
+    final leavingTab =
+        tabLayout?.isSet == true && scope != CommentatorSaveScope.tab;
+    final clearWorkspace =
+        (_commentatorSaveScope == CommentatorSaveScope.workspace ||
+            leavingTab) &&
+        (scope == CommentatorSaveScope.book ||
+            scope == CommentatorSaveScope.category);
 
-    // יציאה מתחום שולחן העבודה מחייבת מחיקת ההגדרה שלו, אחרת היא ממשיכה
-    // לגבור על מה שנשמר עכשיו לספר או לקטגוריה.
-    if (_commentatorSaveScope == CommentatorSaveScope.workspace) {
-      await PageShapeSettingsManager.resetWorkspaceCommentatorConfig(
-        widget.currentWorkspaceId,
-        widget.bookTitle,
-      );
-    }
-
-    if (!mounted) return;
     setState(() {
       _commentatorSaveScope = scope;
     });
-    await _saveSettings();
+    final saved = Future.wait<void>([
+      _saveCommentatorSettings(),
+      if (clearWorkspace)
+        PageShapeSettingsManager.resetWorkspaceCommentatorConfig(
+          widget.currentWorkspaceId,
+          widget.bookTitle,
+        ),
+    ]);
+    if (leavingTab) {
+      await tabLayout!.inheritAfter(saved);
+    } else {
+      await saved;
+    }
   }
 
   Future<void> _resetCommentators() async {
@@ -494,211 +547,141 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
       confirmText: 'אפס',
     );
 
-    if (confirm != true) return;
+    if (!mounted || confirm != true) return;
 
-    await PageShapeSettingsManager.resetBookCommentatorConfig(widget.bookTitle);
-    await PageShapeSettingsManager.resetWorkspaceCommentatorConfig(
-      widget.currentWorkspaceId,
-      widget.bookTitle,
-    );
-    if (mounted) {
-      setState(() {
-        _commentatorSaveScope = CommentatorSaveScope.book;
-      });
+    if (_commentatorSaveScope == CommentatorSaveScope.tab) {
+      widget.tabLayout?.setOverride(null);
+    } else {
+      await PageShapeSettingsManager.resetBookCommentatorConfig(
+        widget.bookTitle,
+      );
+      await PageShapeSettingsManager.resetWorkspaceCommentatorConfig(
+        widget.currentWorkspaceId,
+        widget.bookTitle,
+      );
     }
+    if (!mounted) return;
+    setState(() {
+      _commentatorSaveScope = CommentatorSaveScope.book;
+    });
     widget.onReset?.call();
   }
 
   @override
   Widget build(BuildContext context) {
-    // הגלילה, הכותרת והריפוד מסופקים ע"י ContextOverlayPanel העוטף.
+    // הגלילה, הכותרת והריפוד מסופקים ע"י ContextOverlayPanel העוטף. המבנה זהה
+    // ל"הגדרות תצוגת הספרים": כרטיסי SettingsCard עם שורות הגדרה.
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // בחירת תחום השמירה של הגדרות התצוגה בלבד.
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: AppSurfaces.panelSection(context),
-            borderRadius: AppTokens.borderRadiusAll,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  _buildDisplaySettingsIcon(context),
-                  const SizedBox(width: 8),
-                  Expanded(child: AppSectionLabel(_displaySettingsTitle)),
-                ],
-              ),
-              const SizedBox(height: 12),
-              AppSegmentedControl<PageShapeDisplaySettingsScope>(
-                options: const [
-                  SegmentOption(
-                    value: PageShapeDisplaySettingsScope.book,
-                    label: 'ספר זה',
-                  ),
-                  SegmentOption(
-                    value: PageShapeDisplaySettingsScope.workspace,
-                    label: 'שולחן עבודה זה',
-                  ),
-                  SegmentOption(
-                    value: PageShapeDisplaySettingsScope.global,
-                    label: 'גלובלי',
-                  ),
-                ],
-                currentValue: _displaySettingsScope,
-                onChanged: _onDisplayScopeChanged,
-                expandToFillWidth: true,
-                height: 40,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                _displaySettingsSubtitle,
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              // ה-ListTile מצייר על ה-Material הקרוב, ולכן לא על רקע המקטע.
-              Material(
-                type: MaterialType.transparency,
-                child: SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('הדגש פרשנים קשורים'),
-                  subtitle: const Text(
-                    'הדגשת קטעים בפרשנים הקשורים לשורה שנבחרה',
-                  ),
-                  value: _highlightRelatedCommentators,
-                  onChanged: (value) {
-                    setState(() {
-                      _highlightRelatedCommentators = value;
-                    });
-                    _saveSettings();
-                  },
-                ),
-              ),
-            ],
+        _buildDisplayCard(context),
+        _buildCommentatorsCard(context),
+        _buildFontCard(context),
+        const SizedBox(height: AppTokens.spaceLG),
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: ActionButton.warningSoft(
+            onPressed: _resetCommentators,
+            icon: FluentIcons.arrow_reset_24_regular,
+            text: 'איפוס מפרשים',
           ),
         ),
+      ],
+    );
+  }
 
-        const SizedBox(height: 8),
-        SwitchListTile(
-          title: const Text('החל את הגדרת רוחב הטקסט'),
-          subtitle: const Text(
-            'הגבלת רוחב הטקסט שבהגדרות תחול גם על הדף כולו',
-          ),
+  /// תחום ההגדרות של התצוגה, והדגשת פרשנים ורוחב הטקסט.
+  Widget _buildDisplayCard(BuildContext context) {
+    return SettingsCard(
+      children: [
+        SettingsSegmentedTile<PageShapeDisplaySettingsScope>(
+          icon: _displaySettingsIcon,
+          title: _displaySettingsTitle,
+          subtitle: _displaySettingsSubtitle,
+          options: const [
+            SegmentOption(
+              value: PageShapeDisplaySettingsScope.book,
+              label: 'ספר זה',
+            ),
+            SegmentOption(
+              value: PageShapeDisplaySettingsScope.workspace,
+              label: 'שולחן עבודה זה',
+            ),
+            SegmentOption(
+              value: PageShapeDisplaySettingsScope.global,
+              label: 'גלובלי',
+            ),
+          ],
+          currentValue: _displaySettingsScope,
+          onChanged: _onDisplayScopeChanged,
+        ),
+        SettingsSwitchTile(
+          icon: OtzariaIcons.book_alef_rashi_24_regular,
+          title: 'הדגש פרשנים קשורים',
+          subtitle: 'הדגשת קטעים בפרשנים הקשורים לשורה שנבחרה',
+          value: _highlightRelatedCommentators,
+          onChanged: (value) {
+            setState(() {
+              _highlightRelatedCommentators = value;
+            });
+            _saveHighlightSetting();
+          },
+        ),
+        SettingsSwitchTile(
+          icon: FluentIcons.text_align_distributed_24_regular,
+          title: 'החל את רוחב הטקסט',
+          subtitle: 'הגבלת רוחב הטקסט שבהגדרות תחול גם על הדף כולו',
           value: _applyTextMaxWidth,
           onChanged: _onApplyTextMaxWidthChanged,
         ),
-        const Divider(),
-        const SizedBox(height: 8),
-        const Text(
-          'בחר מפרשים להצגה:',
-          style: TextStyle(fontWeight: FontWeight.bold),
-        ),
-        // בחירת היכן לשמור את הגדרות המפרשים
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: AppSurfaces.panelSectionAccent(context),
-            borderRadius: AppTokens.borderRadiusAll,
-            border: Border.all(
-              color: AppSurfaces.panelSectionAccentBorder(context),
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Icon(
-                    FluentIcons.save_24_regular,
-                    size: 20,
-                    color: Theme.of(context).colorScheme.primary,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'שמירת בחירת מפרשים',
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        color: Theme.of(context).colorScheme.primary,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              if (_commentatorSaveScopeOptions.length > 1) ...[
-                AppSegmentedControl<CommentatorSaveScope>(
-                  options: _commentatorSaveScopeOptions,
-                  currentValue: _commentatorSaveScope,
-                  onChanged: _onCommentatorScopeChanged,
-                  expandToFillWidth: true,
-                  height: 40,
-                ),
-                const SizedBox(height: 8),
-              ],
-              Text(
-                _commentatorSaveScopeSubtitle,
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              // בחירת קטגוריה
-              if (_commentatorSaveScope == CommentatorSaveScope.category &&
-                  _availableCategories.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(
-                  'בחר קטגוריה:',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-                const SizedBox(height: 4),
-                AppDropdownField<String>(
-                  value: _selectedCategory,
-                  entries: _availableCategories
-                      .map(
-                        (category) => AppMenuEntry<String>(
-                          value: category,
-                          label: category,
-                        ),
-                      )
-                      .toList(),
-                  onSelected: (value) {
-                    if (value != null) {
-                      setState(() {
-                        _selectedCategory = value;
-                      });
-                      _saveSettings();
-                    }
-                  },
-                ),
-              ],
-            ],
-          ),
-        ),
+      ],
+    );
+  }
 
-        const SizedBox(height: 12),
-        // הסבר על כפתורי העין
-        Row(
-          children: [
-            Icon(
-              FluentIcons.eye_24_regular,
-              size: 16,
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-            ),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text(
-                'לחץ על סמל העין כדי להציג או להסתיר טור',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
+  /// היכן נשמרת בחירת המפרשים, ובחירת המפרש לכל טור.
+  Widget _buildCommentatorsCard(BuildContext context) {
+    final showScopeChoice = _commentatorSaveScopeOptions.length > 1;
+    return SettingsCard(
+      title: 'בחר מפרשים להצגה',
+      subtitle: 'לחץ על סמל העין כדי להציג או להסתיר טור',
+      children: [
+        if (showScopeChoice)
+          SettingsSegmentedTile<CommentatorSaveScope>(
+            icon: FluentIcons.save_24_regular,
+            title: 'שמירת בחירת מפרשים',
+            subtitle: _commentatorSaveScopeSubtitle,
+            options: _commentatorSaveScopeOptions,
+            currentValue: _commentatorSaveScope,
+            onChanged: _onCommentatorScopeChanged,
+          )
+        else
+          SettingsActionTile.text(
+            icon: FluentIcons.save_24_regular,
+            title: 'שמירת בחירת מפרשים',
+            subtitle: _commentatorSaveScopeSubtitle,
+          ),
+        if (_commentatorSaveScope == CommentatorSaveScope.category &&
+            _availableCategories.isNotEmpty)
+          SettingsDropdownTile<String>(
+            icon: FluentIcons.folder_24_regular,
+            title: 'בחר קטגוריה',
+            value: _selectedCategory,
+            entries: _availableCategories
+                .map(
+                  (category) =>
+                      AppMenuEntry<String>(value: category, label: category),
+                )
+                .toList(),
+            onSelected: (value) {
+              if (value != null) {
+                setState(() {
+                  _selectedCategory = value;
+                });
+                _saveCommentatorSettings();
+              }
+            },
+          ),
         _buildCommentatorDropdown(
           label: 'מפרש ימני',
           includeSuperCommentators: true,
@@ -710,7 +693,6 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
           ),
           visibilityKey: 'left',
         ),
-        const SizedBox(height: 12),
         _buildCommentatorDropdown(
           label: 'מפרש שמאלי',
           value: _rightSingleCommentator,
@@ -726,7 +708,6 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
           },
           visibilityKey: 'right',
         ),
-        const SizedBox(height: 12),
         _buildCommentatorDropdown(
           label: 'מפרש תחתון',
           includeSuperCommentators: true,
@@ -738,7 +719,6 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
           ),
           visibilityKey: 'bottom',
         ),
-        const SizedBox(height: 12),
         _buildCommentatorDropdown(
           label: 'מפרש תחתון נוסף',
           includeSuperCommentators: true,
@@ -750,34 +730,38 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
           ),
           visibilityKey: 'bottomRight',
         ),
-        const SizedBox(height: 20),
-        const Divider(),
-        const SizedBox(height: 12),
-        // גודל גופן המפרשים
-        PageShapeCommentaryFontSizeSlider(
-          title: 'גודל גופן מפרשים',
-          onSaved: widget.onSettingsChanged,
-        ),
-        const SizedBox(height: 12),
-        const Text(
-          'גופן מפרשים תחתונים:',
-          style: TextStyle(fontSize: 15),
-        ),
-        const SizedBox(height: 6),
-        FontDropdownField(
-          value: _bottomFontFamily,
-          onChanged: _onFontChanged,
-        ),
-        const SizedBox(height: 20),
-        const Divider(),
-        const SizedBox(height: 12),
-        Align(
-          alignment: AlignmentDirectional.centerStart,
-          child: ActionButton.warningSoft(
-            onPressed: _resetCommentators,
-            icon: FluentIcons.arrow_reset_24_regular,
-            text: 'איפוס מפרשים',
+      ],
+    );
+  }
+
+  /// גודל וגופן המפרשים, באותן שורות כמו "הגדרות גופן ועיצוב" בהגדרות התצוגה.
+  Widget _buildFontCard(BuildContext context) {
+    return SettingsCard(
+      title: 'גופן ועיצוב מפרשים',
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: AppTokens.spaceMD,
+            vertical: AppTokens.spaceSMD,
           ),
+          child: PageShapeCommentaryFontSizeSlider(
+            title: 'גודל גופן מפרשים',
+            onSaved: widget.onSettingsChanged,
+          ),
+        ),
+        SettingsActionTile.text(
+          icon: OtzariaIcons.beit_behind_alef_24_filled,
+          title: 'גופן מפרשים תחתונים',
+          stacked: true,
+          actions: [
+            SizedBox(
+              width: double.infinity,
+              child: FontDropdownField(
+                value: _bottomFontFamily,
+                onChanged: _onFontChanged,
+              ),
+            ),
+          ],
         ),
       ],
     );
@@ -787,62 +771,66 @@ class _PageShapeSettingsPanelState extends State<PageShapeSettingsPanel> {
     required String label,
     required String? value,
     required ValueChanged<String?> onChanged,
-    String? visibilityKey,
+    required String visibilityKey,
     bool includeSuperCommentators = false,
   }) {
-    final isVisible = visibilityKey != null
-        ? (_columnVisibility[visibilityKey] ?? true)
-        : true;
-
+    final isVisible = _columnVisibility[visibilityKey] ?? true;
     final menuData = _buildCommentatorMenuData(
       includeSuperCommentators: includeSuperCommentators,
     );
 
-    return Row(
-      children: [
-        // כפתור הצגה/הסתרה
-        if (visibilityKey != null)
-          IconButton(
+    // שורה אחת קומפקטית: עין, תווית ושדה. כך ארבעת הטורים תופסים מעט מקום.
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppTokens.spaceSM,
+        vertical: AppTokens.spaceXS,
+      ),
+      child: Row(
+        children: [
+          // כפתור הצגה/הסתרה של הטור, בצד התווית.
+          AppIconButton(
+            size: AppIconButtonSize.medium,
             icon: Icon(
               isVisible
                   ? FluentIcons.eye_24_regular
                   : FluentIcons.eye_off_24_regular,
-              size: 20,
-              color: isVisible
-                  ? Theme.of(context).colorScheme.primary
-                  : Theme.of(context).colorScheme.onSurfaceVariant,
             ),
+            isSelected: isVisible,
             tooltip: isVisible ? 'הסתר טור' : 'הצג טור',
             onPressed: () => _toggleColumnVisibility(visibilityKey, !isVisible),
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
           ),
-        SizedBox(
-          width: visibilityKey != null ? 108 : 140,
-          child: Text(
-            label,
-            style: const TextStyle(fontSize: 15),
-          ),
-        ),
-        Expanded(
-          child: AppDropdownField<String>(
-            value: value ?? _noneCommentatorValue,
-            entries: menuData.entries,
-            enableSearch: true,
-            decoration: const InputDecoration(
-              hintText: 'חיפוש מפרש...',
-            ),
-            filterLabels: menuData.filterLabels,
-            filterPredicates: menuData.filterPredicates,
-            labelBuilder: (v) => v == _noneCommentatorValue
-                ? 'ללא מפרש'
-                : formatPageShapeCommentatorSelection(v),
-            onSelected: (selected) => onChanged(
-              selected == _noneCommentatorValue ? null : selected,
+          const SizedBox(width: AppTokens.spaceXS),
+          Expanded(
+            flex: 2,
+            child: Text(
+              context.settingsText(label),
+              style: AppTextStyles.settingTitle,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
             ),
           ),
-        ),
-      ],
+          const SizedBox(width: AppTokens.spaceSM),
+          Expanded(
+            flex: 3,
+            child: AppDropdownField<String>(
+              value: value ?? _noneCommentatorValue,
+              entries: menuData.entries,
+              enableSearch: true,
+              decoration: const InputDecoration(
+                hintText: 'חיפוש מפרש...',
+              ),
+              filterLabels: menuData.filterLabels,
+              filterPredicates: menuData.filterPredicates,
+              labelBuilder: (v) => v == _noneCommentatorValue
+                  ? 'ללא מפרש'
+                  : formatPageShapeCommentatorSelection(v),
+              onSelected: (selected) => onChanged(
+                selected == _noneCommentatorValue ? null : selected,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 

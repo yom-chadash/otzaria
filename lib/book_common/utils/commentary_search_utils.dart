@@ -7,6 +7,13 @@ import 'package:otzaria/widgets/smart_text/long_line_chunks.dart';
 import 'package:positioned_sliver_list/positioned_list.dart'
     show TargetRectResolver;
 
+/// מצב החיפוש במפרשים במילים; [current] -1 = עוד לא נווטה תוצאה.
+String commentarySearchCountText(int total, int current) => total == 0
+    ? 'אין תוצאות'
+    : current >= 0
+    ? 'תוצאה ${current + 1} מתוך $total'
+    : 'נמצאו $total תוצאות';
+
 /// ספירת התאמות חיפוש בתוכן מפרש.
 ///
 /// הספירה תמיד על טקסט ללא ניקוד — תואמת את ה-regex הגמיש לניקוד של ההדגשה.
@@ -32,6 +39,7 @@ TargetRectResolver? commentarySearchMatchTarget({
   required String query,
   required TextDisplayProfile displayProfile,
   required int matchIndex,
+  bool partialWordMatch = true,
   RenderObject? Function()? renderedBody,
 }) {
   if (content == null || matchIndex < 0) return null;
@@ -39,7 +47,7 @@ TargetRectResolver? commentarySearchMatchTarget({
     content: content,
     query: query,
     displayProfile: displayProfile,
-    partialWordMatch: true,
+    partialWordMatch: partialWordMatch,
   );
   if (matchIndex >= count) return null;
   return (_, box) {
@@ -73,7 +81,7 @@ TargetRectResolver? commentarySearchMatchTarget({
       rendered,
       query,
       matchIndex,
-      partialWordMatch: true,
+      partialWordMatch: partialWordMatch,
       punctuationHidden: displayProfile.removePunctuation,
     );
     // תוכן מוסתר או WidgetSpan עשויים לשנות את הספירה; אין לנחש אז מיקום.
@@ -108,6 +116,7 @@ String buildCommentarySearchSnippet({
   required String content,
   required String query,
   required TextDisplayProfile displayProfile,
+  bool partialWordMatch = false,
 }) {
   var text = utils.removeMarks(
     content,
@@ -121,6 +130,7 @@ String buildCommentarySearchSnippet({
     fullText: utils.stripHtmlIfNeeded(text),
     query: query,
     maxChars: 220,
+    wholeWord: !partialWordMatch,
   );
 }
 
@@ -132,10 +142,12 @@ class CommentarySearchSnippet {
   final String path;
   final String snippet;
   final int globalIndex;
+  final bool partialWordMatch;
 
   const CommentarySearchSnippet({
     required this.path,
     required this.snippet,
     required this.globalIndex,
+    this.partialWordMatch = false,
   });
 }

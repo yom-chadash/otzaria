@@ -6,6 +6,9 @@ final Map<String, String> apiCallToPermissionHint = pluginApiPermissionHints;
 /// פעולות שהרשאתן נאכפת מחוץ לטבלת הרשאות המניפסט.
 final Set<String> apiCallsWithoutPermission = pluginApiCallsWithoutPermission;
 
+/// גישה לחיפוש חכם בספרייה הרשמית.
+const pluginSemanticReadPermission = 'search.semantic.read';
+
 /// שכבת תיקונים זמנית בקורא ללא כתיבה למקור הספר.
 const pluginReaderLocalEditPermission = 'reader.local_edit';
 
@@ -102,6 +105,7 @@ const pluginBaselinePermissions = <String>{
   'ui.feedback',
   'notifications.send',
   'events.subscribe:theme.changed',
+  'events.subscribe:ui.fullscreenChanged',
 };
 
 /// הרשאה חדשה (key) שהצהרה ותיקה (value) נחשבת כמכסה אותה —
@@ -177,6 +181,9 @@ const pluginValidPermissions = <String>[
 
   /// כפתורי תוסף בתוך שדות חיפוש.
   pluginSearchFieldActionsPermission,
+
+  /// השורות הקרובות במשמעותן, במודל ובווקטורים של החיפוש החכם.
+  pluginSemanticReadPermission,
 
   // ===== קורא =====
   /// פתיחת ספרים במצב קריאה
@@ -316,6 +323,9 @@ const pluginValidPermissions = <String>[
 
   /// הרשמה לאירועי שינוי ערכת נושא
   'events.subscribe:theme.changed',
+
+  /// הרשמה לאירועי שינוי מצב מסך מלא של החלון
+  'events.subscribe:ui.fullscreenChanged',
 
   /// הרשמה לאירועי שינוי הגדרות
   'events.subscribe:settings.changed',

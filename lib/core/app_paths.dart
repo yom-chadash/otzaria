@@ -1,4 +1,5 @@
 import 'dart:io';
+
 import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -6,6 +7,7 @@ import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:otzaria/data/constants/database_constants.dart';
 import 'package:otzaria/settings/settings_exports.dart';
 import 'package:otzaria/core/directory_writability.dart';
+import 'package:otzaria/core/error_log_file.dart';
 
 enum InstallMode { systemWide, perUser }
 
@@ -604,7 +606,7 @@ class AppPaths {
     final currentPath =
         Settings.getValue<String>(SettingsRepository.keyLibraryPath) ?? '';
     if (currentPath.isNotEmpty) {
-      final folderName = await _libraryDbFolderName(currentPath);
+      final folderName = await libraryDbFolderName(currentPath);
       // הנתיב תקף, אבל ה-folderName השמור עלול להצביע על תת-תיקייה שאין בה
       // מסד — ואז getDatabasePath מחשב נתיב שבור על ספרייה קיימת.
       if (folderName != null) {
@@ -613,7 +615,7 @@ class AppPaths {
     }
 
     final defaultPath = await getDefaultLibraryPath();
-    final folderName = await _libraryDbFolderName(defaultPath);
+    final folderName = await libraryDbFolderName(defaultPath);
     if (folderName == null) {
       return settingsChanged;
     }
@@ -643,7 +645,7 @@ class AppPaths {
   ///
   /// מחקה את חישוב הנתיב ב-[DatabaseConstants.getDatabasePath], שמצרף את
   /// `keyLibraryFolderName` לנתיב הספרייה.
-  static Future<String?> _libraryDbFolderName(String libraryPath) async {
+  static Future<String?> libraryDbFolderName(String libraryPath) async {
     if (libraryPath.isEmpty) return null;
     final savedFolderName =
         Settings.getValue<String>(SettingsRepository.keyLibraryFolderName) ??
@@ -971,6 +973,9 @@ class AppPaths {
     return p.join(await _writableDatabasesDirectory(), fileName);
   }
 
+  // נפילה שכבר נרשמה ל-errors.txt; כל פתיחת מסד עוברת בנתיב הזה.
+  static final Set<String> _loggedUnwritableDatabases = {};
+
   /// תיקיית המסדים הפעילה: המועדפת כשהיא כתיבה, ואחרת זו שבאחסון הפנימי.
   ///
   /// הנפילה דביקה מעצמה — מרגע ש-`<dataRoot>/databases` נוצרה,
@@ -982,7 +987,13 @@ class AppPaths {
     final internal = p.join(await getDataRootPath(), 'databases');
     if (p.equals(internal, preferred)) return preferred;
 
-    debugPrint('[AppPaths] תיקיית המסדים $preferred אינה כתיבה — $internal');
+    if (_loggedUnwritableDatabases.add(preferred)) {
+      ErrorLogFile.appendInBackground(
+        title: '[AppPaths] תיקיית המסדים אינה כתיבה',
+        error: preferred,
+        details: {'נפילה אל': internal},
+      );
+    }
     await _copyPersonalDatabases(preferred, internal);
     return internal;
   }

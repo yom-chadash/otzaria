@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
@@ -51,16 +52,21 @@ class _PluginReportsPanelState extends State<PluginReportsPanel> {
             final pendingCount = pendingRecords.length;
             final hasReports = pendingCount > 0;
 
-            return ExpandableSection(
-              icon: OtzariaIcons.task_list_24_regular,
-              title: context.settingsText('ניהול דיווחים שמורים'),
-              subtitle: pendingReportsSubtitle(context, count: pendingCount),
-              hasContent: hasReports,
-              onTap: () => setState(
-                () => _isPluginPendingReportsExpanded =
-                    !_isPluginPendingReportsExpanded,
+            return ExpandableCard(
+              wrapInCard: false,
+              isExpanded: _isPluginPendingReportsExpanded && hasReports,
+              header: ExpandableSettingsTile(
+                icon: OtzariaIcons.task_list_24_regular,
+                title: context.settingsText('ניהול דיווחים שמורים'),
+                subtitle: pendingReportsSubtitle(context, count: pendingCount),
+                isExpanded: _isPluginPendingReportsExpanded,
+                onTap: hasReports
+                    ? () => setState(
+                        () => _isPluginPendingReportsExpanded =
+                            !_isPluginPendingReportsExpanded,
+                      )
+                    : null,
               ),
-              isExpanded: _isPluginPendingReportsExpanded,
               children: [
                 if (hasReports)
                   buildPendingQueueToolbar(
@@ -95,20 +101,26 @@ class _PluginReportsPanelState extends State<PluginReportsPanel> {
             final sentRecords =
                 snapshot.data?.$1 ?? const <PluginReportRecord>[];
 
-            return ExpandableSection(
-              icon: FluentIcons.checkmark_circle_24_regular,
-              title: context.settingsText('דיווחים שנשלחו'),
-              hasContent: sentRecords.isNotEmpty,
-              subtitle: sentReportsSubtitle(
-                context,
-                shown: sentRecords.length,
-                total: snapshot.data?.$2 ?? 0,
+            return ExpandableCard(
+              wrapInCard: false,
+              isExpanded:
+                  _isPluginSentReportsExpanded && sentRecords.isNotEmpty,
+              header: ExpandableSettingsTile(
+                icon: FluentIcons.checkmark_circle_24_regular,
+                title: context.settingsText('דיווחים שנשלחו'),
+                subtitle: sentReportsSubtitle(
+                  context,
+                  shown: sentRecords.length,
+                  total: snapshot.data?.$2 ?? 0,
+                ),
+                isExpanded: _isPluginSentReportsExpanded,
+                onTap: sentRecords.isNotEmpty
+                    ? () => setState(
+                        () => _isPluginSentReportsExpanded =
+                            !_isPluginSentReportsExpanded,
+                      )
+                    : null,
               ),
-              onTap: () => setState(
-                () => _isPluginSentReportsExpanded =
-                    !_isPluginSentReportsExpanded,
-              ),
-              isExpanded: _isPluginSentReportsExpanded,
               children: [
                 buildClearSentHistoryButton(
                   context,
@@ -183,7 +195,7 @@ class _PluginReportsPanelState extends State<PluginReportsPanel> {
       setState(() {});
       UiSnack.showSuccess(ReportMessages.sentToOtzaria);
     } else {
-      UiSnack.show(ReportMessages.queuedAfterFailure('אוצריא'));
+      UiSnack.showWarning(ReportMessages.queuedAfterFailure('אוצריא'));
     }
   }
 
@@ -270,6 +282,7 @@ class _PluginReportsPanelState extends State<PluginReportsPanel> {
     final reportService = PluginReportService();
     return exportOfflineSendScript(
       context,
+      directoryPurpose: 'plugin-reports.export-script',
       loadPending: reportService.getPendingReports,
       buildScript: (records, target) =>
           reportService.buildOfflineSendScript(records, target: target),
@@ -311,7 +324,7 @@ class _PluginReportsPanelState extends State<PluginReportsPanel> {
     required bool canSend,
   }) => buildPendingReportTile(
     context,
-    icon: FluentIcons.puzzle_piece_24_regular,
+    icon: OtzariaIcons.plugin_error_24_regular,
     title: record.pluginName,
     subtitle: _pluginReportSummary(context, record),
     canSend: canSend,

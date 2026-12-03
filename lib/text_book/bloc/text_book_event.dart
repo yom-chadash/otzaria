@@ -2,6 +2,7 @@ import 'package:equatable/equatable.dart';
 import 'package:otzaria/divine_names/models/divine_name_spans.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/text_display/text_display_exports.dart';
+import 'package:otzaria/utils/text/text_highlight_range.dart';
 
 sealed class TextBookEvent extends Equatable {
   const TextBookEvent();
@@ -33,9 +34,7 @@ class LoadContent extends TextBookEvent {
   // הצרכן היחיד שצריך true הוא ה-listener על שינוי גופן/ניקוד שלא אמור
   // לכבות מצב רצף שהמשתמש בחר.
   final bool preserveContinuousReadingMode;
-
-  /// רוחב החלון של הקורא, למדיניות החלונית השמאלית; null — ברירת המחדל.
-  final double? screenWidth;
+  final bool preserveCommentatorsFontSize;
 
   const LoadContent({
     this.startIndex,
@@ -49,7 +48,7 @@ class LoadContent extends TextBookEvent {
         false, // Default to false for backward compatibility
     this.preserveRemovePunctuation = false,
     this.preserveContinuousReadingMode = false,
-    this.screenWidth,
+    this.preserveCommentatorsFontSize = false,
   });
 
   @override
@@ -64,7 +63,7 @@ class LoadContent extends TextBookEvent {
     preserveRemoveNikud,
     preserveRemovePunctuation,
     preserveContinuousReadingMode,
-    screenWidth,
+    preserveCommentatorsFontSize,
   ];
 }
 
@@ -111,6 +110,24 @@ class UpdateFontSize extends TextBookEvent {
   List<Object?> get props => [fontSize];
 }
 
+/// גודל גופן המפרשים / מרווח השורות של הספר הזה בלבד (#2306).
+class UpdateBookReadingMetrics extends TextBookEvent {
+  final double? commentatorsFontSize;
+  final double? lineHeight;
+
+  /// הערכים שניתנו שווים להגדרה הכללית: הספר חוזר לרשת אותה, כמו בקובץ שלו.
+  final bool inherit;
+
+  const UpdateBookReadingMetrics({
+    this.commentatorsFontSize,
+    this.lineHeight,
+    this.inherit = false,
+  });
+
+  @override
+  List<Object?> get props => [commentatorsFontSize, lineHeight, inherit];
+}
+
 class ToggleLeftPane extends TextBookEvent {
   final bool show;
 
@@ -152,12 +169,21 @@ class UpdateCommentators extends TextBookEvent {
   /// שינוי סדר תצוגה בלבד, ללא שמירה וטעינה מחודשת של קישורים.
   final bool displayOrderOnly;
 
+  /// בחירה מפעולת פתיחה, שחלה על הטאב בלבד.
+  final bool isOpeningSelection;
+
   const UpdateCommentators(
     this.commentators, {
     this.isUserAction = true,
     this.isRestore = false,
     this.displayOrderOnly = false,
-  });
+  }) : isOpeningSelection = false;
+
+  const UpdateCommentators.forOpening(this.commentators)
+    : isUserAction = false,
+      isRestore = false,
+      displayOrderOnly = false,
+      isOpeningSelection = true;
 
   @override
   List<Object?> get props => [
@@ -165,6 +191,7 @@ class UpdateCommentators extends TextBookEvent {
     isUserAction,
     isRestore,
     displayOrderOnly,
+    isOpeningSelection,
   ];
 }
 
@@ -187,7 +214,11 @@ class UpdateVisibleIndecies extends TextBookEvent {
   List<Object?> get props => [visibleIndecies];
 }
 
-class UpdateSelectedIndex extends TextBookEvent {
+abstract class TextBookSelectionEvent extends TextBookEvent {
+  const TextBookSelectionEvent();
+}
+
+class UpdateSelectedIndex extends TextBookSelectionEvent {
   final int? index;
 
   /// Ctrl+לחיצה: מוסיף/מסיר את [index] מהבחירה הקיימת במקום להחליפה.
@@ -213,6 +244,17 @@ class HighlightLine extends TextBookEvent {
   List<Object?> get props => [lineIndex];
 }
 
+/// מדגיש לרגע את [line] כשהיא גלויה בפועל בטאב הפעיל; זמן ההדגשה נספר משם.
+class HighlightLineWhenVisible extends TextBookEvent {
+  final int line;
+  final int? navigationEpoch;
+
+  const HighlightLineWhenVisible(this.line, {this.navigationEpoch});
+
+  @override
+  List<Object?> get props => [line, navigationEpoch];
+}
+
 class ClearHighlightedLine extends TextBookEvent {
   final int? lineIndex;
 
@@ -225,31 +267,38 @@ class ClearHighlightedLine extends TextBookEvent {
 /// מחיל highlight מ-deep link על לשונית קיימת (כשהספר כבר פתוח).
 class ApplyMarkHighlight extends TextBookEvent {
   final String highlightText;
+  final TextHighlightRange? highlightRange;
   final int? permanentHighlightLine;
 
   const ApplyMarkHighlight({
     this.highlightText = '',
+    this.highlightRange,
     this.permanentHighlightLine,
   });
 
   @override
   List<Object?> get props => [
     highlightText,
+    highlightRange,
     permanentHighlightLine,
   ];
 }
 
-class TogglePinLeftPane extends TextBookEvent {
-  final bool pin;
+/// בוחר את [line] כשהקורא מציג אותה. ערך null מבטל בקשה ממתינה.
+class SelectLineWhenVisible extends TextBookSelectionEvent {
+  final int? line;
 
-  const TogglePinLeftPane(this.pin);
+  const SelectLineWhenVisible(this.line);
 
   @override
-  List<Object?> get props => [pin];
+  List<Object?> get props => [line];
 }
 
 class UpdateSearchText extends TextBookEvent {
   final String text;
+
+  /// זהות חלונית החיפוש. חיפוש חיצוני מקבל זהות חדשה לכל אירוע.
+  final Object? textSource;
   final Map<String, Map<String, bool>>? searchOptions;
   final Map<int, List<String>>? alternativeWords;
   final Map<String, String>? spacingValues;
@@ -264,6 +313,7 @@ class UpdateSearchText extends TextBookEvent {
 
   const UpdateSearchText(
     this.text, {
+    this.textSource,
     this.searchOptions,
     this.alternativeWords,
     this.spacingValues,
@@ -278,6 +328,7 @@ class UpdateSearchText extends TextBookEvent {
   @override
   List<Object?> get props => [
     text,
+    textSource,
     searchOptions,
     alternativeWords,
     spacingValues,

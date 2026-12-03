@@ -1,13 +1,18 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:otzaria/shortcuts/shortcut_helper.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:otzaria/widgets/navigation/nav_side_panel.dart';
 import 'package:otzaria/book_common/view/commentators_tab_top_bar.dart';
 import 'package:otzaria/models/books.dart';
 import 'package:otzaria/bookmarks/bloc/bookmark_bloc.dart';
 import 'package:otzaria/bookmarks/bloc/bookmark_state.dart';
 import 'package:otzaria/bookmarks/view/bookmark_screen.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
+
 import '../../helpers/memory_settings_cache.dart';
+
 import 'package:otzaria/settings/engine/settings_bloc.dart';
 import 'package:otzaria/settings/engine/settings_event.dart';
 import 'package:otzaria/settings/engine/settings_state.dart';
@@ -35,6 +40,44 @@ class _BookmarksBloc extends Cubit<BookmarkState> implements BookmarkBloc {
 
 void main() {
   setUpAll(() => Settings.init(cacheProvider: MemorySettingsCache()));
+  testWidgets('קיצורי הזום משתמשים באותו צעד של שלוש כמו הסרגל', (
+    tester,
+  ) async {
+    final deltas = <double>[];
+    var resets = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Focus(
+          autofocus: true,
+          onKeyEvent: (_, event) => handleCommentatorsTabShortcuts(
+            event,
+            onZoom: deltas.add,
+            onResetZoom: () => resets++,
+            onPrint: () {},
+            onSearch: () {},
+            onToggleNavPane: () {},
+            onPrevMajor: () {},
+            onPrevMinor: () {},
+            onNextMinor: () {},
+            onNextMajor: () {},
+          ),
+          child: const SizedBox.expand(),
+        ),
+      ),
+    );
+    await tester.pump();
+    final modifier = ShortcutHelper.usesMacModifiers
+        ? LogicalKeyboardKey.metaLeft
+        : LogicalKeyboardKey.controlLeft;
+    await tester.sendKeyDownEvent(modifier);
+    await tester.sendKeyEvent(LogicalKeyboardKey.equal);
+    await tester.sendKeyEvent(LogicalKeyboardKey.minus);
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit0);
+    await tester.sendKeyUpEvent(modifier);
+    expect(deltas, [3, -3]);
+    expect(resets, 1);
+  });
+
   testWidgets('shows the title and runs the screen actions', (tester) async {
     await tester.binding.setSurfaceSize(const Size(1600, 400));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -45,6 +88,7 @@ void main() {
       await settings.close();
     });
     final calls = <String>[];
+    final zoomSteps = <double>[];
 
     await tester.pumpWidget(
       MaterialApp(
@@ -56,9 +100,8 @@ void main() {
               prevMajorTooltip: 'הפרק הקודם',
               nextMajorTooltip: 'הפרק הבא',
               navPaneOpen: false,
-              navPanePinned: false,
+              navPeek: NavPanelPeekController(),
               onToggleNavPane: () => calls.add('pane'),
-              onTogglePin: () => calls.add('pin'),
               onPrevMajor: () => calls.add('prevMajor'),
               onPrevMinor: () => calls.add('prevMinor'),
               onNextMinor: () => calls.add('nextMinor'),
@@ -75,6 +118,7 @@ void main() {
                 onPressed: () => calls.add('display'),
               ),
               onPrint: () => calls.add('print'),
+              onZoom: zoomSteps.add,
               onSearch: () => calls.add('search'),
               allExpanded: allExpanded,
               onToggleAllExpanded: () => calls.add('expand'),
@@ -108,12 +152,8 @@ void main() {
     await tester.tap(find.byTooltip('הגדל את גודל הטקסט'));
     await tester.tap(find.byTooltip('הקטן את גודל הטקסט'));
     await tester.pump();
-    expect(
-      settings.received.whereType<AdjustCommentatorsFontSize>().map(
-        (e) => e.delta,
-      ),
-      [2, -2],
-    );
+    expect(zoomSteps, [3, -3]);
+    expect(settings.received.whereType<AdjustCommentatorsFontSize>(), isEmpty);
 
     allExpanded.value = false;
     await tester.pump();
@@ -189,9 +229,8 @@ void main() {
                     prevMajorTooltip: 'הפרק הקודם',
                     nextMajorTooltip: 'הפרק הבא',
                     navPaneOpen: false,
-                    navPanePinned: false,
+                    navPeek: NavPanelPeekController(),
                     onToggleNavPane: () {},
-                    onTogglePin: () {},
                     onPrevMajor: () => calls.add('prevMajor'),
                     onPrevMinor: () => calls.add('prevMinor'),
                     onNextMinor: () => calls.add('nextMinor'),
@@ -208,6 +247,7 @@ void main() {
                       onPressed: () {},
                     ),
                     onPrint: () {},
+                    onZoom: (_) {},
                     onSearch: () {},
                     allExpanded: allExpanded,
                     onToggleAllExpanded: () {},
@@ -268,7 +308,8 @@ void main() {
         expect(shown, anyOf(0, 4), reason: '$width');
         expect(
           shown == 4,
-          ReaderNavCenter.navFits(center, isCompact: false),
+          // flutter_test רץ כאנדרואיד: במגע כל כפתור 48 (שאלה פתוחה 1).
+          ReaderNavCenter.navFits(center, isCompact: false, touch: true),
           reason: 'bar=$width center=$center',
         );
       }

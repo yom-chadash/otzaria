@@ -10,7 +10,6 @@ import 'package:material_ui/material_ui.dart' as mui;
 import 'package:otzaria/core/messages/common_messages.dart';
 import 'package:otzaria/core/ui_snack.dart';
 import 'package:otzaria/models/books.dart';
-import 'package:otzaria/pdf_book/bloc/pdf_book_bloc.dart';
 import 'package:otzaria/pdf_book/bloc/pdf_book_state.dart';
 import 'package:otzaria/pdf_book/models/pdf_reading_location.dart';
 import 'package:otzaria/pdf_book/utils/pdf_text_selection_actions.dart';
@@ -30,6 +29,7 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:pdfrx/pdfrx.dart';
 
 import '../helpers/memory_settings_cache.dart';
+import '../helpers/pdf_viewer_mounted.dart';
 import '../test_helpers/pdf_document_dispose.dart';
 import '../test_helpers/stub_settings_bloc.dart';
 
@@ -114,8 +114,8 @@ void main() {
         ),
       ),
     );
+    final bloc = await pumpUntilPdfViewer(tester);
     final viewer = find.byType(PdfViewer);
-    final bloc = tester.element(viewer).read<PdfBookBloc>();
     Future<void> settle([int frames = 15]) async {
       for (var i = 0; i < frames; i++) {
         await tester.runAsync(
@@ -342,7 +342,8 @@ void main() {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 10)),
         );
-        await tester.pump();
+        // pdfrx 3.1 מתזמן את המשך הטעינה בטיימר; בלי זמן מדומה הוא לא יורה.
+        await tester.pump(const Duration(milliseconds: 16));
       }
       expect(document.pages.every((page) => page.isLoaded), isTrue);
       expect(

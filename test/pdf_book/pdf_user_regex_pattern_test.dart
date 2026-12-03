@@ -41,6 +41,7 @@ Future<void> main() async {
         (r'/א[&]ב\W*/', 'א&ב'),
         (r'/ו-ג<ד\s*/', 'ו-ג<ד'),
         (r'/(?P<x>ו)-ג<ד\s*/', 'ו-ג<ד'),
+        (r'/(?<x>ו)-ג<ד\s*/', 'ו-ג<ד'),
       ]) {
         final pattern = PdfUserRegexPattern.tryParse(raw);
         expect(pattern, isNotNull, reason: raw);
@@ -48,6 +49,22 @@ Future<void> main() async {
           found,
         ], reason: raw);
       }
+    });
+
+    test('רצף ארוך של < מילוליים שומר את הטקסט וההיסטים', () {
+      final angles = List.filled(256, '<').join();
+      final text = 'א $angles ב';
+      final pattern = PdfUserRegexPattern.tryParse('/א $angles\\s* ב/');
+      expect(pattern, isNotNull);
+      final match = pattern!.allMatches('פתיחה $text סוף').single;
+      expect((match.start, match.end), (6, 6 + text.length));
+      expect(match.group(0), text);
+    });
+
+    test('סוגריים וסימן שאלה מילוליים לפני < אינם קבוצת לכידה', () {
+      final pattern = PdfUserRegexPattern.tryParse(r'/א\(\?<ב\s*/');
+      expect(pattern, isNotNull);
+      expect(pattern!.allMatches('א(?<ב').single.group(0), 'א(?<ב');
     });
 
     test('^ ו-\$ מעוגנים לשורת הטקסט, לא לעמוד', () {
@@ -66,6 +83,12 @@ Future<void> main() async {
         PdfUserRegexPattern.tryParse('/^ויאמר/')!.matchAsPrefix(text, 10),
         isNotNull,
       );
+    });
+
+    test('רגקס ללא עוגן שורה יכול להתאים על פני שתי שורות', () {
+      const text = '😀 ויאמר מֹשֶׁה אל העם\r\nאל תיראו התיצבו';
+      final pattern = PdfUserRegexPattern.tryParse('/משה .* תיראו/')!;
+      expect(pattern.stringMatch(text), 'מֹשֶׁה אל העם\r\nאל תיראו');
     });
 
     test('allMatches עצל ועוצר בשורה המתאימה הראשונה', () {

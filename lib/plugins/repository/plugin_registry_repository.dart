@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:otzaria/plugins/models/installed_plugin.dart';
+import 'package:otzaria/plugins/models/plugin_group.dart';
 import 'package:otzaria/plugins/models/plugin_permission_grant.dart';
 import 'package:otzaria/plugins/models/plugin_published_record.dart';
 import 'package:otzaria/plugins/models/plugin_valid_permissions.dart';
@@ -7,16 +10,76 @@ import 'package:otzaria/plugins/utils/plugin_safe_mode.dart';
 
 class PluginRegistryRepository {
   final PluginSystemDatabase _db;
+  static final _groupChanges =
+      StreamController<PluginRegistryRepository>.broadcast();
+
+  /// חלונות באותו isolate מתרעננים אחרי שינוי בקבוצות או בסדר התוספים.
+  static Stream<PluginRegistryRepository> get groupChanges =>
+      _groupChanges.stream;
 
   PluginRegistryRepository({PluginSystemDatabase? database})
     : _db = database ?? PluginSystemDatabase.instance;
+
+  Future<List<PluginGroup>> getPluginGroups() => _db.getPluginGroups();
+
+  Future<PluginGroupsSnapshot> getPluginGroupsSnapshot() =>
+      _db.getPluginGroupsSnapshot();
+
+  Future<void> restorePluginGroups(
+    List<PluginGroup> groups, {
+    required Set<String> pluginScope,
+    required bool keepExisting,
+  }) async {
+    await _db.restorePluginGroups(
+      groups,
+      pluginScope: pluginScope,
+      keepExisting: keepExisting,
+    );
+    _groupChanges.add(this);
+  }
+
+  Future<PluginGroupsSnapshot> createPluginGroup(
+    String name,
+    List<String> pluginIds,
+  ) async {
+    final groups = await _db.createPluginGroup(name, pluginIds);
+    _groupChanges.add(this);
+    return groups;
+  }
+
+  Future<PluginGroupsSnapshot> updatePluginGroup(
+    PluginGroup group, {
+    PluginGroup? expectedGroup,
+  }) async {
+    final groups = await _db.updatePluginGroup(
+      group,
+      expectedGroup: expectedGroup,
+    );
+    _groupChanges.add(this);
+    return groups;
+  }
+
+  Future<PluginGroupsSnapshot> deletePluginGroup(String groupId) async {
+    final groups = await _db.deletePluginGroup(groupId);
+    _groupChanges.add(this);
+    return groups;
+  }
+
+  Future<PluginGroupsSnapshot> movePluginToGroup(
+    String pluginId,
+    String? groupId,
+  ) async {
+    final groups = await _db.movePluginToGroup(pluginId, groupId);
+    _groupChanges.add(this);
+    return groups;
+  }
 
   Future<List<InstalledPlugin>> getAllPlugins() async {
     await PluginSafeMode.ready;
     final plugins = (await _db.getAllInstalledPlugins())
         .map(_sessionView)
         .toList();
-    plugins.sort(_compareForDisplay);
+    plugins.sort(InstalledPlugin.compareForDisplay);
     return plugins;
   }
 
@@ -34,19 +97,6 @@ class PluginRegistryRepository {
     if (!PluginSafeMode.isActive) return plugin;
     final saved = await _db.getInstalledPlugin(plugin.pluginId);
     return saved == null ? plugin : plugin.copyWith(enabled: saved.enabled);
-  }
-
-  /// השוואת תוספים לצורך תצוגה — קודם לפי [InstalledPlugin.effectiveToolTabOrder],
-  /// ואז tie-breakers דטרמיניסטיים: [InstalledPlugin.installedAt] ובסוף
-  /// [InstalledPlugin.pluginId]. בלי tie-breaker, כש-N תוספים חולקים את
-  /// אותו `toolTabOrder` (ברירת מחדל 900 ב-manifest), הסדר ביניהם משתנה
-  /// בין הרצות.
-  static int _compareForDisplay(InstalledPlugin a, InstalledPlugin b) {
-    final orderCmp = a.effectiveToolTabOrder.compareTo(b.effectiveToolTabOrder);
-    if (orderCmp != 0) return orderCmp;
-    final timeCmp = a.installedAt.compareTo(b.installedAt);
-    if (timeCmp != 0) return timeCmp;
-    return a.pluginId.compareTo(b.pluginId);
   }
 
   /// מחזיר את [InstalledPlugin.userOrder] שיש להקצות לתוסף חדש כך שהוא
@@ -90,11 +140,25 @@ class PluginRegistryRepository {
     InstalledPlugin plugin,
     Map<String, bool> permissions,
   ) async {
-    await _db.insertOrUpdatePluginWithPermissions(
+    final revoked = await _db.insertOrUpdatePluginWithPermissions(
       await _keepSavedEnabled(plugin),
       permissions,
     );
+    if (revoked) revokePendingFileAccess(plugin.pluginId);
+    if (permissions[pluginSemanticReadPermission] != true) {
+      _revokeSemanticAccess(plugin.pluginId);
+    }
   }
+
+  /// שומר התקנה חדשה רק למזהה פנוי, באותה טרנזקציה של ההרשאות.
+  Future<void> createPluginWithPermissions(
+    InstalledPlugin plugin,
+    Map<String, bool> permissions,
+  ) => _db.insertOrUpdatePluginWithPermissions(
+    plugin,
+    permissions,
+    requireNewInstallation: true,
+  );
 
   /// שדרוג אוטומטי מתחייב רק אם ההתקנה והחלטות המשתמש עדיין תואמות להכנה.
   Future<void> upgradePluginWithPermissions(
@@ -102,12 +166,18 @@ class PluginRegistryRepository {
     Map<String, bool> permissions,
     InstalledPlugin expectedPlugin,
     Map<String, bool> expectedPermissions,
-  ) => _db.insertOrUpdatePluginWithPermissions(
-    plugin,
-    permissions,
-    expectedPlugin: expectedPlugin,
-    expectedPermissions: expectedPermissions,
-  );
+  ) async {
+    final revoked = await _db.insertOrUpdatePluginWithPermissions(
+      plugin,
+      permissions,
+      expectedPlugin: expectedPlugin,
+      expectedPermissions: expectedPermissions,
+    );
+    if (revoked) revokePendingFileAccess(plugin.pluginId);
+    if (permissions[pluginSemanticReadPermission] != true) {
+      _revokeSemanticAccess(plugin.pluginId);
+    }
+  }
 
   Future<void> deletePlugin(String pluginId) async {
     final plugin = await getPlugin(pluginId);
@@ -117,6 +187,9 @@ class PluginRegistryRepository {
       );
     }
     await _db.deletePlugin(pluginId);
+    revokePendingFileAccess(pluginId);
+    _revokeSemanticAccess(pluginId);
+    _groupChanges.add(this);
   }
 
   /// מוחק את כל הנתונים שהתוסף אגר (KV, רשומות שפורסמו, לוג) ומשאיר את
@@ -140,10 +213,14 @@ class PluginRegistryRepository {
     if (plugin.devRootPath == null || plugin.devRootPath!.trim().isEmpty) {
       throw ArgumentError('Development plugin must have a valid devRootPath');
     }
-    await _db.insertOrUpdatePluginWithPermissions(
+    final revoked = await _db.insertOrUpdatePluginWithPermissions(
       await _keepSavedEnabled(plugin),
       permissions,
     );
+    if (revoked) revokePendingFileAccess(plugin.pluginId);
+    if (permissions[pluginSemanticReadPermission] != true) {
+      _revokeSemanticAccess(plugin.pluginId);
+    }
   }
 
   Future<void> detachDevelopmentPlugin(String pluginId) async {
@@ -154,6 +231,9 @@ class PluginRegistryRepository {
       );
     }
     await _db.deletePlugin(pluginId);
+    revokePendingFileAccess(pluginId);
+    _revokeSemanticAccess(pluginId);
+    _groupChanges.add(this);
   }
 
   Future<void> updateNavRailPinState(
@@ -176,6 +256,66 @@ class PluginRegistryRepository {
       for (var i = 0; i < orderedPluginIds.length; i++) orderedPluginIds[i]: i,
     };
     await _db.updatePluginsUserOrder(ordering);
+    _groupChanges.add(this);
+  }
+
+  static final Map<String, int> _fileAccessGenerations = {};
+  static final _fileAccessRevocations = <String, Set<void Function()>>{};
+
+  /// דור הביטול משותף לכל מופעי התוסף, גם כשההרשאה בוטלה מחוץ לגשר.
+  static int fileAccessGenerationForPlugin(String pluginId) =>
+      _fileAccessGenerations[pluginId] ?? 0;
+
+  /// רושם בקשת ביטול רק למשך פעולה שממתינה לתוצאה מחוץ לגשר.
+  static void Function() onPendingFileAccessRevoked(
+    String pluginId,
+    void Function() cancel,
+  ) {
+    final callbacks = _fileAccessRevocations.putIfAbsent(pluginId, () => {});
+    callbacks.add(cancel);
+    return () {
+      if (!identical(_fileAccessRevocations[pluginId], callbacks)) return;
+      callbacks.remove(cancel);
+      if (callbacks.isEmpty) _fileAccessRevocations.remove(pluginId);
+    };
+  }
+
+  static void revokePendingFileAccess(String pluginId) {
+    _fileAccessGenerations[pluginId] =
+        fileAccessGenerationForPlugin(pluginId) + 1;
+    _fileAccessRevocations.remove(pluginId)?.forEach((cancel) => cancel());
+  }
+
+  static final _semanticAccessGenerations = <String, int>{};
+  static final _semanticAccessRevocations = <String, Set<void Function()>>{};
+
+  /// מזהה ביטול גם כשבקשה עדיין מחכה לתשובת בדיקת ההרשאה.
+  static int semanticAccessGeneration(String pluginId) =>
+      _semanticAccessGenerations[pluginId] ?? 0;
+
+  /// רושם ביטול לפעולה סמנטית ממתינה של התוסף.
+  static void Function() onSemanticAccessRevoked(
+    String pluginId,
+    void Function() cancel,
+  ) {
+    final callbacks = _semanticAccessRevocations.putIfAbsent(
+      pluginId,
+      () => {},
+    );
+    callbacks.add(cancel);
+    return () {
+      callbacks.remove(cancel);
+      if (callbacks.isEmpty &&
+          identical(_semanticAccessRevocations[pluginId], callbacks)) {
+        _semanticAccessRevocations.remove(pluginId);
+      }
+    };
+  }
+
+  static void _revokeSemanticAccess(String pluginId) {
+    _semanticAccessGenerations[pluginId] =
+        semanticAccessGeneration(pluginId) + 1;
+    _semanticAccessRevocations.remove(pluginId)?.forEach((cancel) => cancel());
   }
 
   Future<void> setPermission(
@@ -184,6 +324,10 @@ class PluginRegistryRepository {
     bool granted,
   ) async {
     await _db.setPermission(pluginId, permission, granted);
+    if (!granted) revokePendingFileAccess(pluginId);
+    if (!granted && permission == pluginSemanticReadPermission) {
+      _revokeSemanticAccess(pluginId);
+    }
   }
 
   Future<void> clearNewTabPageRegistration(String pluginId) =>

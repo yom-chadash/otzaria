@@ -1,9 +1,12 @@
 import 'dart:convert';
 
+import 'package:otzaria/bookmarks/models/semantic_search_history.dart';
+
 import 'package:otzaria/bookmarks/utils/search_history_key.dart';
 import 'package:otzaria/bookmarks/utils/reading_history_key.dart';
 import 'package:otzaria/models/book_source.dart';
 import 'package:otzaria/settings/services/backup/backup_report_format.dart';
+import 'package:otzaria/settings/services/backup/shamor_zachor_backup_merge.dart';
 
 /// מיזוג מניפסטים של גיבוי לארכיון מתגלגל — איחוד לפי זהות פריט.
 ///
@@ -153,6 +156,13 @@ class BackupMerge {
     );
     if (plugins != null) result['plugins'] = plugins;
 
+    // קבוצות הן snapshot: איחוד חברות ישנה היה מחזיר תוספים שהוצאו מקבוצה.
+    final groupSource = newer.containsKey('pluginGroups') ? newer : older;
+    if (groupSource.containsKey('pluginGroups')) {
+      result['pluginGroups'] = groupSource['pluginGroups'];
+      result['pluginGroupScope'] = groupSource['pluginGroupScope'];
+    }
+
     setReportAwareBackupVersion(result);
     return result;
   }
@@ -273,18 +283,21 @@ class BackupMerge {
       m['targetKind'] == 'commentators' ? 'commentators' : 'book';
 
   static String _bookmarkKey(Map<String, dynamic> m) {
-    if (m['isSearch'] == true) return 'search:${m['ref']}';
+    if (m['isSearch'] == true) {
+      return _semanticSearchKey(m) ?? 'search:${m['ref']}';
+    }
     return '${_bookIdentityOf(m)}|${m['index']}|${_targetKindOf(m)}';
   }
 
   /// זהות זהה להיסטוריה החיה, כדי שמיזוג לא ידרוס מקום משולחן אחר.
   static String _historyKey(Map<String, dynamic> m) {
     if (m['isSearch'] == true) {
-      return searchHistoryKey(
-        query: (m['ref'] ?? '').toString(),
-        scopeFacets: (m['searchScopeFacets'] as List?)?.cast<String>(),
-        filterFacets: (m['searchFilterFacets'] as List?)?.cast<String>(),
-      );
+      return _semanticSearchKey(m) ??
+          searchHistoryKey(
+            query: (m['ref'] ?? '').toString(),
+            scopeFacets: (m['searchScopeFacets'] as List?)?.cast<String>(),
+            filterFacets: (m['searchFilterFacets'] as List?)?.cast<String>(),
+          );
     }
     String? text(String key) => m[key] is String ? m[key] as String : null;
     return readingHistoryKey(
@@ -294,6 +307,15 @@ class BackupMerge {
       workspaceId: text('workspaceId'),
       workspaceName: text('workspaceName'),
     );
+  }
+
+  static String? _semanticSearchKey(Map<String, dynamic> item) {
+    final search = item['semanticSearch'];
+    return search is Map
+        ? SemanticSearchHistory.fromJson(
+            Map<String, dynamic>.from(search),
+          ).historyKey
+        : null;
   }
 
   /// מיזוג הערות: איחוד לפי `note.id`, ה-`updatedAt` המאוחר מנצח.
@@ -362,18 +384,25 @@ class BackupMerge {
   /// שמור-וזכור: מיזוג פר-ספר בתוך `sz:progress_by_id` (החדש מנצח לכל ספר,
   /// ספר ישן-בלבד נשמר). מיזוג פר-דף אסור — היה מחזיר סימונים שבוטלו בכוונה.
   static Map<String, dynamic>? _mergeShamorZachor(
-    Map<String, dynamic>? older,
-    Map<String, dynamic>? newer,
+    Map<String, dynamic>? olderSnapshot,
+    Map<String, dynamic>? newerSnapshot,
   ) {
-    if (older == null && newer == null) return null;
-    final merged = <String, dynamic>{...?older, ...?newer};
+    if (olderSnapshot == null && newerSnapshot == null) return null;
+    final older = ShamorZachorBackupMerge.withoutPdfData(olderSnapshot ?? {});
+    final newer = ShamorZachorBackupMerge.withoutPdfData(newerSnapshot ?? {});
+    final merged = <String, dynamic>{...older, ...newer};
 
     const progressKey = 'sz:progress_by_id';
-    final olderProgress = _decodeJsonMap(older?[progressKey]);
-    final newerProgress = _decodeJsonMap(newer?[progressKey]);
+    final olderProgress = _decodeJsonMap(older[progressKey]);
+    final newerProgress = _decodeJsonMap(newer[progressKey]);
     if (olderProgress != null || newerProgress != null) {
       merged[progressKey] = json.encode({...?olderProgress, ...?newerProgress});
     }
+    final pdf = ShamorZachorBackupMerge.mergePdfData(
+      newerSnapshot ?? {},
+      olderSnapshot ?? {},
+    );
+    ShamorZachorBackupMerge.addPdfData(merged, pdf.data, merged);
     return merged;
   }
 

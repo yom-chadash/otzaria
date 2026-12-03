@@ -55,7 +55,12 @@ class SettingsCard extends StatelessWidget {
 
     final header = Container(
       width: double.infinity,
-      padding: const EdgeInsets.only(right: 16, left: 16, top: 24, bottom: 12),
+      padding: const EdgeInsetsDirectional.only(
+        start: AppTokens.spaceMD,
+        end: AppTokens.spaceMD,
+        top: AppTokens.sectionGap,
+        bottom: AppTokens.titleContentGap,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -90,12 +95,31 @@ class SettingsCard extends StatelessWidget {
 
 // ── Helpers לטיפוגרפיה אחידה ──────────────────────────────────────────────────
 
-Widget _settingTitle(String text) => Text(
-  text,
-  style: AppTextStyles.settingTitle,
-  maxLines: 1,
-  overflow: TextOverflow.ellipsis,
-);
+/// כותרת שורת הגדרה: שורה אחת כרגיל; עד שתי שורות רק בחלון צר או בטקסט
+/// מוגדל, כדי שלא תיקטע ב"..." אחרי מילה אחת.
+Widget _settingTitle(String text) => _SettingTitle(text);
+
+class _SettingTitle extends StatelessWidget {
+  const _SettingTitle(this.text);
+
+  final String text;
+
+  /// מתחת לרוחב הזה (חלון צר) מותר לכותרת לעבור לשתי שורות.
+  static const double _narrowWidth = 600;
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final scaled = media.textScaler.scale(14) / 14 > 1.05;
+    final twoLines = media.size.width < _narrowWidth || scaled;
+    return Text(
+      text,
+      style: AppTextStyles.settingTitle,
+      maxLines: twoLines ? 2 : 1,
+      overflow: TextOverflow.ellipsis,
+    );
+  }
+}
 
 Widget _settingSubtitle(String text, {Color? color, bool ltr = false}) => Text(
   text,
@@ -241,7 +265,7 @@ class _RadioIndicator extends StatelessWidget {
 /// • `SettingsActionTile.path(title: '...', path: '...', ...)` — path עם BiDi.
 ///
 /// ### factory methods (נראים כבנאים ב-call site)
-/// • `SettingsSwitchTile(...)` — שורה עם [CustomSwitch], focus וניהול keyboard.
+/// • `SettingsSwitchTile(...)` — שורה עם [Switch], focus וניהול keyboard.
 /// • `SettingsDropdownTile(...)` — שורה עם [AppDropdownField].
 /// • `SettingsSegmentedTile(...)` — שורה עם [AppSegmentedControl].
 ///
@@ -260,7 +284,7 @@ class SettingsActionTile extends StatelessWidget {
   final Widget title;
   final Widget? subtitle;
   final List<Widget> actions;
-  // ווידג'ט שנשאר צמוד לטקסט תמיד (לדוגמה: צ'בֺרן של ExpandableSection) —
+  // ווידג'ט שנשאר צמוד לטקסט תמיד (לדוגמה: צ'בֺרן של ExpandableSettingsTile) —
   // בניגוד ל-actions, לא גולש מתחת לטקסט ב-layout האנכי.
   final Widget? pinnedTrailing;
   final VoidCallback? onTap;
@@ -436,9 +460,9 @@ class SettingsActionTile extends StatelessWidget {
 
   Widget _buildListTile() => _KeyboardFocusRow(
     focusNode: focusNode,
-    builder: (node, focusColor) => ListTile(
+    builder: (node, keyboardFocused, cs) => ListTile(
       focusNode: node,
-      focusColor: focusColor,
+      focusColor: AppSurfaces.focusedRow(cs, focused: keyboardFocused),
       enabled: enabled,
       onTap: onTap,
       leading: _buildIcon(),
@@ -496,7 +520,7 @@ class SettingsActionTile extends StatelessWidget {
   Widget _buildColumnLayout() {
     final iconWidget = _buildIcon();
     final content = Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      padding: AppTokens.listRowPadding,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
@@ -544,10 +568,10 @@ class SettingsActionTile extends StatelessWidget {
     // אז ה-InkWell הוא מה שמאפשר ללחוץ על השורה (למשל לפתוח ExpandableSection).
     return _KeyboardFocusRow(
       focusNode: focusNode,
-      builder: (node, focusColor) => InkWell(
+      builder: (node, keyboardFocused, cs) => InkWell(
         onTap: enabled ? onTap : null,
         focusNode: node,
-        focusColor: focusColor,
+        focusColor: AppSurfaces.focusedRow(cs, focused: keyboardFocused),
         child: content,
       ),
     );
@@ -578,7 +602,12 @@ class _KeyboardFocusRow extends StatefulWidget {
   const _KeyboardFocusRow({this.focusNode, required this.builder});
 
   final FocusNode? focusNode;
-  final Widget Function(FocusNode focusNode, Color focusColor) builder;
+  final Widget Function(
+    FocusNode focusNode,
+    bool keyboardFocused,
+    ColorScheme colors,
+  )
+  builder;
 
   @override
   State<_KeyboardFocusRow> createState() => _KeyboardFocusRowState();
@@ -612,7 +641,8 @@ class _KeyboardFocusRowState extends State<_KeyboardFocusRow> {
               : const BoxDecoration(),
           child: widget.builder(
             node,
-            keyboardFocused ? AppSurfaces.focusedRow(cs) : Colors.transparent,
+            keyboardFocused,
+            cs,
           ),
         );
       },
@@ -622,7 +652,7 @@ class _KeyboardFocusRowState extends State<_KeyboardFocusRow> {
 
 // ── SettingsSwitchTile ────────────────────────────────────────────────────────
 
-/// שורת on/off עם [CustomSwitch]: הקשה על כל השורה, Enter ו־Space מחליפים מצב.
+/// שורת on/off עם [Switch]: הקשה על כל השורה, Enter ו־Space מחליפים מצב.
 class SettingsSwitchTile extends StatefulWidget {
   final IconData? icon;
   final IconData? rtlIcon;
@@ -634,6 +664,9 @@ class SettingsSwitchTile extends StatefulWidget {
   final bool value;
   final ValueChanged<bool>? onChanged;
   final bool enabled;
+
+  /// פעולות קטנות לפני המתג; במסך צר הן והמתג יורדים מתחת לטקסט.
+  final List<Widget> extraActions;
 
   const SettingsSwitchTile({
     super.key,
@@ -647,6 +680,7 @@ class SettingsSwitchTile extends StatefulWidget {
     required this.value,
     this.onChanged,
     this.enabled = true,
+    this.extraActions = const [],
   });
 
   @override
@@ -684,6 +718,8 @@ class _SettingsSwitchTileState extends State<SettingsSwitchTile> {
       skipTraversal: true,
       onKeyEvent: (_, event) {
         if (event is! KeyDownEvent) return KeyEventResult.ignored;
+        // Enter על כפתור מ-extraActions שייך לכפתור, לא למתג.
+        if (!_focusNode.hasPrimaryFocus) return KeyEventResult.ignored;
         if (event.logicalKey == LogicalKeyboardKey.enter ||
             event.logicalKey == LogicalKeyboardKey.space) {
           _toggle();
@@ -691,33 +727,42 @@ class _SettingsSwitchTileState extends State<SettingsSwitchTile> {
         }
         return KeyEventResult.ignored;
       },
-      child: SettingsActionTile.text(
-        icon: widget.icon,
-        rtlIcon: widget.rtlIcon,
-        iconColor: widget.iconColor,
-        title: widget.title,
-        subtitle: widget.subtitle,
-        subtitleLtr: widget.subtitleLtr,
-        subtitleColor: widget.subtitleColor,
-        enabled: widget.enabled,
-        focusNode: _focusNode,
-        responsiveActions: false,
-        onTap: widget.enabled && widget.onChanged != null
-            ? () => _toggle()
-            : null,
-        actions: [
-          ExcludeFocus(
-            child: CustomSwitch(
-              value: widget.value,
-              onChanged: widget.enabled && widget.onChanged != null
-                  ? (_) => _toggle()
-                  : null,
+      child: _mergeRowSemantics(
+        SettingsActionTile.text(
+          icon: widget.icon,
+          rtlIcon: widget.rtlIcon,
+          iconColor: widget.iconColor,
+          title: widget.title,
+          subtitle: widget.subtitle,
+          subtitleLtr: widget.subtitleLtr,
+          subtitleColor: widget.subtitleColor,
+          enabled: widget.enabled,
+          focusNode: _focusNode,
+          // עם פעולות נוספות הכותרת עלולה להיקטע במסך צר; אז הן יורדות מתחתיה.
+          responsiveActions: widget.extraActions.isNotEmpty,
+          onTap: widget.enabled && widget.onChanged != null
+              ? () => _toggle()
+              : null,
+          actions: [
+            ...widget.extraActions,
+            ExcludeFocus(
+              child: Switch(
+                value: widget.value,
+                onChanged: widget.enabled && widget.onChanged != null
+                    ? (_) => _toggle()
+                    : null,
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
+
+  // צומת סמנטי אחד לשורה: שם, תיאור ומצב. בלי המיזוג הקורא מקריא את הטקסט
+  // כ"כפתור" ואת המתג בנפרד; עם extraActions המיזוג היה בולע את כפתוריהן.
+  Widget _mergeRowSemantics(Widget tile) =>
+      widget.extraActions.isEmpty ? MergeSemantics(child: tile) : tile;
 }
 
 // ── SettingsDropdownTile ──────────────────────────────────────────────────────
@@ -1007,6 +1052,7 @@ class SettingsPathTile extends StatelessWidget {
   final List<PathTarget>? pathTargets;
   final void Function(String path)? onOpenPath;
   final String changeLocationLabel;
+  final String? directoryPurpose;
 
   const SettingsPathTile({
     super.key,
@@ -1024,6 +1070,7 @@ class SettingsPathTile extends StatelessWidget {
     this.pathTargets,
     this.onOpenPath,
     this.changeLocationLabel = 'שינוי מיקום...',
+    this.directoryPurpose,
   });
 
   @override
@@ -1046,6 +1093,7 @@ class SettingsPathTile extends StatelessWidget {
           pathTargets: pathTargets,
           onOpenPath: onOpenPath,
           changeLocationLabel: changeLocationLabel,
+          directoryPurpose: directoryPurpose,
         ),
       ],
     );
@@ -1065,6 +1113,7 @@ class _PathMenuButton extends StatefulWidget {
   final List<PathTarget>? pathTargets;
   final void Function(String path)? onOpenPath;
   final String changeLocationLabel;
+  final String? directoryPurpose;
 
   const _PathMenuButton({
     required this.currentPath,
@@ -1077,6 +1126,7 @@ class _PathMenuButton extends StatefulWidget {
     this.pathTargets,
     this.onOpenPath,
     this.changeLocationLabel = 'שינוי מיקום...',
+    this.directoryPurpose,
   });
 
   @override
@@ -1093,6 +1143,7 @@ class _PathMenuButtonState extends State<_PathMenuButton> {
         windowsOptions: modalWindowsOptions(context),
         linuxOptions: kModalLinuxOptions,
       ),
+      directoryPurpose: widget.directoryPurpose,
     );
     if (path == null || !mounted) return;
     setState(() => _isLoading = true);

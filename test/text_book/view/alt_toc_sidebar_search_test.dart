@@ -32,6 +32,7 @@ class _RecordingLines extends LineScrollController {
     int line, {
     double alignment = kReadingAnchorAlignment,
     double intraLineFraction = 0,
+    double? Function(int line)? resolveFraction,
     Duration duration = const Duration(milliseconds: 250),
     Curve curve = Curves.ease,
     bool rememberPosition = true,
@@ -185,9 +186,9 @@ void main() {
     await search(tester, 'בראשית');
     expect(find.text('בראשית ברא'), findsOneWidget);
 
-    // אותה שאילתה ונתונים אחרים: דיבור שאינו קיים עוד לא יישאר בתוצאות.
-    await pumpSidebar(tester, dibburim: const {2: 'בראשית רבה'});
-    expect(find.text('בראשית ברא'), findsNothing);
+    // אותה שאילתה ואותו מזהה: הטקסט המעודכן מחליף את תוצאת המטמון.
+    await pumpSidebar(tester, dibburim: const {1: 'בראשית חדשה'});
+    expect(resultTitles(tester), ['פרשת בראשית', 'בראשית חדשה']);
   });
 }
 
@@ -218,7 +219,6 @@ TextBookLoaded _loadedState(TextBook book, List<TocEntry> toc) {
     removeNikud: false,
     visibleIndices: const [],
     selectedIndex: null,
-    pinLeftPane: false,
     searchText: '',
   );
 }

@@ -1,11 +1,15 @@
+import 'package:otzaria/core/windowing/app_window_keys.dart';
+
 import 'dart:async';
 
 import 'package:otzaria/search/view/search_result_rank_badge.dart';
 import 'package:otzaria/theme/app_fonts.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:positioned_sliver_list/positioned_sliver_list.dart'
+    show SuperSliverList;
+import 'package:otzaria/widgets/feedback/app_info_banner.dart';
 import 'package:flutter/rendering.dart';
-import 'package:otzaria/theme/app_surfaces.dart';
 import 'package:otzaria/theme/app_tokens.dart';
 import 'package:flutter/services.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
@@ -33,6 +37,7 @@ import 'package:otzaria/search/utils/search_result_opener.dart';
 import 'package:otzaria/search/utils/snippet_builder.dart';
 import 'package:otzaria/search/utils/title_break_opportunities.dart';
 import 'package:otzaria/search/view/external_search_results_section.dart';
+import 'package:otzaria/search/view/personal_notes_results_section.dart';
 import 'package:otzaria/search/view/search_result_source_tag.dart';
 import 'package:otzaria/settings/settings_exports.dart';
 import 'package:otzaria/tabs/models/searching_tab.dart';
@@ -43,8 +48,11 @@ import 'package:otzaria/search/view/plugin_search_results_actions.dart';
 import 'package:otzaria/widgets/controls/action_buttons.dart';
 import 'package:otzaria/widgets/misc/app_menu_exports.dart';
 import 'package:otzaria/widgets/misc/middle_click_open.dart';
+import 'package:otzaria/widgets/misc/progressive_scrolling.dart';
 import 'package:otzaria/widgets/feedback/otzaria_empty_state.dart';
+import 'package:otzaria/widgets/feedback/otzaria_error_state.dart';
 import 'package:otzaria/widgets/layout/adaptive_side_pane.dart';
+import 'package:otzaria/widgets/layout/side_pane_specs.dart';
 import 'package:otzaria/widgets/layout/result_card_frame.dart';
 import 'package:otzaria/theme/app_motion.dart';
 import 'package:otzaria_search_engine/otzaria_search_engine.dart'
@@ -78,8 +86,20 @@ class TantivySearchResults extends StatefulWidget {
 class _TantivySearchResultsState extends State<TantivySearchResults> {
   static const int _maxUnbrokenWordLength = 12;
   static const double _loadMoreThreshold = 200;
+  static const int _snippetCacheCapacity = 300;
   final ScrollController _scrollController = ScrollController();
-  final Map<String, List<InlineSpan>> _snippetCache = {};
+  final _snippetCache =
+      <
+        ({
+          String html,
+          bool removeNikud,
+          bool removeTeamim,
+          utils.HolyNameStyle? holyNameStyle,
+          TextStyle defaultStyle,
+          TextStyle highlightStyle,
+        }),
+        ({String displayHtml, List<InlineSpan> spans})
+      >{};
   final Map<String, SearchResultBookDisplay> _bookDisplays = {};
   final Set<String> _bookDisplayLoads = {};
   bool _isAutoLoadInFlight = false;
@@ -260,33 +280,133 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
     super.dispose();
   }
 
-  /// חיצים מעלה/מטה כשהתצוגה המקדימה פתוחה — מעבר לתוצאה השכנה ברשימה.
-  KeyEventResult _handleArrowNavKey(FocusNode node, KeyEvent event) {
+  /// Enter ללא מקשי עזר (גם ב-numpad).
+  static bool _isPlainEnter(KeyEvent event) {
+    final keyboard = HardwareKeyboard.instance;
+    return (event.logicalKey == LogicalKeyboardKey.enter ||
+            event.logicalKey == LogicalKeyboardKey.numpadEnter) &&
+        !keyboard.isControlPressed &&
+        !keyboard.isShiftPressed &&
+        !keyboard.isAltPressed &&
+        !keyboard.isMetaPressed;
+  }
+
+  /// התוצאה שמוצגת עכשיו בתצוגה המקדימה; null כשאין תצוגה מקדימה, או
+  /// כשהסינון הסתיר את התוצאה והחלונית מבקשת לבחור (אין מה לפתוח).
+  SearchPreviewTarget? _shownPreviewTarget() {
+    if (!widget.showPreviewPane ||
+        !context.read<SettingsBloc>().state.searchShowPreview) {
+      return null;
+    }
+    final target = widget.tab.previewTarget.value;
+    if (target == null ||
+        identical(target, widget.tab.filteredOutPreview.value)) {
+      return null;
+    }
+    return target;
+  }
+
+  /// פותח בעיון את התוצאה שבתצוגה המקדימה: הכפתור "פתח" שבחלונית, וגם Enter
+  /// פעם שנייה על תוצאה שכבר מוצגת.
+  void _openPreviewTarget() {
+    final openTarget = widget.tab.previewTarget.value;
+    if (openTarget == null) return;
+    final external = openTarget.openInReader;
+    if (external != null) {
+      external();
+      return;
+    }
+    _openResultLocation(
+      title: openTarget.title,
+      reference: openTarget.reference,
+      segment: openTarget.segment,
+      isPdf: openTarget.isPdf,
+      filePath: openTarget.filePath,
+      effectiveOptions: widget.tab.effectiveSearchOptions(
+        query: widget.tab.searchBloc.state.searchQuery,
+      ),
+      continuesToNextLine: openTarget.continuesToNextLine,
+    );
+  }
+
+  /// Enter על הכרטיס שכבר מוצג פותח את הספר. Enter על פקד בכרטיס מפעיל את הפקד.
+  KeyEventResult _handleCardKey(
+    FocusNode node,
+    KeyEvent event,
+    SearchResult result,
+    int index,
+  ) {
     if (event is KeyUpEvent) return KeyEventResult.ignored;
+    if (!_isPlainEnter(event)) {
+      return _handleArrowNavKey(node, event, cardIndex: index);
+    }
+    final target = _shownPreviewTarget();
+    if (target == null ||
+        !node.children.any((child) => child.hasPrimaryFocus) ||
+        !target.matchesResult(
+          filePath: result.filePath,
+          segment: result.segment.toInt(),
+          isPdf: result.isPdf,
+        )) {
+      return KeyEventResult.ignored;
+    }
+    if (event is KeyDownEvent) _openPreviewTarget();
+    return KeyEventResult.handled;
+  }
+
+  /// כשהתצוגה פתוחה הרשימה מנווטת לפיה, ובמצב סגור הכרטיס הממוקד קובע את המיקום.
+  KeyEventResult _handleArrowNavKey(
+    FocusNode node,
+    KeyEvent event, {
+    int? cardIndex,
+  }) {
+    if (event is KeyUpEvent) return KeyEventResult.ignored;
+    if (_isPlainEnter(event)) {
+      if (!node.hasPrimaryFocus || _shownPreviewTarget() == null) {
+        return KeyEventResult.ignored;
+      }
+      if (event is KeyDownEvent) _openPreviewTarget();
+      return KeyEventResult.handled;
+    }
     final isDown = event.logicalKey == LogicalKeyboardKey.arrowDown;
     if (!isDown && event.logicalKey != LogicalKeyboardKey.arrowUp) {
       return KeyEventResult.ignored;
     }
     final target = widget.tab.previewTarget.value;
-    if (target == null ||
-        !widget.showPreviewPane ||
-        !context.read<SettingsBloc>().state.searchShowPreview) {
+    final isPreviewing =
+        target != null &&
+        widget.showPreviewPane &&
+        context.read<SettingsBloc>().state.searchShowPreview;
+    if (isPreviewing ? cardIndex != null : cardIndex == null) {
       return KeyEventResult.ignored;
     }
     final results = widget.tab.searchBloc.state.results;
     // תוצאה חיצונית (או sibling מאוחד) אינה ברשימה הראשית — אין ממנה ניווט.
-    final currentIndex = results.indexWhere(
-      (r) => target.matchesResult(
-        filePath: r.filePath,
-        segment: r.segment.toInt(),
-        isPdf: r.isPdf,
-      ),
-    );
+    final currentIndex = isPreviewing
+        ? results.indexWhere(
+            (r) => target.matchesResult(
+              filePath: r.filePath,
+              segment: r.segment.toInt(),
+              isPdf: r.isPdf,
+            ),
+          )
+        : cardIndex!;
     if (currentIndex < 0) return KeyEventResult.ignored;
     final nextIndex = currentIndex + (isDown ? 1 : -1);
-    if (nextIndex < 0) return KeyEventResult.handled;
+    // בלי תצוגה מקדימה חץ מעלה מהתוצאה הראשונה יוצא מהרשימה כמו קודם.
+    if (nextIndex < 0) {
+      return isPreviewing ? KeyEventResult.handled : KeyEventResult.ignored;
+    }
     if (nextIndex >= results.length) {
       _maybeLoadMore();
+      return KeyEventResult.handled;
+    }
+    if (!isPreviewing) {
+      _ensureResultVisible(
+        nextIndex,
+        forward: isDown,
+        focusResult: results[nextIndex],
+      );
       return KeyEventResult.handled;
     }
     final next = results[nextIndex];
@@ -302,17 +422,51 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
     return KeyEventResult.handled;
   }
 
+  /// PageDown/PageUp — גלילת הרשימה במסך: ה-`ScrollAction` של Flutter מחפש
+  /// Scrollable מעל הפוקוס, והפוקוס כאן יושב מעל הרשימה (issue #4966).
+  KeyEventResult _handleResultsKey(FocusNode node, KeyEvent event) {
+    final isPageDown = event.logicalKey == LogicalKeyboardKey.pageDown;
+    if (!isPageDown && event.logicalKey != LogicalKeyboardKey.pageUp) {
+      return _handleArrowNavKey(node, event);
+    }
+    final keyboard = HardwareKeyboard.instance;
+    // צירופים (Ctrl+PageDown וכו') שמורים לקיצורים.
+    if (event is KeyUpEvent ||
+        keyboard.isControlPressed ||
+        keyboard.isShiftPressed ||
+        keyboard.isAltPressed ||
+        keyboard.isMetaPressed ||
+        !_scrollController.hasClients) {
+      return KeyEventResult.ignored;
+    }
+    animatePageScroll(_scrollController.position, forward: isPageDown);
+    return KeyEventResult.handled;
+  }
+
   /// גולל את הכרטיס שנבחר אל תחום הנראה: גלילה מינימלית, ובלבד שראש
   /// הכרטיס (הכותרת) נראה גם כשהכרטיס גבוה מהחלון.
   void _ensureResultVisible(
     int index, {
     required bool forward,
     int retriesLeft = 3,
+    SearchResult? focusResult,
   }) {
     if (!_scrollController.hasClients) return;
+    if (focusResult != null) {
+      final results = widget.tab.searchBloc.state.results;
+      if (index >= results.length || !identical(results[index], focusResult)) {
+        return;
+      }
+    }
     final position = _scrollController.position;
-    final renderObject = _resultCardKeys[index]?.currentContext
-        ?.findRenderObject();
+    final cardContext = _resultCardKeys[index]?.currentContext;
+    BuildContext? frameContext;
+    cardContext?.visitAncestorElements((ancestor) {
+      if (ancestor.widget is! ResultCardFrame) return true;
+      frameContext = ancestor;
+      return false;
+    });
+    final renderObject = frameContext?.findRenderObject();
     final viewport = renderObject == null
         ? null
         : RenderAbstractViewport.maybeOf(renderObject);
@@ -332,10 +486,14 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
             index,
             forward: forward,
             retriesLeft: retriesLeft - 1,
+            focusResult: focusResult,
           );
         }
       });
       return;
+    }
+    if (focusResult != null) {
+      Focus.of(cardContext!, createDependency: false).requestFocus();
     }
     final revealTop = viewport.getOffsetToReveal(renderObject, 0.0).offset;
     final revealBottom = viewport.getOffsetToReveal(renderObject, 1.0).offset;
@@ -453,6 +611,11 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
           matches(result.filePath, result.segment, result.isPdf) ||
           result.merged.any((s) => matches(s.filePath, s.segment, s.isPdf)),
     );
+  }
+
+  void _clearPreview() {
+    _previewRequestId++;
+    widget.tab.previewTarget.value = null;
   }
 
   Future<void> _togglePreview({
@@ -601,6 +764,7 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
         await IndexFreshnessWarner.instance.warnIfContentDrifted(
           book,
           indexingBloc: context.read<IndexingBloc?>(),
+          window: AppWindowKeys.of(context),
         );
       }
     }
@@ -631,16 +795,25 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
               previewOptions,
             );
             final available = constraints.maxWidth;
-            final minWidth = available < 280 ? available : 280.0;
-            final maxWidth = (available - 320).clamp(minWidth, available);
-            final paneWidth = (_previewPaneWidthOverride ?? available * 0.4)
-                .clamp(minWidth, maxWidth);
+            const spec = SidePaneSpecs.searchPreview;
+            final minWidth = available < spec.minPaneWidth
+                ? available
+                : spec.minPaneWidth;
+            final maxWidth = (available - spec.dragLeavesForMain!).clamp(
+              minWidth,
+              available,
+            );
+            final paneWidth =
+                (_previewPaneWidthOverride ??
+                        available * spec.defaultPaneFraction!)
+                    .clamp(minWidth, maxWidth);
             return AdaptiveSidePane(
               isOpen: settings.searchShowPreview && target != null,
               alignment: AlignmentDirectional.centerStart,
               mainContent: mainContent,
               paneContent: BookPreviewPanel(
                 book: shown?.book,
+                onClose: _clearPreview,
                 initialTextIndex: shown != null && !shown.isPdf
                     ? shown.segment
                     : null,
@@ -657,35 +830,17 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
                 searchMode: previewParameters.searchMode,
                 searchDistance: previewParameters.distance,
                 matchPolicy: previewParameters.matchPolicy,
-                onOpenInReader: (_, {bool? forcePdf}) {
-                  final openTarget = widget.tab.previewTarget.value;
-                  if (openTarget == null) return;
-                  final external = openTarget.openInReader;
-                  if (external != null) {
-                    external();
-                    return;
-                  }
-                  _openResultLocation(
-                    title: openTarget.title,
-                    reference: openTarget.reference,
-                    segment: openTarget.segment,
-                    isPdf: openTarget.isPdf,
-                    filePath: openTarget.filePath,
-                    effectiveOptions: widget.tab.effectiveSearchOptions(
-                      query: widget.tab.searchBloc.state.searchQuery,
-                    ),
-                    continuesToNextLine: openTarget.continuesToNextLine,
-                  );
-                },
+                onOpenInReader: (_, {bool? forcePdf}) => _openPreviewTarget(),
               ),
               paneWidth: paneWidth,
               minPaneWidth: minWidth,
               maxPaneWidth: maxWidth,
-              minMainContentWidth: 300,
+              minMainContentWidth:
+                  SidePaneSpecs.searchPreview.minMainContentWidth,
               isResizable: true,
               autoHandleResponsiveVisibility: false,
               onPaneWidthChanged: (w) => _previewPaneWidthOverride = w,
-              onClose: () => widget.tab.previewTarget.value = null,
+              onClose: _clearPreview,
             );
           },
         );
@@ -697,17 +852,20 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constrains) {
-        final resultsArea = _buildListenerArea();
-        if (!widget.showPreviewPane) return resultsArea;
         // רק סביב הרשימה: חץ שנלחץ בתוך התצוגה המקדימה גולל אותה (issue #5145).
-        return _wrapWithPreviewPane(
-          Focus(
+        // לחיצה אינה מעבירה פוקוס ב-Flutter — בלי זה המקשים לא מגיעים לאזור.
+        final resultsArea = Listener(
+          onPointerDown: (_) {
+            if (!_arrowNavFocusNode.hasFocus) _arrowNavFocusNode.requestFocus();
+          },
+          child: Focus(
             focusNode: _arrowNavFocusNode,
-            onKeyEvent: _handleArrowNavKey,
-            child: resultsArea,
+            onKeyEvent: _handleResultsKey,
+            child: _buildListenerArea(),
           ),
-          constrains,
         );
+        if (!widget.showPreviewPane) return resultsArea;
+        return _wrapWithPreviewPane(resultsArea, constrains);
       },
     );
   }
@@ -739,10 +897,9 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
             final signature = _searchSignature(state);
             final facets = state.currentFacets.join('|');
             if (signature != _lastSearchSignature) {
-              _previewRequestId++;
               // חיפוש חדש מחליף את התוצאות ולכן סוגר את התצוגה המקדימה; בסינון
               // בעץ החלונית נשארת (ראו _syncFilteredOutPreview).
-              widget.tab.previewTarget.value = null;
+              _clearPreview();
             }
             if (signature != _lastSearchSignature || facets != _lastFacets) {
               _lastSearchSignature = signature;
@@ -774,6 +931,7 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
                 previous.totalResults != current.totalResults ||
                 previous.totalGroups != current.totalGroups ||
                 previous.errorMessage != current.errorMessage ||
+                !identical(previous.executedQuery, current.executedQuery) ||
                 previous.resultsTruncated != current.resultsTruncated,
             builder: (context, state) {
               return _buildResultsContent(state, constrains);
@@ -792,7 +950,9 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
       valueListenable: widget.tab.externalSearchStatus,
       builder: (context, externalStatus, _) {
         return BlocBuilder<SettingsBloc, SettingsState>(
-          buildWhen: (p, c) => p.externalResultsFirst != c.externalResultsFirst,
+          buildWhen: (p, c) =>
+              p.externalResultsFirst != c.externalResultsFirst ||
+              p.showPersonalNotesInSearch != c.showPersonalNotesInSearch,
           builder: (context, settings) {
             // ה-key שומר את ה-State כשהמדור נודד בין ראש הרשימה לסופה
             // ("קודמות/מאוחרות"): בלעדיו המדור נבנה מחדש ויורה חיפוש חיצוני.
@@ -801,10 +961,20 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
               tab: widget.tab,
               showPreviewPane: widget.showPreviewPane,
             );
+            final showNotes =
+                settings.showPersonalNotesInSearch &&
+                (state.executedQuery?.query.trim().isNotEmpty ?? false);
             final engineSlivers = _buildEngineSlivers(
               state,
-              hasExternal: externalStatus != null,
+              hasExternal: externalStatus != null || showNotes,
             );
+            final notesSlivers = [
+              if (showNotes)
+                PersonalNotesResultsSection(
+                  key: const ValueKey('personal-notes-results-sliver'),
+                  snapshot: state.executedQuery,
+                ),
+            ];
             final scrollView = CustomScrollView(
               key: PageStorageKey(widget.tab),
               controller: _scrollController,
@@ -812,17 +982,16 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
               // (ExternalResultsPositionControl): כברירת מחדל אחרי תוצאות
               // המנוע — כמו הקטגוריה "עוד מ<מקור>" בסוף עץ הקטגוריות.
               slivers: settings.externalResultsFirst
-                  ? [externalSliver, ...engineSlivers]
-                  : [...engineSlivers, externalSliver],
+                  ? [externalSliver, ...notesSlivers, ...engineSlivers]
+                  : [...notesSlivers, ...engineSlivers, externalSliver],
             );
             if (!state.resultsTruncated || state.results.isEmpty) {
               return scrollView;
             }
-            // תוצאות חלקיות: השאילתה חרגה מתקציב איסוף-הטרמים במנוע, כך שרק
-            // ההרחבות בעדיפות הגבוהה הוגשו. מציגים באנר קבוע מעל הרשימה.
+            // תוצאות חלקיות: מציגים באנר קבוע מעל הרשימה.
             return Column(
               children: [
-                _buildTruncatedBanner(context),
+                _buildTruncatedBanner(),
                 Expanded(child: scrollView),
               ],
             );
@@ -844,10 +1013,13 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
     required bool hasExternal,
   }) {
     if (state.isLoading && state.results.isEmpty) {
-      return const [
-        SliverFillRemaining(
-          hasScrollBody: false,
-          child: Center(child: CircularProgressIndicator()),
+      return [
+        _engineStateSliver(
+          const Padding(
+            padding: EdgeInsets.all(AppTokens.spaceLG),
+            child: Center(child: CircularProgressIndicator()),
+          ),
+          hasExternal: hasExternal,
         ),
       ];
     }
@@ -882,14 +1054,17 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
       if (state.errorMessage != null) {
         return [
           _engineStateSliver(
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.all(8.0),
-                child: Text(
-                  state.errorMessage!,
-                  style: TextStyle(color: Theme.of(context).colorScheme.error),
-                ),
-              ),
+            OtzariaErrorState(
+              scrollable: false,
+              title: state.errorMessage!,
+              actions: [
+                if (widget.onEditSearch != null)
+                  ActionButton.recommended(
+                    text: 'ערוך חיפוש',
+                    onPressed: widget.onEditSearch!,
+                    icon: FluentIcons.edit_24_regular,
+                  ),
+              ],
             ),
             hasExternal: hasExternal,
           ),
@@ -918,8 +1093,7 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
           _buildInformativeEmptyState(
             icon: OtzariaIcons.search_not_found_24_regular,
             title: 'אין תוצאות',
-            message:
-                'נסה להרחיב קטגוריות, לשנות מצב חיפוש או לעדכן את מילות החיפוש.',
+            message: 'נסה להרחיב קטגוריות, לשנות מצב חיפוש או לעדכן את מילות החיפוש.',
             showEditButton: true,
             showPluginActions: true,
           ),
@@ -956,7 +1130,8 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
 
     return SliverPadding(
       padding: const EdgeInsets.all(16),
-      sliver: SliverList.builder(
+      // SliverList בונה בקפיצה בפס הגלילה כל כרטיס שבדרך (#4766).
+      sliver: SuperSliverList.builder(
         itemCount:
             state.results.length +
             ((showInlineLoadingIndicator || showLoadMoreButton) ? 1 : 0),
@@ -1038,60 +1213,55 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
                 result,
                 perBookSettingsEnabled: settingsState.enablePerBookSettings,
               ).profile(settingsState.textDisplayPolicy);
-              var rawHtml = utils.removeMarks(
-                result.text,
-                nikud: profile.removeNikud,
-                teamim: profile.removeTeamim,
-              );
-              if (profile.replaceHolyNames) {
-                rawHtml = utils.replaceHolyNames(
-                  rawHtml,
-                  style: profile.holyNameStyle,
-                );
-              }
-
-              final wrappedTitleText = _formatTitleForWrapping(titleText);
-
-              // ההדגשה מגיעה מוכנה מהמנוע בתוך rawHtml, ולכן המפתח תלוי רק
-              // ב-HTML ובסגנון התצוגה — לא בפרמטרי החיפוש.
-              final snippetCacheKey = [
-                result.id,
-                result.segment,
-                rawHtml.hashCode,
-                settingsState.searchResultsFontSize,
+              final fontFamily = AppFonts.renderFontFamily(
                 settingsState.fontFamily,
-                settingsState.replaceHolyNames,
-                colorScheme.onSurface.toARGB32(),
-              ].join('|');
-
-              // שימוש בגופן וגודל של המשתמש מההגדרות
-              final snippetSpans = _snippetCache.putIfAbsent(
-                snippetCacheKey,
-                () {
-                  if (_snippetCache.length > 300) {
-                    _snippetCache.clear();
-                  }
-                  return SnippetBuilder.fromHighlightedHtml(
-                    html: rawHtml,
-                    defaultStyle: TextStyle(
-                      fontSize: settingsState.searchResultsFontSize,
-                      fontFamily: AppFonts.renderFontFamily(
-                        settingsState.fontFamily,
-                      ),
-                      color: colorScheme.onSurface,
-                      height: 1.5,
-                    ),
-                    highlightStyle: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: settingsState.searchResultsFontSize + 2,
-                      fontFamily: AppFonts.renderFontFamily(
-                        settingsState.fontFamily,
-                      ),
-                      color: colorScheme.error,
-                    ),
-                  );
-                },
               );
+              final snippetKey = (
+                html: result.text,
+                removeNikud: profile.removeNikud,
+                removeTeamim: profile.removeTeamim,
+                holyNameStyle: profile.replaceHolyNames
+                    ? profile.holyNameStyle
+                    : null,
+                defaultStyle: TextStyle(
+                  fontSize: settingsState.searchResultsFontSize,
+                  fontFamily: fontFamily,
+                  color: colorScheme.onSurface,
+                  height: 1.5,
+                ),
+                highlightStyle: TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: settingsState.searchResultsFontSize,
+                  fontFamily: fontFamily,
+                  color: colorScheme.error,
+                ),
+              );
+              final snippet = _snippetCache.putIfAbsent(snippetKey, () {
+                var displayHtml = utils.removeMarks(
+                  snippetKey.html,
+                  nikud: snippetKey.removeNikud,
+                  teamim: snippetKey.removeTeamim,
+                );
+                final holyNameStyle = snippetKey.holyNameStyle;
+                if (holyNameStyle != null) {
+                  displayHtml = utils.replaceHolyNames(
+                    displayHtml,
+                    style: holyNameStyle,
+                  );
+                }
+                return (
+                  displayHtml: displayHtml,
+                  spans: SnippetBuilder.fromHighlightedHtml(
+                    html: displayHtml,
+                    defaultStyle: snippetKey.defaultStyle,
+                    highlightStyle: snippetKey.highlightStyle,
+                  ),
+                );
+              });
+              if (_snippetCache.length > _snippetCacheCapacity) {
+                _snippetCache.remove(_snippetCache.keys.first);
+              }
+              final wrappedTitleText = _formatTitleForWrapping(titleText);
 
               return ValueListenableBuilder<SearchPreviewTarget?>(
                 valueListenable: widget.tab.previewTarget,
@@ -1105,7 +1275,6 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
                         isPdf: result.isPdf,
                       );
                   return ResultCardFrame(
-                    key: _resultCardKeys.putIfAbsent(index, GlobalKey.new),
                     isPreviewed: isPreviewed,
                     child: child!,
                   );
@@ -1121,72 +1290,79 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
                     inBackground: true,
                     continuesToNextLine: result.continuesToNextLine,
                   ),
-                  child: InkWell(
-                    onTap: () => _handleResultTap(
-                      previewEnabled: previewEnabled,
-                      title: result.title,
-                      reference: result.reference,
-                      segment: result.segment.toInt(),
-                      isPdf: result.isPdf,
-                      filePath: result.filePath,
-                      effectiveOptions: effectiveOptions,
-                      continuesToNextLine: result.continuesToNextLine,
-                    ),
-                    onDoubleTap: previewEnabled
-                        ? () => _openResultLocation(
-                            title: result.title,
-                            reference: result.reference,
-                            segment: result.segment.toInt(),
-                            isPdf: result.isPdf,
-                            filePath: result.filePath,
-                            effectiveOptions: effectiveOptions,
-                            continuesToNextLine: result.continuesToNextLine,
-                          )
-                        : null,
-                    borderRadius: AppTokens.borderRadiusAll,
-                    child: EngineResultCard(
-                      result: result,
-                      rank: index + 1,
-                      titleText: titleText,
-                      wrappedTitleText: wrappedTitleText,
-                      snippetSpans: snippetSpans,
-                      externalSearchStatus: widget.tab.externalSearchStatus,
-                      groupingMode: state.resultGrouping,
-                      onCopy: !hasCopyableResultText(result)
-                          ? null
-                          : () => copySearchResultText(
-                              result: result,
-                              rawHtml: rawHtml,
-                              titleText: titleText,
-                              settingsState: settingsState,
-                            ),
-                      onOpenSibling: (sibling) => _openResultLocation(
-                        title: sibling.title,
-                        reference: sibling.reference,
-                        segment: sibling.segment.toInt(),
-                        isPdf: sibling.isPdf,
-                        filePath: sibling.filePath,
+                  child: Focus(
+                    canRequestFocus: false,
+                    skipTraversal: true,
+                    onKeyEvent: (node, event) =>
+                        _handleCardKey(node, event, result, index),
+                    child: InkWell(
+                      onTap: () => _handleResultTap(
+                        previewEnabled: previewEnabled,
+                        title: result.title,
+                        reference: result.reference,
+                        segment: result.segment.toInt(),
+                        isPdf: result.isPdf,
+                        filePath: result.filePath,
                         effectiveOptions: effectiveOptions,
+                        continuesToNextLine: result.continuesToNextLine,
                       ),
-                      onOpenSiblingInBackground: (sibling) =>
-                          _openResultLocation(
-                            title: sibling.title,
-                            reference: sibling.reference,
-                            segment: sibling.segment.toInt(),
-                            isPdf: sibling.isPdf,
-                            filePath: sibling.filePath,
-                            effectiveOptions: effectiveOptions,
-                            inBackground: true,
-                          ),
-                      onPreviewSibling: previewEnabled
-                          ? (sibling) => _togglePreview(
+                      onDoubleTap: previewEnabled
+                          ? () => _openResultLocation(
+                              title: result.title,
+                              reference: result.reference,
+                              segment: result.segment.toInt(),
+                              isPdf: result.isPdf,
+                              filePath: result.filePath,
+                              effectiveOptions: effectiveOptions,
+                              continuesToNextLine: result.continuesToNextLine,
+                            )
+                          : null,
+                      borderRadius: AppTokens.borderRadiusAll,
+                      child: EngineResultCard(
+                        key: _resultCardKeys.putIfAbsent(index, GlobalKey.new),
+                        result: result,
+                        rank: index + 1,
+                        titleText: titleText,
+                        wrappedTitleText: wrappedTitleText,
+                        snippetSpans: snippet.spans,
+                        externalSearchStatus: widget.tab.externalSearchStatus,
+                        groupingMode: state.resultGrouping,
+                        onCopy: !hasCopyableResultText(result)
+                            ? null
+                            : () => copySearchResultText(
+                                result: result,
+                                rawHtml: snippet.displayHtml,
+                                titleText: titleText,
+                                settingsState: settingsState,
+                              ),
+                        onOpenSibling: (sibling) => _openResultLocation(
+                          title: sibling.title,
+                          reference: sibling.reference,
+                          segment: sibling.segment.toInt(),
+                          isPdf: sibling.isPdf,
+                          filePath: sibling.filePath,
+                          effectiveOptions: effectiveOptions,
+                        ),
+                        onOpenSiblingInBackground: (sibling) =>
+                            _openResultLocation(
                               title: sibling.title,
                               reference: sibling.reference,
                               segment: sibling.segment.toInt(),
                               isPdf: sibling.isPdf,
                               filePath: sibling.filePath,
-                            )
-                          : null,
+                              effectiveOptions: effectiveOptions,
+                              inBackground: true,
+                            ),
+                        onPreviewSibling: previewEnabled
+                            ? (sibling) => _togglePreview(
+                                title: sibling.title,
+                                reference: sibling.reference,
+                                segment: sibling.segment.toInt(),
+                                isPdf: sibling.isPdf,
+                                filePath: sibling.filePath,
+                              )
+                            : null,
+                      ),
                     ),
                   ),
                 ),
@@ -1198,31 +1374,19 @@ class _TantivySearchResultsState extends State<TantivySearchResults> {
     );
   }
 
-  Widget _buildTruncatedBanner(BuildContext context) {
-    return Container(
-      width: double.infinity,
-      color: AppSurfaces.warningContainer(context),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-      child: Row(
-        children: [
-          Icon(
-            FluentIcons.warning_24_regular,
-            size: AppTokens.iconSM,
-            color: AppSurfaces.warning(context),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              'ייתכן שהתוצאות חלקיות: החיפוש רחב מדי ולכן הוצגו רק חלק '
-              'מההתאמות. צמצמו את החיפוש (למשל הוסיפו אות או מילה).',
-              style: TextStyle(
-                fontSize: 13,
-                color: AppSurfaces.onWarningContainer(context),
-              ),
-              textAlign: TextAlign.right,
-            ),
-          ),
-        ],
+  Widget _buildTruncatedBanner() {
+    return const Padding(
+      padding: EdgeInsets.fromLTRB(
+        AppTokens.spaceSM,
+        AppTokens.spaceSM,
+        AppTokens.spaceSM,
+        0,
+      ),
+      child: AppInfoBanner(
+        tone: AppInfoBannerTone.warning,
+        message:
+            'ייתכן שהתוצאות חלקיות: החיפוש הגיע למגבלת העיבוד. '
+            'נסו לכבות הרחבות מילים או לפשט את החיפוש.',
       ),
     );
   }
@@ -1373,7 +1537,7 @@ class _MergedSiblingsSectionState extends State<MergedSiblingsSection> {
                               fontSize: 13,
                               color: colorScheme.primary,
                             ),
-                            textAlign: TextAlign.right,
+                            textAlign: TextAlign.start,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -1447,140 +1611,132 @@ class EngineResultCard extends StatelessWidget {
     );
     return Padding(
       padding: AppTokens.cardPadding,
-      child: Row(
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // מספר התוצאה
-          SearchResultRankBadge(rank: rank),
-          const SizedBox(width: AppTokens.spaceMD),
-          // תוכן התוצאה
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    if (result.isPdf)
-                      Padding(
-                        // תוכן התוצאות תמיד RTL: end הוא הצד שבין האייקון לכותרת.
-                        padding: const EdgeInsetsDirectional.only(end: 8),
-                        child: Icon(
-                          OtzariaIcons.book_pdf_24_regular,
-                          size: AppTokens.iconSM,
-                          color: Theme.of(
-                            context,
-                          ).colorScheme.primary,
-                        ),
-                      ),
-                    Expanded(
-                      child: Text(
-                        result.title,
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.bold,
-                          color: Theme.of(
-                            context,
-                          ).colorScheme.primary,
-                        ),
-                        textAlign: TextAlign.right,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    // תגית מקור מול ספק חיצוני; בלי מדור
-                    // חיצוני היא רק גוזלת רוחב משם הספר.
-                    ValueListenableBuilder<ExternalSearchStatus?>(
-                      valueListenable: externalSearchStatus,
-                      builder: (context, status, _) => status == null
-                          ? const SizedBox(width: 4)
-                          : const Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                SizedBox(width: 8),
-                                SearchResultSourceTag(
-                                  label: 'אוצריא',
-                                ),
-                                SizedBox(width: 4),
-                              ],
-                            ),
-                    ),
-                    IconButton(
-                      icon: const Icon(
-                        FluentIcons.copy_24_regular,
-                        size: AppTokens.iconSM,
-                      ),
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.onSurfaceVariant,
-                      tooltip: 'העתק טקסט',
-                      visualDensity: VisualDensity.compact,
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints(
-                        minWidth: 28,
-                        minHeight: 28,
-                      ),
-                      onPressed: onCopy,
-                    ),
-                  ],
-                ),
-                if (wrappedTitleText.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 2),
-                    child: Text(
-                      wrappedTitleText,
-                      style: secondaryLineStyle,
-                      textAlign: TextAlign.right,
-                      softWrap: true,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                const SizedBox(height: 8),
-                // הטקסט שנמצא
-                if (isResultTextUnavailable(result))
-                  Text(
-                    unavailableResultText,
-                    style: secondaryLineStyle,
-                  )
-                else
-                  RichText(
-                    textScaler: MediaQuery.textScalerOf(
+          Row(
+            children: [
+              // מספר התוצאה בראש שורת הכותרת, ולא בעמודה משלו: הכותרת
+              // המשנית והקטע מתחתיו נפרשים לכל רוחב הכרטיס.
+              SearchResultRankBadge(rank: rank),
+              const SizedBox(width: AppTokens.spaceSM),
+              if (result.isPdf)
+                Padding(
+                  // תוכן התוצאות תמיד RTL: end הוא הצד שבין האייקון לכותרת.
+                  padding: const EdgeInsetsDirectional.only(end: 8),
+                  child: Icon(
+                    OtzariaIcons.book_pdf_24_regular,
+                    size: AppTokens.iconSM,
+                    color: Theme.of(
                       context,
-                    ),
-                    textAlign: TextAlign.justify,
-                    text: TextSpan(
-                      style: TextStyle(
-                        fontSize: 16,
-                        color: Theme.of(
-                          context,
-                        ).colorScheme.onSurface,
-                        height: 1.5,
+                    ).colorScheme.primary,
+                  ),
+                ),
+              Expanded(
+                child: Text(
+                  result.title,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold,
+                    color: Theme.of(
+                      context,
+                    ).colorScheme.primary,
+                  ),
+                  textAlign: TextAlign.start,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              // תגית מקור מול ספק חיצוני; בלי מדור
+              // חיצוני היא רק גוזלת רוחב משם הספר.
+              ValueListenableBuilder<ExternalSearchStatus?>(
+                valueListenable: externalSearchStatus,
+                builder: (context, status, _) => status == null
+                    ? const SizedBox(width: 4)
+                    : const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SizedBox(width: 8),
+                          SearchResultSourceTag(
+                            label: 'אוצריא',
+                          ),
+                          SizedBox(width: 4),
+                        ],
                       ),
-                      children: snippetSpans,
-                    ),
-                  ),
-                if (result.continuesToNextLine &&
-                    !isResultTextUnavailable(result))
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(
-                      crossLineResultNote,
-                      style: secondaryLineStyle,
-                    ),
-                  ),
-                // תוצאות שאוחדו לכרטיס זה (במצב איחוד תוצאות)
-                if (result.mergedCount > 1)
-                  MergedSiblingsSection(
-                    mergedCount: result.mergedCount,
-                    siblings: result.merged,
-                    groupingMode: groupingMode,
-                    onOpenSibling: onOpenSibling,
-                    onOpenSiblingInBackground: onOpenSiblingInBackground,
-                    onPreviewSibling: onPreviewSibling,
-                  ),
-              ],
-            ),
+              ),
+              IconButton(
+                icon: const Icon(
+                  FluentIcons.copy_24_regular,
+                  size: AppTokens.iconSM,
+                ),
+                color: Theme.of(
+                  context,
+                ).colorScheme.onSurfaceVariant,
+                tooltip: 'העתק טקסט',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(
+                  minWidth: 28,
+                  minHeight: 28,
+                ),
+                onPressed: onCopy,
+              ),
+            ],
           ),
+          if (wrappedTitleText.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(
+                wrappedTitleText,
+                style: secondaryLineStyle,
+                textAlign: TextAlign.start,
+                softWrap: true,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          const SizedBox(height: 8),
+          // הטקסט שנמצא
+          if (isResultTextUnavailable(result))
+            Text(
+              unavailableResultText,
+              style: secondaryLineStyle,
+            )
+          else
+            RichText(
+              textScaler: MediaQuery.textScalerOf(
+                context,
+              ),
+              textAlign: TextAlign.justify,
+              text: TextSpan(
+                style: TextStyle(
+                  fontSize: 16,
+                  color: Theme.of(
+                    context,
+                  ).colorScheme.onSurface,
+                  height: 1.5,
+                ),
+                children: snippetSpans,
+              ),
+            ),
+          if (result.continuesToNextLine && !isResultTextUnavailable(result))
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                crossLineResultNote,
+                style: secondaryLineStyle,
+              ),
+            ),
+          // תוצאות שאוחדו לכרטיס זה (במצב איחוד תוצאות)
+          if (result.mergedCount > 1)
+            MergedSiblingsSection(
+              mergedCount: result.mergedCount,
+              siblings: result.merged,
+              groupingMode: groupingMode,
+              onOpenSibling: onOpenSibling,
+              onOpenSiblingInBackground: onOpenSiblingInBackground,
+              onPreviewSibling: onPreviewSibling,
+            ),
         ],
       ),
     );

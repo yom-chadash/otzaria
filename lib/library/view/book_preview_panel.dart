@@ -1,15 +1,18 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:math' show min;
+import 'dart:math' show max, min;
+
 import 'package:otzaria/pdf_book/utils/pdf_font_fallback.dart';
 import 'package:otzaria/theme/app_density.dart';
 import 'package:otzaria/theme/app_tokens.dart';
 import 'package:otzaria/theme/app_colors.dart';
+
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
+import 'package:flutter/foundation.dart' show precisionErrorTolerance;
 import 'package:flutter/gestures.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:collection/collection.dart';
@@ -25,6 +28,9 @@ import 'package:otzaria/text_book/bloc/text_book_bloc.dart';
 import 'package:otzaria/text_book/bloc/text_book_event.dart';
 import 'package:otzaria/text_book/bloc/text_book_state.dart';
 import 'package:otzaria/text_book/utils/reader_build_policy.dart';
+import 'package:otzaria/text_book/utils/reading_segment_navigation.dart';
+import 'package:otzaria/text_book/utils/section_search_utils.dart'
+    show matchFractionInLine;
 import 'package:otzaria/settings/settings_exports.dart' hide UpdateFontSize;
 import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:pdfrx/pdfrx.dart';
@@ -36,7 +42,6 @@ import 'package:otzaria/pdf_book/utils/pdf_image_budget.dart';
 import 'package:otzaria/pdf_book/view/pdf_scrollbar.dart';
 import 'package:otzaria/widgets/misc/app_menu_exports.dart';
 import 'package:otzaria/widgets/widgets_exports.dart';
-import 'package:otzaria/utils/ui/reading_left_pane_policy.dart';
 import 'package:otzaria/utils/text/text_manipulation.dart' as text_utils;
 import 'package:otzaria/theme/app_shadows.dart';
 import 'package:otzaria/widgets/feedback/loading_indicator.dart';
@@ -49,6 +54,9 @@ class BookPreviewPanel extends StatefulWidget {
   /// נקרא בפתיחת הספר בעיון: המיקום הנוכחי, ובמסכת בבלי גם פורמט הפתיחה
   /// שנבחר נקודתית בתצוגה המקדימה (null = לפי ההגדרה).
   final void Function(int index, {bool? forcePdf})? onOpenInReader;
+
+  /// סגירת התוצאה המוצגת, בלי לשנות את העדפת התצוגה המקדימה.
+  final VoidCallback? onClose;
 
   /// מיקום פתיחה בספר טקסט (אינדקס סעיף) — לתצוגה מקדימה של תוצאת חיפוש.
   /// כשמסופק, גם מסכת בבלי מוצגת כטקסט (ולא במהדורת ה-PDF הנלווית), כדי
@@ -83,6 +91,7 @@ class BookPreviewPanel extends StatefulWidget {
     super.key,
     this.book,
     this.onOpenInReader,
+    this.onClose,
     this.initialTextIndex,
     this.initialTextContinuesToNextLine = false,
     this.initialTextIsSearchResult = true,
@@ -183,6 +192,7 @@ class _BookPreviewPanelState extends State<BookPreviewPanel> {
   /// פורמט פתיחה שנבחר נקודתית למסכת המוצגת, גובר על ההגדרה (null = ההגדרה).
   bool? _formatOverride;
   PdfViewerController? _pdfController;
+  final _pdfFontReloadViewport = PdfFontReloadViewport();
   Completer<void>? _pdfHighlightRequest;
   VoidCallback? _releasePdfHighlightPattern;
   List<PdfTextSearchResult> _pdfHighlights = const [];
@@ -267,9 +277,36 @@ class _BookPreviewPanelState extends State<BookPreviewPanel> {
             : const {},
       ),
     );
+    final query = widget.searchText ?? '';
+    final revealMatch = widget.initialTextIsSearchResult && query.isNotEmpty;
+    double? resolveMatch(int line) {
+      final loaded = tab.bloc.state;
+      if (loaded is! TextBookLoaded ||
+          line >= loaded.content.length ||
+          !loaded.isContentLineLoaded(line)) {
+        return null;
+      }
+      if (widget.initialTextContinuesToNextLine) return 1.0;
+      return matchFractionInLine(
+        loaded.content[line],
+        query,
+        wholeWord: loaded.searchWholeWord,
+        searchOptions: loaded.searchOptions,
+        alternativeWords: loaded.alternativeWords,
+        spacingValues: loaded.spacingValues,
+        isFuzzy: loaded.searchMode == SearchMode.fuzzy,
+        searchDistance: loaded.searchDistance,
+        matchPolicy: loaded.matchPolicy,
+      );
+    }
+
     unawaited(
       tab.lines.scrollToLine(
         index,
+        alignment: revealMatch
+            ? kSearchResultAnchorAlignment
+            : kReadingAnchorAlignment,
+        resolveFraction: revealMatch ? resolveMatch : null,
         duration: const Duration(milliseconds: 250),
         curve: Curves.easeInOut,
       ),
@@ -303,6 +340,7 @@ class _BookPreviewPanelState extends State<BookPreviewPanel> {
     _currentTextTab?.dispose();
     _currentTextTab = null;
     _companionPdfBook = null;
+    _pdfFontReloadViewport.detach();
     _pdfController = null;
     _isPdfViewerReady = false;
   }
@@ -593,7 +631,7 @@ class _BookPreviewPanelState extends State<BookPreviewPanel> {
   @override
   Widget build(BuildContext context) {
     if (widget.book == null) {
-      return LayoutBuilder(
+      final empty = LayoutBuilder(
         builder: (context, constraints) => OtzariaEmptyState(
           customIcon: Icon(
             OtzariaIcons.dependent_library_24_regular,
@@ -602,6 +640,17 @@ class _BookPreviewPanelState extends State<BookPreviewPanel> {
           ),
           title: widget.emptyMessage,
         ),
+      );
+      if (widget.onClose == null) return empty;
+      return Stack(
+        children: [
+          empty,
+          PositionedDirectional(
+            top: AppTokens.spaceSM,
+            end: AppTokens.spaceMD,
+            child: _PreviewCloseButton(onClose: widget.onClose!),
+          ),
+        ],
       );
     }
 
@@ -670,6 +719,7 @@ class _BookPreviewPanelState extends State<BookPreviewPanel> {
                   onZoomIn: () => _pdfController?.zoomUp(),
                   onZoomOut: () => _pdfController?.zoomDown(),
                   onOpen: _openCurrentPreviewInReader,
+                  onClose: widget.onClose,
                   showingPdf: true,
                   onToggleFormat: _companionPdfBook != null
                       ? _toggleTalmudPreviewFormat
@@ -709,7 +759,6 @@ class _BookPreviewPanelState extends State<BookPreviewPanel> {
                           showSplitView: false,
                           removeNikud: settingsState.defaultRemoveNikud,
                           loadCommentators: false,
-                          screenWidth: readingLayoutWidthOf(context),
                         ),
                       );
                       return _buildSkeletonLoading();
@@ -765,6 +814,7 @@ class _BookPreviewPanelState extends State<BookPreviewPanel> {
                   _currentTextTab?.index ?? 0,
                   forcePdf: _formatOverride,
                 ),
+                onClose: widget.onClose,
                 onToggleFormat: _offersFormatChoice
                     ? _toggleTalmudPreviewFormat
                     : null,
@@ -778,6 +828,25 @@ class _BookPreviewPanelState extends State<BookPreviewPanel> {
 
   final GlobalKey<AppContextMenuRegionState> _pdfContextMenuKey = GlobalKey();
 
+  static double _initialPdfPreviewZoom(
+    PdfDocument _,
+    PdfViewerController controller,
+    double _,
+    double coverScale,
+  ) {
+    final view = controller.viewSize;
+    final document = controller.documentSize;
+    if (view.width <= AppTokens.scrollbarGutter ||
+        document.height * coverScale <= view.height + precisionErrorTolerance) {
+      return coverScale;
+    }
+    // כשהפס יופיע, הצופה ישמר את הזום. מתאימים מראש לרוחב שיישאר.
+    return max(
+      view.height / document.height,
+      (view.width - AppTokens.scrollbarGutter) / document.width,
+    );
+  }
+
   /// בניית PDF viewer דרך נתיב הקובץ
   Widget _buildPdfViewer(String filePath) {
     if (!_pdfFileExists) {
@@ -785,109 +854,164 @@ class _BookPreviewPanelState extends State<BookPreviewPanel> {
         child: Text('הספר איננו קיים'),
       );
     }
-    return Stack(
-      children: [
-        AppContextMenuRegion(
-          key: _pdfContextMenuKey,
-          // לחיצה ארוכה נתפסת ב-onGeneralTap, אחרת pdfrx פותח עליה תפריט Flutter.
-          openOnLongPress: false,
-          menuBuilder: (_, _) {
-            final controller = _pdfController!;
-            final selection = controller.isReady
-                ? controller.textSelectionDelegate
-                : null;
-            return [
-              AppContextMenuEntry(
-                label: 'העתק',
-                icon: FluentIcons.copy_24_regular,
-                enabled:
-                    selection != null &&
-                    selection.hasSelectedText &&
-                    selection.isCopyAllowed,
-                onTap: () => selection?.copyTextSelection(),
-              ),
-            ];
+    final controller = _pdfController!;
+    void forwardScrollbarPanZoom(PointerEvent event) {
+      if (controller.isReady) controller.handlePointerPanZoomEvent(event);
+    }
+
+    final viewer = AppContextMenuRegion(
+      key: _pdfContextMenuKey,
+      // לחיצה ארוכה נתפסת ב-onGeneralTap, אחרת pdfrx פותח עליה תפריט Flutter.
+      openOnLongPress: false,
+      menuBuilder: (_, _) {
+        final selection = controller.isReady
+            ? controller.textSelectionDelegate
+            : null;
+        return [
+          AppContextMenuEntry(
+            label: 'העתק',
+            icon: FluentIcons.copy_24_regular,
+            enabled:
+                selection != null &&
+                selection.hasSelectedText &&
+                selection.isCopyAllowed,
+            onTap: () => selection?.copyTextSelection(),
+          ),
+        ];
+      },
+      child: PdfViewer(
+        PdfFontFallback.documentRef(
+          filePath,
+          initialPageNumber: widget.initialPdfPage ?? 1,
+          passwordProvider: () async =>
+              mounted && identical(_pdfController, controller)
+              ? passwordDialog(context)
+              : null,
+        ),
+        key: ValueKey('pdf_${widget.book!.title}'),
+        initialPageNumber: widget.initialPdfPage ?? 1,
+        controller: controller,
+        params: PdfViewerParams(
+          calculateInitialPageNumber: _pdfFontReloadViewport.initialPage,
+          backgroundColor: Theme.of(context).colorScheme.surface,
+          maxImageBytesCachedOnMemory: kPdfPreviewImageBudgetBytes,
+          imageCacheBudget: pdfSharedImageBudget,
+          zoomStepsDelegateProvider:
+              const PdfViewerZoomStepsDelegateProviderSmart(),
+          sizeDelegateProvider: const PdfViewerSizeDelegateProviderLegacy(
+            maxScale: 10,
+            calculateInitialZoom: _initialPdfPreviewZoom,
+          ),
+          horizontalCacheExtent: 0,
+          verticalCacheExtent: 1,
+          pageAnchor: PdfPageAnchor.top,
+          layoutStrategy: const SequentialPagesLayout(margin: 4, spacing: 4),
+          // כמו בקורא: ברירת המחדל של pdfrx (0.2) איטית פי 5 מגלגלת בטקסט.
+          scrollByMouseWheel: 1.0,
+          pagePaintCallbacks: [_paintPdfHighlights],
+          onGeneralTap: (tapContext, _, details) {
+            if (details.type == PdfViewerGeneralTapType.secondaryTap) {
+              return true;
+            }
+            if (details.type != PdfViewerGeneralTapType.longPress) {
+              return false;
+            }
+            final box = tapContext.findRenderObject();
+            _pdfContextMenuKey.currentState?.openMenuAt(
+              box is RenderBox
+                  ? box.localToGlobal(details.localPosition)
+                  : details.localPosition,
+              kind: PointerDeviceKind.touch,
+            );
+            return true;
           },
-          child: PdfViewer(
-            PdfFontFallback.documentRef(
-              filePath,
-              passwordProvider: () => passwordDialog(context),
-            ),
-            key: ValueKey('pdf_${widget.book!.title}'),
-            initialPageNumber: widget.initialPdfPage ?? 1,
-            controller: _pdfController!,
-            params: PdfViewerParams(
-              backgroundColor: Theme.of(context).colorScheme.surface,
-              maxImageBytesCachedOnMemory: kPdfPreviewImageBudgetBytes,
-              imageCacheBudget: pdfSharedImageBudget,
-              zoomStepsDelegateProvider:
-                  const PdfViewerZoomStepsDelegateProviderSmart(),
-              sizeDelegateProvider: PdfViewerSizeDelegateProviderLegacy(
-                maxScale: 10,
+          onDocumentChanged: (document) {
+            if (!mounted || !identical(_pdfController, controller)) return;
+            _clearPdfHighlights();
+            if (document != null) return;
+            _pdfFontReloadViewport.detach();
+            if (!_isPdfViewerReady) return;
+            setState(() => _isPdfViewerReady = false);
+          },
+          onViewerReady: (document, controller) {
+            if (!mounted || !identical(controller, _pdfController)) return;
+            _pdfFontReloadViewport.restore(document, controller);
+            if (!_isPdfViewerReady) setState(() => _isPdfViewerReady = true);
+            unawaited(_updatePdfHighlights());
+          },
+          viewerOverlayBuilder: (context, size, handleLinkTap) => [
+            if (_isPdfViewerReady)
+              KeyedSubtree(
+                key: _pdfHorizontalScrollbarKey,
+                child: PdfHorizontalScrollbar(
+                  controller: controller,
+                  trackThickness: 10.0,
+                ),
               ),
-              horizontalCacheExtent: 0,
-              verticalCacheExtent: 1,
-              pageAnchor: PdfPageAnchor.top,
-              margin: 4,
-              // כמו בקורא: ברירת המחדל של pdfrx (0.2) איטית פי 5 מגלגלת בטקסט.
-              scrollByMouseWheel: 1.0,
-              pagePaintCallbacks: [_paintPdfHighlights],
-              onGeneralTap: (tapContext, _, details) {
-                if (details.type == PdfViewerGeneralTapType.secondaryTap) {
-                  return true;
-                }
-                if (details.type != PdfViewerGeneralTapType.longPress) {
-                  return false;
-                }
-                final box = tapContext.findRenderObject();
-                _pdfContextMenuKey.currentState?.openMenuAt(
-                  box is RenderBox
-                      ? box.localToGlobal(details.localPosition)
-                      : details.localPosition,
-                );
-                return true;
-              },
-              onDocumentChanged: (document) {
-                if (document != null) return;
-                _clearPdfHighlights();
-                if (!_isPdfViewerReady || !mounted) return;
-                setState(() => _isPdfViewerReady = false);
-              },
-              onViewerReady: (document, controller) {
-                if (_isPdfViewerReady || !mounted) return;
-                setState(() => _isPdfViewerReady = true);
-                unawaited(_updatePdfHighlights());
-              },
-              viewerOverlayBuilder: (context, size, handleLinkTap) => [
-                if (_isPdfViewerReady)
-                  KeyedSubtree(
+          ],
+        ),
+      ),
+    );
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: _handlePdfPreviewPointerDown,
+      child: LayoutBuilder(
+        builder: (context, constraints) => ListenableBuilder(
+          listenable: controller,
+          child: viewer,
+          builder: (context, child) {
+            final showScrollbar =
+                _isPdfViewerReady &&
+                controller.isReady &&
+                constraints.maxWidth > AppTokens.scrollbarGutter &&
+                constraints.maxHeight > 0 &&
+                controller.documentSize.height * controller.currentZoom >
+                    constraints.maxHeight + precisionErrorTolerance;
+            return Row(
+              textDirection: TextDirection.ltr,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(child: child!),
+                if (showScrollbar)
+                  SizedBox(
                     key: _pdfVerticalScrollbarKey,
-                    child: PdfScrollbar(
-                      controller: _pdfController!,
-                      orientation: ScrollbarOrientation.right,
-                      trackThickness: 16.0,
-                      thumbMinSize: 50.0,
-                    ),
-                  ),
-                if (_isPdfViewerReady)
-                  KeyedSubtree(
-                    key: _pdfHorizontalScrollbarKey,
-                    child: PdfHorizontalScrollbar(
-                      controller: _pdfController!,
-                      trackThickness: 10.0,
+                    width: AppTokens.scrollbarGutter,
+                    child: Listener(
+                      behavior: HitTestBehavior.opaque,
+                      onPointerSignal: (event) {
+                        if (event is PointerScrollEvent && controller.isReady) {
+                          GestureBinding.instance.pointerSignalResolver
+                              .register(
+                                event,
+                                controller.handlePointerSignalEvent,
+                              );
+                        }
+                      },
+                      onPointerPanZoomStart: forwardScrollbarPanZoom,
+                      onPointerPanZoomUpdate: forwardScrollbarPanZoom,
+                      onPointerPanZoomEnd: forwardScrollbarPanZoom,
+                      onPointerCancel: (event) {
+                        if (event.kind == PointerDeviceKind.trackpad) {
+                          forwardScrollbarPanZoom(event);
+                        }
+                      },
+                      child: Stack(
+                        children: [
+                          PdfScrollbar(
+                            controller: controller,
+                            orientation: ScrollbarOrientation.right,
+                            trackThickness: AppTokens.scrollbarThickness,
+                            thumbMinSize: min(50.0, constraints.maxHeight / 2),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
               ],
-            ),
-          ),
+            );
+          },
         ),
-        Positioned.fill(
-          child: Listener(
-            behavior: HitTestBehavior.translucent,
-            onPointerDown: _handlePdfPreviewPointerDown,
-          ),
-        ),
-      ],
+      ),
     );
   }
 
@@ -930,6 +1054,7 @@ class _PreviewToolbar extends StatelessWidget {
   final VoidCallback onZoomIn;
   final VoidCallback onZoomOut;
   final VoidCallback onOpen;
+  final VoidCallback? onClose;
   final bool compact;
 
   /// החלפת פורמט התצוגה של מסכת בבלי (טקסט/PDF); null = אין בחירה כזו.
@@ -941,6 +1066,7 @@ class _PreviewToolbar extends StatelessWidget {
     required this.onZoomIn,
     required this.onZoomOut,
     required this.onOpen,
+    this.onClose,
     this.compact = false,
     this.onToggleFormat,
     this.showingPdf = false,
@@ -984,8 +1110,22 @@ class _PreviewToolbar extends StatelessWidget {
             icon: FluentIcons.open_24_regular,
             onPressed: onOpen,
           ),
+          if (onClose != null) _PreviewCloseButton(onClose: onClose!),
         ],
       ),
     );
   }
+}
+
+class _PreviewCloseButton extends StatelessWidget {
+  const _PreviewCloseButton({required this.onClose});
+
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) => SquareIconButton.toolbar(
+    tooltip: context.settingsText('סגור תצוגה מקדימה'),
+    icon: FluentIcons.dismiss_24_regular,
+    onPressed: onClose,
+  );
 }

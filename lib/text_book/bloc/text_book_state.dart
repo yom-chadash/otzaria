@@ -3,12 +3,13 @@ import 'package:otzaria/text_book/models/book_notes.dart';
 import 'package:otzaria/text_book/models/content_line_changes.dart';
 import 'package:otzaria/book_protection/models/book_protection.dart';
 import 'package:otzaria/models/books.dart';
+import 'package:otzaria/utils/text/text_highlight_range.dart';
 import 'package:otzaria/models/links.dart';
-import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:otzaria/book_common/models/commentator_group.dart';
 import 'package:otzaria/divine_names/models/divine_name_spans.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/text_display/text_display_exports.dart';
+import 'package:otzaria/theme/app_fonts.dart';
 
 // עטיפות פרטיות ל-Equatable: השוואה לפי תוכן מפה ללא מיון ובניית
 // מחרוזות חתימה בכל פליטת state. כשהמפה זהה (המסלול הרגיל), O(1).
@@ -160,8 +161,12 @@ class TextBookInitial extends TextBookState {
   final bool splitedView;
   final bool showPageShapeView;
 
+  /// בחירה שהועברה לטאב במפורש, כולל בחירה ריקה.
+  final bool hasExplicitCommentators;
+
   /// טקסט להדגשה בלבד — לא מפעיל חלונית חיפוש.
   final String highlightText;
+  final TextHighlightRange? highlightRange;
 
   /// שורה להדגשת רקע קבועה — משמש ל-?mark deep link.
   final int? permanentHighlightLine;
@@ -193,6 +198,8 @@ class TextBookInitial extends TextBookState {
     this.pinpointHighlightText,
     this.searchOrigin = InBookSearchOrigin.inBook,
     this.searchTemplate,
+    this.hasExplicitCommentators = false,
+    this.highlightRange,
   ]);
 
   // קונסטרקטור עם פרמטרים בשם
@@ -211,9 +218,11 @@ class TextBookInitial extends TextBookState {
     this.searchOrigin = InBookSearchOrigin.inBook,
     this.searchTemplate,
     this.initialSearchResultLines,
+    this.hasExplicitCommentators = false,
     bool? splitedView,
     this.showPageShapeView = false,
     this.highlightText = '',
+    this.highlightRange,
     this.permanentHighlightLine,
     this.pinpointHighlightIndex,
     this.pinpointHighlightText,
@@ -224,6 +233,7 @@ class TextBookInitial extends TextBookState {
     book.title,
     searchText,
     highlightText,
+    highlightRange,
     permanentHighlightLine,
     _SearchOptionsProp(searchOptions),
     _AlternativeWordsProp(alternativeWords),
@@ -236,6 +246,7 @@ class TextBookInitial extends TextBookState {
     _SetProp(initialSearchResultLines),
     splitedView,
     showPageShapeView,
+    hasExplicitCommentators,
     pinpointHighlightIndex,
     pinpointHighlightText,
   ];
@@ -273,9 +284,16 @@ class TextBookLoaded extends TextBookState {
   final int contentVersion;
   final ContentLineChanges? contentChanges;
   final double fontSize;
+
+  /// גודל גופן המפרשים ומרווח השורות שנשמרו לספר זה (#2306); null = הכללי.
+  final double? commentatorsFontSize;
+  final double? lineHeight;
   final bool showSplitView;
   final bool showPageShapeView;
   final List<String> activeCommentators;
+
+  /// האם המשתמש קבע את רשימת המפרשים או שהיא שוחזרה מבחירה שמורה.
+  final bool hasExplicitCommentators;
   final List<CommentatorGroup> commentatorGroups;
   final List<String> availableCommentators;
 
@@ -326,11 +344,14 @@ class TextBookLoaded extends TextBookState {
   /// יעד בקשת החיפוש האחרונה; המזהה מבדיל גם בין לחיצות על אותה תוצאה.
   final ({int line, int requestId})? searchResultNavigation;
 
+  /// מזהה הבחירה הפעילה מקישור, להצגת המפרשים שמתחת לפסקה.
+  final int linkSelectionRequestId;
+
   /// כל הקטעים שנבחרו להצגת מפרשים (Ctrl+לחיצה). [selectedIndex] תמיד נכלל בו
   /// כשאינו null. ריק = אין בחירה.
   final Set<int> selectedIndices;
-  final bool pinLeftPane;
   final String searchText;
+  final Object? searchTextSource;
   final Map<String, Map<String, bool>> searchOptions;
   final Map<int, List<String>> alternativeWords;
   final Map<String, String> spacingValues;
@@ -379,6 +400,7 @@ class TextBookLoaded extends TextBookState {
 
   /// טקסט להדגשה בלבד — לא מפעיל חלונית חיפוש.
   final String highlightText;
+  final TextHighlightRange? highlightRange;
 
   /// שורה להדגשת רקע קבועה (ללא timer ניקוי) — משמש ל-?mark deep link.
   /// מדגיש את רקע השורה בצבע secondaryContainer.
@@ -391,9 +413,12 @@ class TextBookLoaded extends TextBookState {
     this.contentVersion = 0,
     this.contentChanges,
     required this.fontSize,
+    this.commentatorsFontSize,
+    this.lineHeight,
     required this.showSplitView,
     this.showPageShapeView = false,
     required this.activeCommentators,
+    this.hasExplicitCommentators = false,
     required this.commentatorGroups,
     required this.availableCommentators,
     this.commentatorsLoaded = false,
@@ -422,9 +447,10 @@ class TextBookLoaded extends TextBookState {
     required this.visibleIndices,
     this.selectedIndex,
     this.searchResultNavigation,
+    this.linkSelectionRequestId = 0,
     this.selectedIndices = const {},
-    required this.pinLeftPane,
     required this.searchText,
+    this.searchTextSource,
     this.searchOptions = const {},
     this.alternativeWords = const {},
     this.spacingValues = const {},
@@ -447,6 +473,7 @@ class TextBookLoaded extends TextBookState {
     this.pinpointHighlightText,
     this.hasLinksFile = false,
     this.highlightText = '',
+    this.highlightRange,
     this.permanentHighlightLine,
   }) : readerIdentity = readerIdentity ?? Object(),
        divineNames = divineNames ?? DivineNameSpans.empty,
@@ -480,7 +507,7 @@ class TextBookLoaded extends TextBookState {
       book: book,
       content: const [],
       contentVersion: 0,
-      fontSize: 25.0, // Default font size
+      fontSize: AppFonts.defaultReadingSize,
       showLeftPane: showLeftPane,
       showSplitView: splitView,
       showPageShapeView: false,
@@ -494,7 +521,6 @@ class TextBookLoaded extends TextBookState {
       removeNikud: false,
       supportsContinuousReadingMode: false,
       continuousReadingMode: false,
-      pinLeftPane: Settings.getValue<bool>('key-pin-sidebar') ?? false,
       searchText: '',
       visibleIndices: [index],
       selectedTextForNote: null,
@@ -599,10 +625,15 @@ class TextBookLoaded extends TextBookState {
     int? contentVersion,
     ContentLineChanges? contentChanges,
     double? fontSize,
+    double? commentatorsFontSize,
+    bool clearCommentatorsFontSize = false,
+    double? lineHeight,
+    bool clearLineHeight = false,
     bool? showLeftPane,
     bool? showSplitView,
     bool? showPageShapeView,
     List<String>? activeCommentators,
+    bool? hasExplicitCommentators,
     List<CommentatorGroup>? commentatorGroups,
     List<String>? availableCommentators,
     bool? commentatorsLoaded,
@@ -633,12 +664,13 @@ class TextBookLoaded extends TextBookState {
     int? selectedIndex,
     ({int line, int requestId})? searchResultNavigation,
     bool clearSearchResultNavigation = false,
+    int? linkSelectionRequestId,
     bool clearSelectedIndex = false,
     Set<int>? selectedIndices,
     bool clearSelectedIndices = false,
     List<int>? visibleIndices,
-    bool? pinLeftPane,
     String? searchText,
+    Object? searchTextSource,
     Map<String, Map<String, bool>>? searchOptions,
     Map<int, List<String>>? alternativeWords,
     Map<String, String>? spacingValues,
@@ -665,6 +697,8 @@ class TextBookLoaded extends TextBookState {
     bool? hasLinksFile,
     // לאיפוס highlightText ו-permanentHighlightLine יש להעביר ערכים מפורשים
     String? highlightText,
+    TextHighlightRange? highlightRange,
+    bool clearHighlightRange = false,
     bool clearHighlightText = false,
     int? permanentHighlightLine,
     bool clearPermanentHighlight = false,
@@ -746,10 +780,16 @@ class TextBookLoaded extends TextBookState {
               ? this.contentChanges
               : null),
       fontSize: fontSize ?? this.fontSize,
+      commentatorsFontSize: clearCommentatorsFontSize
+          ? null
+          : commentatorsFontSize ?? this.commentatorsFontSize,
+      lineHeight: clearLineHeight ? null : lineHeight ?? this.lineHeight,
       showLeftPane: showLeftPane ?? this.showLeftPane,
       showSplitView: showSplitView ?? this.showSplitView,
       showPageShapeView: showPageShapeView ?? this.showPageShapeView,
       activeCommentators: activeCommentators ?? this.activeCommentators,
+      hasExplicitCommentators:
+          hasExplicitCommentators ?? this.hasExplicitCommentators,
       commentatorGroups: commentatorGroups ?? this.commentatorGroups,
       availableCommentators:
           availableCommentators ?? this.availableCommentators,
@@ -779,11 +819,15 @@ class TextBookLoaded extends TextBookState {
       searchResultNavigation: clearSearchResultNavigation
           ? null
           : searchResultNavigation ?? this.searchResultNavigation,
+      linkSelectionRequestId:
+          linkSelectionRequestId ?? this.linkSelectionRequestId,
       selectedIndices: clearSelectedIndices
           ? const {}
           : (selectedIndices ?? this.selectedIndices),
-      pinLeftPane: pinLeftPane ?? this.pinLeftPane,
       searchText: searchText ?? this.searchText,
+      searchTextSource: searchText == null
+          ? this.searchTextSource
+          : searchTextSource,
       searchOptions: searchOptions ?? this.searchOptions,
       alternativeWords: alternativeWords ?? this.alternativeWords,
       spacingValues: spacingValues ?? this.spacingValues,
@@ -826,6 +870,10 @@ class TextBookLoaded extends TextBookState {
       highlightText: clearHighlightText
           ? ''
           : (highlightText ?? this.highlightText),
+      highlightRange:
+          clearHighlightRange || clearHighlightText || clearPermanentHighlight
+          ? null
+          : (highlightRange ?? this.highlightRange),
       permanentHighlightLine: clearPermanentHighlight
           ? null
           : (permanentHighlightLine ?? this.permanentHighlightLine),
@@ -836,9 +884,10 @@ class TextBookLoaded extends TextBookState {
   bool isPermanentHighlight(int index) =>
       permanentHighlightLine == index && highlightText.isEmpty;
 
-  /// האם השורה [index] מודגשת ברקע צהוב (highlightText + permanentHighlightLine).
+  /// האם השורה [index] נמצאת בטווח הטקסט המודגש מהקישור.
   bool isHighlightYellowBackground(int index) =>
-      highlightText.isNotEmpty && permanentHighlightLine == index;
+      highlightText.isNotEmpty &&
+      (highlightRange?.containsLine(index) ?? permanentHighlightLine == index);
 
   @override
   List<Object?> get props => [
@@ -852,12 +901,15 @@ class TextBookLoaded extends TextBookState {
     contentVersion,
     content.length,
     fontSize,
+    commentatorsFontSize,
+    lineHeight,
     showLeftPane,
     showSplitView,
     showPageShapeView,
     // השוואה לפי תוכן (לא רק אורך) — אחרת החלפת מפרש אחד באחר באותו אורך
     // נבלעת ע"י השוואת ה-state והבחירה לא מתעדכנת.
     activeCommentators,
+    hasExplicitCommentators,
     commentatorGroups,
     divineNames,
     bookNotes,
@@ -880,9 +932,10 @@ class TextBookLoaded extends TextBookState {
     visibleIndices,
     selectedIndex,
     searchResultNavigation,
+    linkSelectionRequestId,
     _SetProp(selectedIndices),
-    pinLeftPane,
     searchText,
+    searchTextSource,
     _SearchOptionsProp(searchOptions),
     _AlternativeWordsProp(alternativeWords),
     _SpacingValuesProp(spacingValues),
@@ -904,6 +957,7 @@ class TextBookLoaded extends TextBookState {
     pinpointHighlightText,
     hasLinksFile,
     highlightText,
+    highlightRange,
     permanentHighlightLine,
   ];
 }

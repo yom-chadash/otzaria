@@ -12,18 +12,90 @@ Future<void> main() async {
   final engineReady = await tryInitSearchEngine();
   CommentarySearchBloc build() =>
       CommentarySearchBloc(keyOf: (link) => link.path2);
-  CommentarySearchRequested request(
-    List<Link> links,
+  void request(
+    CommentarySearchBloc bloc,
+    List<Link>? links,
     String query, {
     TextDisplayProfile profile = TextDisplayProfile.defaults,
-  }) => CommentarySearchRequested(
+    bool includeSnippets = true,
+  }) => bloc.requestSearch(
     links: links,
     query: query,
     displayProfile: profile,
-    includeSnippets: true,
+    includeSnippets: includeSnippets,
   );
 
   group('בעלות משותפת על חיפוש מפרשים', () {
+    test('מחשֵב מפתחות פעם אחת ושומר מופעים כפולים בסדר התצוגה', () async {
+      var keyReads = 0;
+      final bloc = CommentarySearchBloc(
+        keyOf: (_) {
+          keyReads++;
+          return 'משותף';
+        },
+      );
+      addTearDown(bloc.close);
+      final links = [
+        _Link('ראשון', Future.value('אמר אמר')),
+        _Link('שני', Future.value('אמר אמר')),
+      ];
+      final initial = bloc.stream.firstWhere((state) => state.total == 2);
+      request(bloc, links, 'אמר');
+      final state = await initial;
+      expect(state.countsByPath, {'שני': 2});
+      expect(state.snippets.map((s) => s.path), ['ראשון', 'שני']);
+      expect(state.snippets.map((s) => s.globalIndex), [0, 2]);
+
+      final updated = bloc.stream.firstWhere((state) => state.total == 3);
+      bloc.add(
+        CommentarySearchReported(
+          generation: bloc.generation,
+          key: 'משותף',
+          count: 3,
+        ),
+      );
+      expect((await updated).snippets.map((s) => s.globalIndex), [0, 3]);
+
+      final countsOnly = bloc.stream.firstWhere((state) => state.total == 2);
+      request(bloc, links, 'אמר', includeSnippets: false);
+      final countsOnlyState = await countsOnly;
+      expect(countsOnlyState.countsByPath, {'שני': 2});
+      expect(countsOnlyState.snippets, isEmpty);
+      expect(keyReads, links.length);
+    });
+
+    test('בקשה שקולה שומרת תוצאות ותחום חדש מבטל אותן מיד', () async {
+      final bloc = build();
+      addTearDown(bloc.close);
+      final link = _Link('ראשון', Future.value('אמר אמר'));
+      final complete = bloc.stream.firstWhere(
+        (state) => !state.isSearching && state.total == 2,
+      );
+      request(bloc, [link], 'אמר');
+      expect(bloc.currentSearch, isNull);
+      final first = await complete;
+
+      request(bloc, [link], 'אמר');
+      expect(bloc.currentSearch, same(first));
+
+      final loading = bloc.stream.firstWhere((state) => state.isSearching);
+      request(bloc, null, 'אמר');
+      expect(bloc.currentSearch, isNull);
+      expect((await loading).total, 0);
+
+      final failedRead = Completer<String>();
+      final finished = bloc.stream.firstWhere(
+        (state) => !state.isSearching && state.counts.containsKey('שני'),
+      );
+      final read = Completer<void>();
+      request(bloc, [
+        _Link('שני', failedRead.future, onRead: read.complete),
+      ], 'אמר');
+      await read.future;
+      failedRead.completeError(StateError('טעינת קישור נכשלה'));
+      expect((await finished).total, 0);
+    });
+
     blocTest<CommentarySearchBloc, CommentarySearchState>(
       'טוען גם פריטים שלא נבנו ומפרסם ספירות וקטעים עם אותם היסטים',
       build: build,
@@ -33,12 +105,10 @@ Future<void> main() async {
               state.counts.containsKey('ראשון') &&
               state.counts.containsKey('שני'),
         );
-        bloc.add(
-          request([
-            _Link('ראשון', Future.value('<b>וַיֹּאמֶר</b> משה אמר משה')),
-            _Link('שני', Future.value('אמר רבי אמר')),
-          ], 'אמר'),
-        );
+        request(bloc, [
+          _Link('ראשון', Future.value('<b>וַיֹּאמֶר</b> משה אמר משה')),
+          _Link('שני', Future.value('אמר רבי אמר')),
+        ], 'אמר');
         await completed;
       },
       verify: (bloc) {
@@ -57,9 +127,9 @@ Future<void> main() async {
       act: (bloc) async {
         final content = Completer<String>();
         final link = _Link('מושהה', content.future);
-        bloc.add(request([link], 'ישן'));
+        request(bloc, [link], 'ישן');
         await Future<void>.delayed(const Duration(milliseconds: 300));
-        bloc.add(request([link], 'חדש'));
+        request(bloc, [link], 'חדש');
         await Future<void>.delayed(Duration.zero);
         content.complete('ישן ישן ישן חדש');
       },
@@ -77,10 +147,10 @@ Future<void> main() async {
       act: (bloc) async {
         final content = Completer<String>();
         final link = _Link('נמחק', content.future);
-        bloc.add(request([link], 'אמר'));
+        request(bloc, [link], 'אמר');
         await Future<void>.delayed(const Duration(milliseconds: 300));
         final generation = bloc.generation;
-        bloc.add(request([], 'אמר'));
+        request(bloc, [], 'אמר');
         await Future<void>.delayed(Duration.zero);
         bloc.add(
           CommentarySearchReported(
@@ -106,17 +176,16 @@ Future<void> main() async {
       build: build,
       act: (bloc) async {
         final link = _Link('ניקוד', Future.value('אָמַר אָמַר'));
-        bloc.add(request([link], 'אמר'));
+        request(bloc, [link], 'אמר');
         await Future<void>.delayed(const Duration(milliseconds: 500));
         expect(bloc.state.total, 2);
         expect(bloc.state.snippets.single.snippet, contains('אָמַר'));
-        bloc.add(
-          request(
-            [link],
-            'אמר',
-            profile: TextDisplayProfile.defaults.copyWith(
-              nikud: MarkVisibility.hide,
-            ),
+        request(
+          bloc,
+          [link],
+          'אמר',
+          profile: TextDisplayProfile.defaults.copyWith(
+            nikud: MarkVisibility.hide,
           ),
         );
       },
@@ -134,10 +203,10 @@ Future<void> main() async {
       act: (bloc) async {
         final first = _Link('ראשון', Future.value('אמר אמר'));
         final second = _Link('שני', Future.value('אמר'));
-        bloc.add(request([first, second], 'אמר'));
+        request(bloc, [first, second], 'אמר');
         await Future<void>.delayed(const Duration(milliseconds: 500));
         expect(bloc.state.snippets.map((s) => s.globalIndex), [0, 2]);
-        bloc.add(request([second, first], 'אמר'));
+        request(bloc, [second, first], 'אמר');
       },
       wait: const Duration(milliseconds: 550),
       verify: (bloc) {
@@ -151,12 +220,10 @@ Future<void> main() async {
       'דיווחים מרונדרים מתפרסמים באותו flush בלי לשנות סכום כולל',
       build: build,
       act: (bloc) async {
-        bloc.add(
-          request([
-            _Link('ראשון', Future.value('אמר אמר')),
-            _Link('שני', Future.value('אמר אמר')),
-          ], 'אמר'),
-        );
+        request(bloc, [
+          _Link('ראשון', Future.value('אמר אמר')),
+          _Link('שני', Future.value('אמר אמר')),
+        ], 'אמר');
         await Future<void>.delayed(const Duration(milliseconds: 500));
         bloc.add(
           CommentarySearchReported(
@@ -183,19 +250,60 @@ Future<void> main() async {
     test('סגירה מבטלת טעינה וטיימרים בלי לדווח ל-bloc סגור', () async {
       final bloc = build();
       final content = Completer<String>();
-      bloc.add(request([_Link('סגירה', content.future)], 'אמר'));
+      request(bloc, [_Link('סגירה', content.future)], 'אמר');
       await Future<void>.delayed(const Duration(milliseconds: 300));
       await bloc.close();
       content.complete('אמר');
       await Future<void>.delayed(const Duration(milliseconds: 200));
       expect(bloc.state.total, 0);
     });
+
+    test('חיפוש על תוכן טעון מוותר על ה-event loop באמצע הלולאה', () async {
+      final unit =
+          'וַיֹּאמֶר <b>משה</b> אל אהרן, אמר רבי יוחנן בשם ר\' שמעון. ';
+      final text = List.filled(5 * 1024 ~/ unit.length, unit).join();
+      var ticks = 0;
+      final ticksAtRead = <int>[];
+      final links = [
+        for (var i = 0; i < 300; i++)
+          _Link(
+            'p$i',
+            Future.value('$text$i'),
+            onRead: () => ticksAtRead.add(ticks),
+          ),
+      ];
+      final timer = Timer.periodic(Duration.zero, (_) => ticks++);
+      final bloc = build();
+      request(bloc, links, 'אמר');
+      await bloc.stream
+          .firstWhere((s) => s.counts.length == links.length)
+          .timeout(const Duration(seconds: 30));
+      timer.cancel();
+      await bloc.close();
+
+      expect(ticksAtRead.toSet().length, greaterThan(5));
+    });
+
+    test('ספירות זהות ללא תלות בוויתור על ה-event loop', () async {
+      final links = [
+        for (var i = 0; i < 40; i++)
+          _Link('p$i', Future.value('אמר ' * (i % 5) + 'משה $i')),
+      ];
+      final bloc = build();
+      request(bloc, links, 'אמר');
+      final state = await bloc.stream
+          .firstWhere((s) => s.counts.length == links.length)
+          .timeout(const Duration(seconds: 30));
+      await bloc.close();
+      expect(state.counts, {for (var i = 0; i < 40; i++) 'p$i': i % 5});
+    });
   }, skip: !engineReady);
 }
 
 class _Link extends Link {
   final Future<String> _content;
-  _Link(String path, this._content)
+  final void Function()? onRead;
+  _Link(String path, this._content, {this.onRead})
     : super(
         heRef: path,
         index1: 1,
@@ -205,5 +313,8 @@ class _Link extends Link {
       );
 
   @override
-  Future<String> get content => _content;
+  Future<String> get content {
+    onRead?.call();
+    return _content;
+  }
 }

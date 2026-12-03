@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+
 import 'package:otzaria/android_update/view/android_update_view.dart';
 
+import 'package:otzaria/theme/app_density.dart';
 import 'package:otzaria/theme/layout_tokens.dart';
 import 'package:otzaria/plugins/view/safe_mode_controls.dart';
 import 'package:otzaria/work_status/work_status_title_chips.dart';
@@ -13,7 +15,6 @@ import 'package:otzaria/core/windowing/device_chrome.dart';
 import 'package:otzaria/core/windowing/window_caption_hit_test.dart';
 import 'package:otzaria/core/windowing/window_fullscreen_cubit.dart';
 import 'package:otzaria/core/windowing/window_fullscreen_top_bar.dart';
-import 'package:otzaria/theme/app_tokens.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -45,6 +46,7 @@ import 'package:otzaria/tools/tool_catalog_entry.dart';
 import 'package:otzaria/history/view/history_screen.dart';
 import 'package:otzaria/widgets/misc/app_menu_exports.dart';
 import 'package:otzaria/bookmarks/view/bookmark_screen.dart';
+import 'package:otzaria/workspaces/bloc/workspace_bloc.dart';
 import 'package:otzaria/workspaces/view/workspace_switcher_dialog.dart';
 import 'package:otzaria/utils/ui/fullscreen_helper.dart';
 import 'package:otzaria/history/bloc/history_bloc.dart';
@@ -57,6 +59,8 @@ import 'package:otzaria/settings/settings_exports.dart';
 import 'package:otzaria/tour/tour_target_keys.dart';
 import 'package:otzaria/update/my_update_widget.dart';
 import 'package:otzaria/widgets/controls/app_icon_button.dart';
+import 'package:otzaria/navigation/view/tab_background_painter.dart';
+import 'package:otzaria/widgets/dialogs/dialog_teardown.dart';
 
 /// שורת הכותרת בסגנון הקריאה, ברקע הקריאה ובלי קו: בעיון עם כרטיסייה פתוחה
 /// ובחיפוש, כשהכרטיסיות ברצועה שבשורה והפעילה מתמזגת עם הקריאה. במצב
@@ -149,25 +153,24 @@ const double _kTabContentMinWidth = 12.0;
 /// מתחת לרוחב הזה כרטיסייה לא מציגה אייקון סוג (PDF, כלי) ופסים מפרידים.
 const double _kTabIconMinWidth = 100.0;
 
-/// גובה גוף הכרטיסיה, בלי המפריד שלצדה.
-const double _kTabBodyHeight = 32.0;
-
-/// הכרטיסייה מציירת בתוך כל גובה הסרגל, כדי שגלילה לא תחתוך את רקעה.
-/// גוף הכרטיסייה ממורכז, והרקע נמשך עד לתוכן שמתחתיה.
-const double _kTopBarHeight = LayoutConstraints.windowCaptionHeight;
-
 /// הרקע של הכרטיסיה ממשיך מתחת לסרגל בפיקסל אחד: התוכן שמתחתיו מכסה אותו, וקצהו
 /// המוחלק ברוחב שברירי נמהל בצבע הכרטיסיה ולא ברקע הסרגל (קו בהיר דק).
-const double _kTabBottomBleed = 1.0;
 
 /// רדיוס הקשת שמחברת את תחתית הכרטיסייה הנבחרת לסרגל. זו צורת הכרטיסייה ולא
 /// פינת רכיב, ולכן אינה ברדיוס 8.
-const double _kTabFlareRadius = 15.0;
 
 /// רוחבי הטאבים בשורה: הנבחר עשוי להיות רחב מהשאר (ראה [_kTabSelectedMinWidth]).
 typedef _TabWidths = ({double selected, double unselected});
 
 class _CustomTitleBarState extends State<CustomTitleBar> {
+  /// גובה הסרגל, לפי הצפיפות (#4787). הכרטיסייה מציירת בתוך כל גובה הסרגל,
+  /// כדי שגלילה לא תחתוך את רקעה. גוף הכרטיסייה ממורכז, והרקע נמשך עד לתוכן
+  /// שמתחתיה.
+  double get _topBarHeight => AppDensity.of(context).captionHeight;
+
+  /// גובה גוף הכרטיסיה, בלי המפריד שלצדה.
+  double get _tabBodyHeight => AppDensity.of(context).tabBodyHeight;
+
   // האם העכבר נמצא כרגע מעל שורת הטאבים. בעת סגירת טאב כשהעכבר בפנים מקפיאים
   // את רוחב הטאבים (ראה _pinnedTabWidths) כדי שכפתור ה-X של הטאב הבא יישאר תחת
   // הסמן וסגירות רצופות יפעלו.
@@ -228,6 +231,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
 
   /// maximize/restore בלחיצה כפולה על האזור הריק שבשורת הטאבים (כמו DragToMoveArea).
   Future<void> _onTabsAreaDoubleTap() async {
+    if (!DeviceChrome.hasWindowCaption) return;
     final window = AppWindowScope.controllerOf(context);
     final isMaximized = await window.isMaximized();
     if (isMaximized) {
@@ -294,11 +298,11 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
             // הקיימים — ולכן שום דבר אינו צריך להזמין מקום, ושום דבר אינו
             // נצבע מעליה.
             // "לבן" (#2850): קו כהה דק בתחתית השורה גם בסגנון הקריאה. הכרטיסיה
-            // הפעילה מכסה אותו מתחתיה ומוקפת באותו קו (_TabBackgroundPainter),
+            // הפעילה מכסה אותו מתחתיה ומוקפת באותו קו (TabBackgroundPainter),
             // ולכן היא ממשיכה לתוך סרגל הספר כמו לשונית.
             final regionBorder = AppSurfaces.regionBorder(context);
             final topBar = SizedBox(
-              height: _kTopBarHeight,
+              height: _topBarHeight,
               child: Stack(
                 clipBehavior: Clip.none,
                 children: [
@@ -324,7 +328,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
                       children: [
                         // כפתורי פעולה (היסטוריה וכו') - תמיד מוצגים
                         SizedBox(
-                          height: _kTopBarHeight,
+                          height: _topBarHeight,
                           child: Center(child: _buildActionButtons(context)),
                         ),
 
@@ -343,7 +347,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
                         // כפתורי חלון (רק בדסקטופ)
                         if (DeviceChrome.hasWindowCaption)
                           SizedBox(
-                            height: _kTopBarHeight,
+                            height: _topBarHeight,
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
@@ -395,6 +399,10 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
             );
 
             if (!stackedTabs) return topBar;
+            // טלפון לאורך: שורה אחת במקום שתיים (כותרת + כרטיסיות).
+            if (!DeviceChrome.hasWindowCaption) {
+              return _buildPhoneChromeRow(context, useReaderStyle);
+            }
 
             return Column(
               mainAxisSize: MainAxisSize.min,
@@ -457,19 +465,32 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
                   ),
                   onPressed: () => _showBookmarksDialog(context),
                 ),
-                AppIconButton(
-                  size: AppIconButtonSize.small,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  icon: const Icon(FluentIcons.add_square_24_regular),
-                  tooltip: context.settingsText(
-                    'החלף שולחן עבודה ({shortcut})',
-                    args: {
-                      'shortcut': ShortcutHelper.formatShortcutForDisplay(
-                        workspaceShortcut,
-                      ),
-                    },
-                  ),
-                  onPressed: () => _showSaveWorkspaceDialog(context),
+                // Builder: החלפת שולחן בונה מחדש רק את הכפתור. בלי
+                // WorkspaceBloc (בדיקות, חלון משני) ה-tooltip נשאר כמקודם.
+                Builder(
+                  builder: (context) {
+                    final name = context.select<WorkspaceBloc?, String?>(
+                      (bloc) => bloc?.state.activeWorkspace?.name,
+                    );
+                    final shortcut = ShortcutHelper.formatShortcutForDisplay(
+                      workspaceShortcut,
+                    );
+                    return AppIconButton(
+                      size: AppIconButtonSize.small,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      icon: const Icon(FluentIcons.add_square_24_regular),
+                      tooltip: name == null
+                          ? context.settingsText(
+                              'החלף שולחן עבודה ({shortcut})',
+                              args: {'shortcut': shortcut},
+                            )
+                          : context.settingsText(
+                              'החלף שולחן עבודה ({shortcut}) · נוכחי: {name}',
+                              args: {'shortcut': shortcut, 'name': name},
+                            ),
+                      onPressed: () => _showSaveWorkspaceDialog(context),
+                    );
+                  },
                 ),
               ],
             ),
@@ -553,10 +574,14 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
       children: [
         Expanded(
           child: AppDragToMoveArea(
+            // גובה השורה קבוע (כפתורי החלון): בהגדלת טקסט הכותרת מצטמצמת.
             child: Center(
-              child: Text(
-                subtitle != null ? '$title: $subtitle' : title,
-                style: textStyle,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  subtitle != null ? '$title: $subtitle' : title,
+                  style: textStyle,
+                ),
               ),
             ),
           ),
@@ -572,9 +597,12 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
         if (!state.hasOpenTabs) {
           return AppDragToMoveArea(
             child: Center(
-              child: Text(
-                context.settingsText('עיון'),
-                style: Theme.of(context).textTheme.titleMedium,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  context.settingsText('עיון'),
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
               ),
             ),
           );
@@ -662,6 +690,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
   }
 
   Widget _buildTabsContent(TabsState state) {
+    final tabsWithTwin = tabsWithTwinTitle(state.tabs);
     // בפריים הראשון עוד אין מדידה; אומדן לפי רוחב המסך, מתוקן בפריים הבא.
     final available = _tabsAreaWidth ?? MediaQuery.sizeOf(context).width;
     _lastComputedTabWidths = _computeTabWidths(available, state.tabs.length);
@@ -698,7 +727,14 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
           behavior: HitTestBehavior.opaque,
           child: SizedBox(
             width: tabWidth,
-            child: _buildTab(context, tab, index, state, tabWidth),
+            child: _buildTab(
+              context,
+              tab,
+              index,
+              state,
+              tabWidth,
+              showLocationInTitle: tabsWithTwin.contains(tab),
+            ),
           ),
         ),
       ),
@@ -721,6 +757,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
         behavior: HitTestBehavior.translucent,
         // גרירה על טאב מסדרת אותו (reorder); רק גרירה על האזור הריק גוררת חלון.
         onPanStart: (details) {
+          if (!DeviceChrome.hasWindowCaption) return;
           if (_hitTestTab(context, details.globalPosition)) return;
           // ⚠️ ב-Windows זהו no-op במסך מלא — `window_manager.startDragging`
           // יוצא מוקדם כש-`isFullScreen()` מחזיר true. גרירת החלון מסרגל
@@ -768,6 +805,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
         behavior: HitTestBehavior.translucent,
         dragStartBehavior: DragStartBehavior.down,
         onPanStart: (details) {
+          if (!DeviceChrome.hasWindowCaption) return;
           if (_isOverTabBehindDialog(details.globalPosition)) return;
           AppWindowScope.controllerOf(context).startDragging();
         },
@@ -862,6 +900,96 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
     );
   }
 
+  /// טלפון לאורך: הכרטיסיות, חיפוש הכרטיסיות ו"עוד" בשורה אחת. ב"עוד":
+  /// היסטוריה, סימניות, שולחנות עבודה, הגדרות התצוגה ומסך מלא, שבמחשב
+  /// ובחלון רחב יושבים בשורת הכותרת עצמה.
+  Widget _buildPhoneChromeRow(BuildContext context, bool useReaderStyle) {
+    final regionBorder = AppSurfaces.regionBorder(context);
+    return Container(
+      height: _topBarHeight,
+      decoration: BoxDecoration(
+        color: useReaderStyle
+            ? AppSurfaces.readerBackground(context)
+            : AppSurfaces.panelBackground(context),
+        border: useReaderStyle && regionBorder == null
+            ? null
+            : Border(
+                bottom: BorderSide(
+                  color:
+                      regionBorder ??
+                      AppSurfaces.subtleDivider(Theme.of(context).colorScheme),
+                ),
+              ),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: BlocBuilder<TabsBloc, TabsState>(
+              buildWhen: TabsState.changedBesidesActivePane,
+              builder: (context, state) => state.hasOpenTabs
+                  ? _buildScrollableTabsArea(state)
+                  : Center(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          context.settingsText('עיון'),
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                      ),
+                    ),
+            ),
+          ),
+          const TabSearchButton(
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          if (!kIsWeb && Platform.isAndroid) const AndroidUpdateIndicator(),
+          _buildPhoneMoreMenu(context),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPhoneMoreMenu(BuildContext context) {
+    final canEnterFullscreen =
+        FullscreenHelper.isAllowedInContext(context) &&
+        !context.select((WindowFullscreenCubit cubit) => cubit.state);
+    return AppPopupMenuButton<VoidCallback>(
+      // הסיור מצביע על הגדרות התצוגה, שבטלפון נמצאות כאן.
+      key: TourTargetKeys.of(context).readingSettingsButton,
+      iconData: FluentIcons.more_vertical_24_regular,
+      tooltip: context.settingsText('עוד פעולות'),
+      entries: [
+        AppMenuEntry(
+          value: () => _showHistoryDialog(context),
+          label: context.settingsText('היסטוריה'),
+          icon: FluentIcons.history_24_regular,
+        ),
+        AppMenuEntry(
+          value: () => _showBookmarksDialog(context),
+          label: context.settingsText('סימניות'),
+          icon: FluentIcons.bookmark_24_regular,
+        ),
+        AppMenuEntry(
+          value: () => _showSaveWorkspaceDialog(context),
+          label: context.settingsText('החלף שולחן עבודה'),
+          icon: FluentIcons.add_square_24_regular,
+        ),
+        AppMenuEntry(
+          value: widget.onReadingSettingsPressed ?? showReadingSettingsDialog,
+          label: context.settingsText('הגדרות תצוגת הספרים'),
+          icon: FluentIcons.settings_24_regular,
+        ),
+        if (canEnterFullscreen)
+          AppMenuEntry(
+            value: () => FullscreenHelper.toggleFullscreen(context, true),
+            label: context.settingsText('מסך מלא'),
+            icon: FluentIcons.full_screen_maximize_24_regular,
+          ),
+      ],
+      onSelected: (action) => action(),
+    );
+  }
+
   Widget _buildNarrowTabsRow(BuildContext context) {
     return BlocBuilder<TabsBloc, TabsState>(
       buildWhen: TabsState.changedBesidesActivePane,
@@ -869,7 +997,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
         if (!state.hasOpenTabs) return const SizedBox.shrink();
         return Container(
           color: AppSurfaces.readerBackground(context),
-          height: _kTopBarHeight,
+          height: _topBarHeight,
           child: Row(
             children: [
               Expanded(child: _buildScrollableTabsArea(state)),
@@ -883,16 +1011,22 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
   // --- Helper Methods ---
 
   void _showHistoryDialog(BuildContext context) {
-    showDialog(context: context, builder: (context) => const HistoryDialog());
+    showDialogUntilTornDown(
+      context: context,
+      builder: (context) => const HistoryDialog(),
+    );
   }
 
   void _showBookmarksDialog(BuildContext context) {
-    showDialog(context: context, builder: (context) => const BookmarksDialog());
+    showDialogUntilTornDown(
+      context: context,
+      builder: (context) => const BookmarksDialog(),
+    );
   }
 
   void _showSaveWorkspaceDialog(BuildContext context) {
     context.read<HistoryBloc>().add(FlushHistory());
-    showDialog(
+    showDialogUntilTornDown(
       context: context,
       builder: (context) => const WorkspaceSwitcherDialog(),
     );
@@ -998,8 +1132,9 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
       inSelection: inSelection,
     );
     if (color == null) return null;
-    return _TabBackgroundPainter(
+    return TabBackgroundPainter(
       color,
+      bodyHeight: _tabBodyHeight,
       borderColor: TabStateColors.border(context, inSelection: inSelection),
       // "לבן" (#2850): הפעילה מוקפת בקו האזורים, שממשיך את הקו של השורה.
       flareOutline: isSelected && !inSelection
@@ -1031,7 +1166,9 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
       hovered: isHovered,
       selected: isSelected,
     );
-    return color == null ? null : _TabBackgroundPainter(color);
+    return color == null
+        ? null
+        : TabBackgroundPainter(color, bodyHeight: _tabBodyHeight);
   }
 
   /// כרטיסיה שהצטמצמה מתחת ל-[_kTabContentMinWidth]. כל שכבות האינטראקציה
@@ -1062,7 +1199,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
           // אין כאן כותרת כלל, ולכן ה-tooltip הוא הדרך היחידה לזהות את
           // הכרטיסיה — ומוצג בכל שטחה.
           child: Tooltip(
-            message: tab.title,
+            message: tabTooltipOf(tab),
             child: Row(
               children: [
                 Container(
@@ -1077,9 +1214,9 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
                 ),
                 Expanded(
                   // ⚠️ גובה **הסרגל** ולא גובה הכרטיסיה — ראו
-                  // [_kTopBarHeight]. הצייר ממרכז את הכרטיסיה בתוכו.
+                  // [_topBarHeight]. הצייר ממרכז את הכרטיסיה בתוכו.
                   child: SizedBox(
-                    height: _kTopBarHeight,
+                    height: _topBarHeight,
                     child: Padding(
                       padding: EdgeInsetsDirectional.only(
                         end: 3,
@@ -1088,7 +1225,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
                       // הגובה מפורש: ל-CustomPaint ללא ילד אין גודל טבעי,
                       // והוא היה מתכווץ לאפס — גם הציור וגם שטח הלחיצה.
                       child: CustomPaint(
-                        size: const Size.fromHeight(_kTopBarHeight),
+                        size: Size.fromHeight(_topBarHeight),
                         painter: _tabBackgroundPainter(
                           context,
                           tab,
@@ -1117,8 +1254,9 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
     OpenedTab tab,
     int index,
     TabsState state,
-    double tabWidth,
-  ) {
+    double tabWidth, {
+    required bool showLocationInTitle,
+  }) {
     if (tabWidth < _kTabContentMinWidth) {
       return _buildNarrowTab(context, tab, index, state, tabWidth);
     }
@@ -1126,7 +1264,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
     final isSelected = index == state.currentTabIndex;
     final closeTabShortcut =
         Settings.getValue<String>('key-shortcut-close-tab') ?? 'ctrl+w';
-    final closeTabLabel = context.settingsText('סגור כרטיסיה');
+    final closeTabLabel = context.settingsText('סגור כרטיסייה');
     // קיצור הסגירה פועל רק על הכרטיסיה הפעילה.
     final closeTabTooltip = isSelected
         ? '$closeTabLabel '
@@ -1284,10 +1422,10 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
           // שתתכווץ ותטושטש לקראת הסוף. ה-X/נעץ מוצגים רק אם נשאר להם מקום.
           Expanded(
             // ⚠️ גובה **הסרגל** ולא גובה הכרטיסיה, והצייר ממרכז בתוכו.
-            // ראו [_kTopBarHeight]: ציור שיוצא מגבולות ה-widget נחתך
+            // ראו [_topBarHeight]: ציור שיוצא מגבולות ה-widget נחתך
             // ברצועה ברגע שהיא גולשת, וזה היה הקו הבהיר ה"לפעמים".
             child: SizedBox(
-              height: _kTopBarHeight,
+              height: _topBarHeight,
               child: Padding(
                 padding: EdgeInsetsDirectional.only(
                   end: outerPad,
@@ -1311,7 +1449,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
                   // לא תזיז את הכותרת והאייקונים.
                   child: Center(
                     child: SizedBox(
-                      height: _kTabBodyHeight,
+                      height: _tabBodyHeight,
                       child: Tab(
                         child: Padding(
                           padding: EdgeInsets.symmetric(horizontal: innerPad),
@@ -1343,11 +1481,17 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
                                     padding: const EdgeInsetsDirectional.only(
                                       end: 4,
                                     ),
-                                    child: Icon(
-                                      contentIconData,
-                                      size: 14,
-                                      color: colorScheme.onSurface,
-                                    ),
+                                    child: tab is SearchingTab
+                                        ? SearchTabLeading(
+                                            tab: tab,
+                                            size: 14,
+                                            color: colorScheme.onSurface,
+                                          )
+                                        : Icon(
+                                            contentIconData,
+                                            size: 14,
+                                            color: colorScheme.onSurface,
+                                          ),
                                   ),
                                 if (toolIcon != null)
                                   Padding(
@@ -1398,7 +1542,7 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
 
     Widget buildLiveTabAppearance() => LiveTabTitleBuilder(
       tab: tab,
-      showLocationInTitle: tabTitleHasTwin(tab, state.tabs),
+      showLocationInTitle: showLocationInTitle,
       builder: (_, displayTitle, tooltipMessage, titleLocation) =>
           buildTabAppearance(displayTitle, tooltipMessage, titleLocation),
     );
@@ -1540,138 +1684,6 @@ class _CustomTitleBarState extends State<CustomTitleBar> {
       onCloseSelectedTabs: () => closeSelectedTabs(context),
     );
   }
-}
-
-class _TabBackgroundPainter extends CustomPainter {
-  final Color color;
-
-  /// מסגרת סביב גוף הכרטיסיה (בלי הכנפיים התחתונות), לבחירה מרובה.
-  final Color? borderColor;
-
-  /// קו סביב הכרטיסיה כולה, כולל הכנפיים, שנפגש בקו התחתון של השורה.
-  final Color? flareOutline;
-
-  _TabBackgroundPainter(this.color, {this.borderColor, this.flareOutline});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.fill;
-
-    final path = Path();
-    const topRadius = AppTokens.radius;
-    const bottomRadius = _kTabFlareRadius;
-
-    // הצורה יושבת בתוך הגבולות, מ-[topInset] ועד `size.height`, ומוסיפה רק
-    // [_kTabBottomBleed] מתחת לסרגל — ראו [_kTopBarHeight]. המירכוז נעשה כאן ולא
-    // בפריסה, כי ה-widget מקבל את כל גובה הסרגל והכרטיסיה נמוכה ממנו.
-    final topInset = math.max(0.0, (size.height - _kTabBodyHeight) / 2);
-
-    path.moveTo(-bottomRadius, size.height + _kTabBottomBleed);
-    path.lineTo(-bottomRadius, size.height);
-
-    path.arcToPoint(
-      Offset(0, size.height - bottomRadius),
-      radius: const Radius.circular(bottomRadius),
-      clockwise: false,
-    );
-
-    path.lineTo(0, topInset + topRadius);
-
-    path.arcToPoint(
-      Offset(topRadius, topInset),
-      radius: const Radius.circular(topRadius),
-    );
-
-    path.lineTo(size.width - topRadius, topInset);
-
-    path.arcToPoint(
-      Offset(size.width, topInset + topRadius),
-      radius: const Radius.circular(topRadius),
-    );
-
-    path.lineTo(size.width, size.height - bottomRadius);
-
-    path.arcToPoint(
-      Offset(size.width + bottomRadius, size.height),
-      radius: const Radius.circular(bottomRadius),
-      clockwise: false,
-    );
-
-    path.lineTo(size.width + bottomRadius, size.height + _kTabBottomBleed);
-
-    path.close();
-    canvas.drawPath(path, paint);
-
-    final flare = flareOutline;
-    if (flare != null) {
-      // אותה צורה בלי הבסיס, חצי קו פנימה. הקו של השורה הוא מסגרת ה-Container
-      // שמכווצת את התוכן, ולכן הוא יושב מיד מתחת לצייר: הכנפיים נגמרות בתוכו.
-      const i = AppTokens.borderThin / 2;
-      final h = size.height;
-      final outline = Path()
-        ..moveTo(-bottomRadius, h + i)
-        ..arcToPoint(
-          Offset(i, h - bottomRadius),
-          radius: const Radius.circular(bottomRadius),
-          clockwise: false,
-        )
-        ..lineTo(i, topInset + topRadius)
-        ..arcToPoint(
-          Offset(topRadius, topInset + i),
-          radius: const Radius.circular(topRadius - i),
-        )
-        ..lineTo(size.width - topRadius, topInset + i)
-        ..arcToPoint(
-          Offset(size.width - i, topInset + topRadius),
-          radius: const Radius.circular(topRadius - i),
-        )
-        ..lineTo(size.width - i, h - bottomRadius)
-        ..arcToPoint(
-          Offset(size.width + bottomRadius, h + i),
-          radius: const Radius.circular(bottomRadius),
-          clockwise: false,
-        );
-      canvas.drawPath(
-        outline,
-        Paint()
-          ..color = flare
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = AppTokens.borderThin,
-      );
-    }
-
-    final border = borderColor;
-    if (border == null) return;
-    const inset = AppTokens.multiSelectedBorderWidth / 2;
-    final outline = Path()
-      ..moveTo(inset, size.height)
-      ..lineTo(inset, topInset + topRadius)
-      ..arcToPoint(
-        Offset(topRadius, topInset + inset),
-        radius: const Radius.circular(topRadius - inset),
-      )
-      ..lineTo(size.width - topRadius, topInset + inset)
-      ..arcToPoint(
-        Offset(size.width - inset, topInset + topRadius),
-        radius: const Radius.circular(topRadius - inset),
-      )
-      ..lineTo(size.width - inset, size.height);
-    canvas.drawPath(
-      outline,
-      Paint()
-        ..color = border
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = AppTokens.multiSelectedBorderWidth,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _TabBackgroundPainter oldDelegate) =>
-      oldDelegate.color != color ||
-      oldDelegate.borderColor != borderColor ||
-      oldDelegate.flareOutline != flareOutline;
 }
 
 /// מזהה לחיצה כפולה לאזור הריק של שורת הטאבים בלבד. הדחייה חייבת להיות

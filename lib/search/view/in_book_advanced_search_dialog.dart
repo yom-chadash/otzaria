@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:otzaria/models/books.dart';
 import 'package:otzaria/search/in_book_search_settings.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/search/search_query_builder.dart';
 import 'package:otzaria/search/view/search_dialog.dart';
 import 'package:otzaria/tabs/models/searching_tab.dart';
+import 'package:otzaria/widgets/dialogs/dialog_teardown.dart';
 
 /// יוצר טאב זמני לעריכת הגדרות החיפוש בספר.
 /// האתחול הישיר מונע חיפוש לפני שההגדרות הוחלו.
@@ -54,9 +56,11 @@ SearchingTab createInBookSearchDialogTab({
 
 /// פותח חיפוש מתקדם בתוך ספר עם [settings] ומחזיר את ההגדרות שאושרו, או
 /// null בביטול. הדיאלוג מציג את המדיניות שנבחרה, לא את זו שהותאמה לשאילתה.
+/// חיפוש חכם ב-[book] פותח כרטיסיית תוצאות ומחזיר null.
 Future<SearchDialogResult?> showInBookAdvancedSearchDialog(
   BuildContext context, {
   required String? bookTitle,
+  Book? book,
   required String query,
   required InBookSearchSettings settings,
 }) async {
@@ -71,12 +75,13 @@ Future<SearchDialogResult?> showInBookAdvancedSearchDialog(
     optionsForEveryWord: settings.optionsForEveryWord,
   );
 
-  final result = await showDialog<SearchDialogResult>(
+  final result = await showDialogUntilTornDown<SearchDialogResult>(
     context: context,
     builder: (_) => SearchDialog(
       existingTab: tab,
       bookTitle: bookTitle,
       returnResultOnSubmit: true,
+      semanticBook: book,
     ),
   );
 

@@ -2,8 +2,12 @@ import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria/core/messages/common_messages.dart';
 import 'package:otzaria/widgets/feedback/otzaria_error_state.dart';
 import 'package:flutter/material.dart';
+import 'package:otzaria/history/utils/history_location_resolver.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:otzaria/search/search_query_builder.dart';
+import 'package:otzaria/search_feedback/semantic_search_strings.dart';
+import 'package:otzaria/search/utils/scope_tree.dart';
+import 'package:otzaria/search/view/search_history_menu.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:otzaria/bookmarks/models/bookmark.dart';
 import 'package:otzaria/theme/theme_exports.dart';
@@ -11,6 +15,8 @@ import 'package:otzaria/widgets/dialogs/app_dialog_frame.dart';
 import 'package:otzaria/history/bloc/history_bloc.dart';
 import 'package:otzaria/history/bloc/history_event.dart';
 import 'package:otzaria/history/bloc/history_state.dart';
+import 'package:otzaria/library/bloc/library_bloc.dart';
+import 'package:otzaria/library/models/library.dart';
 import 'package:otzaria/models/books.dart';
 import 'package:otzaria/bookmarks/utils/bookmark_from_tab.dart';
 import 'package:otzaria/bookmarks/utils/bookmark_location.dart';
@@ -24,8 +30,8 @@ import 'package:otzaria/tabs/bloc/tabs_bloc.dart';
 import 'package:otzaria/search/bloc/search_event.dart';
 import 'package:otzaria/tabs/bloc/tabs_event.dart';
 import 'package:otzaria/tabs/models/searching_tab.dart';
+import 'package:otzaria/tabs/models/semantic_search_tab.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
-import 'package:otzaria_search_engine/otzaria_search_engine.dart';
 import 'package:otzaria/widgets/dialogs/app_dialogs.dart';
 import 'package:otzaria/widgets/lists/items_list_view.dart';
 import 'package:otzaria/utils/ui/book_format_icon.dart';
@@ -63,39 +69,6 @@ String? _searchSettingsLabel(Map<String, dynamic>? config) {
   return label.isEmpty ? null : label;
 }
 
-/// כותרת עשירה לפריט חיפוש: מבנה השאילתה בגופן רגיל, ואפשרויות המילה
-/// מובחנות (גופן קטן, גוון הנושא). null כשאין אפשרויות — אז הכותרת הרגילה
-/// (ref) מספיקה ואין צורך לפצל מחדש את השאילתה במנוע.
-InlineSpan? _searchTitleSpan(BuildContext context, Bookmark item) {
-  final options = item.searchOptions;
-  if (!item.isSearch ||
-      options == null ||
-      !options.values.any((map) => map.values.any((enabled) => enabled))) {
-    return null;
-  }
-  final segments = buildSearchTitleSegments(
-    query: item.book.title,
-    effectiveOptions: options,
-    alternativeWords: item.alternativeWords ?? const {},
-    spacingValues: item.spacingValues ?? const {},
-    negativeText: item.negativeSearchText ?? '',
-  );
-  final optionStyle = TextStyle(
-    fontSize: 13,
-    fontWeight: FontWeight.normal,
-    color: Theme.of(context).colorScheme.primary,
-  );
-  return TextSpan(
-    children: [
-      for (final segment in segments)
-        TextSpan(
-          text: segment.text,
-          style: segment.isOption ? optionStyle : null,
-        ),
-    ],
-  );
-}
-
 class HistoryDialog extends StatelessWidget {
   const HistoryDialog({super.key});
 
@@ -115,7 +88,10 @@ class HistoryDialog extends StatelessWidget {
 }
 
 class HistoryView extends StatefulWidget {
-  const HistoryView({super.key});
+  const HistoryView({super.key, this.createLocationResolver});
+
+  @visibleForTesting
+  final HistoryLocationResolver Function()? createLocationResolver;
 
   @override
   State<HistoryView> createState() => _HistoryViewState();
@@ -125,8 +101,23 @@ class _HistoryViewState extends State<HistoryView> {
   static const _searchDisplayCapacity = 24;
   var _searchDisplayKeys = Expando<Object>();
   final _searchDisplays = <Object, ({String? subtitle, String? tooltip})>{};
+  Library? _library;
+  Library? _scopeTreeRequestedFor;
   String? _selectedWorkspace;
   final FocusNode _searchFocusNode = FocusNode();
+  late final HistoryLocationResolver _locations;
+
+  @override
+  void initState() {
+    super.initState();
+    _locations =
+        widget.createLocationResolver?.call() ?? HistoryLocationResolver();
+    _locations.addListener(_locationsChanged);
+  }
+
+  void _locationsChanged() {
+    if (mounted) setState(() {});
+  }
 
   /// קאש למפתחות הקיבוץ — נמנע מחישוב run-length encoding בכל קריאה ל-build
   /// כשרשימת ההיסטוריה לא משתנה.
@@ -135,6 +126,7 @@ class _HistoryViewState extends State<HistoryView> {
 
   @override
   void dispose() {
+    _locations.dispose();
     _searchFocusNode.dispose();
     super.dispose();
   }
@@ -227,6 +219,14 @@ class _HistoryViewState extends State<HistoryView> {
 
   @override
   Widget build(BuildContext context) {
+    final library = context.select<LibraryBloc?, Library?>(
+      (bloc) => bloc?.state.library,
+    );
+    if (!identical(library, _library)) {
+      _library = library;
+      _scopeTreeRequestedFor = null;
+      _locations.invalidate();
+    }
     return BlocBuilder<HistoryBloc, HistoryState>(
       builder: (context, state) {
         // רשימות ומפות בתוך Bookmark ניתנות לשינוי גם בלי להחליף את הרשומה.
@@ -245,6 +245,7 @@ class _HistoryViewState extends State<HistoryView> {
           );
         }
 
+        _locations.prepare(state.history);
         final workspaceNames = _workspaceNames(state.history);
         final effectiveSelectedWorkspace = _effectiveSelectedWorkspace(
           workspaceNames,
@@ -262,7 +263,7 @@ class _HistoryViewState extends State<HistoryView> {
                 child: Align(
                   alignment: AlignmentDirectional.centerEnd,
                   child: Wrap(
-                    spacing: 6,
+                    spacing: AppTokens.spaceSM,
                     children: workspaceNames.map((name) {
                       final selected = effectiveSelectedWorkspace == name;
                       return FilterChip(
@@ -294,45 +295,51 @@ class _HistoryViewState extends State<HistoryView> {
                 searchAliasesBuilder: bookmarkSearchAliases,
                 searchTitleBuilder: bookmarkSearchTitle,
                 searchKeyBuilder: (item) {
-                  final parts = [item.ref as String];
-                  final ws = item.workspaceName as String?;
-                  if (ws != null) parts.add(ws);
-                  return parts.join(' ');
+                  final bookmark = item as Bookmark;
+                  final reference = _locations.referenceFor(bookmark);
+                  return [
+                    bookmark.ref,
+                    if (reference != bookmark.ref) reference,
+                    ?bookmark.semanticSearch?.options.query,
+                    ?bookmark.workspaceName,
+                  ].join(' ');
                 },
                 onItemTap: (ctx, item, originalIndex) {
                   if (item.isSearch) {
                     final tabsBloc = ctx.read<TabsBloc>();
-                    final searchMode = item.searchMode ?? SearchMode.advanced;
+                    final semantic = (item as Bookmark).semanticSearch;
+                    if (semantic != null) {
+                      tabsBloc.add(
+                        AddTab(
+                          SemanticSearchTab(
+                            options: semantic.options,
+                            lockedBookFacet: semantic.lockedBookFacet,
+                            runOnFirstShow: true,
+                          ),
+                        ),
+                      );
+                      ctx.read<NavigationBloc>().add(
+                        const NavigateToScreen(Screen.search),
+                      );
+                      if (Navigator.of(ctx).canPop()) Navigator.of(ctx).pop();
+                      return;
+                    }
                     final scopeFacets =
                         (item.searchScopeFacets != null &&
                             item.searchScopeFacets!.isNotEmpty)
                         ? List<String>.from(item.searchScopeFacets!)
                         : const ['/'];
-                    // ה-configuration המלא משוחזר מהמפה השמורה; פריטים ישנים
-                    // (ללא מפה) נופלים לשדות הבודדים. ה-facets תמיד מגיעים
-                    // מהשדות הייעודיים כאן, לא מהמפה.
-                    final savedConfig = item.searchConfiguration;
-                    final baseConfig = savedConfig != null
-                        ? SearchConfiguration.fromMap(savedConfig)
-                        : SearchConfiguration(
-                            searchMode: searchMode,
-                            distance:
-                                item.distance ??
-                                (searchMode == SearchMode.fuzzy
-                                    ? kMaxFuzzyDistance
-                                    : 0),
-                            proximityScope:
-                                item.proximityScope ?? SearchScope.wordDistance,
-                          );
                     // ה-configuration מוזרקת בבנייה ולא דרך events אחרי AddTab,
                     // אחרת snapshot השמירה מצלם advanced והמצב אובד בהפעלה הבאה.
                     final searchTab = SearchingTab(
                       'חיפוש',
                       null,
-                      initialConfiguration: baseConfig.copyWith(
-                        currentFacets: item.searchFilterFacets ?? scopeFacets,
-                        searchScopeFacets: scopeFacets,
-                      ),
+                      initialConfiguration: item.restoredSearchConfiguration
+                          .copyWith(
+                            currentFacets:
+                                item.searchFilterFacets ?? scopeFacets,
+                            searchScopeFacets: scopeFacets,
+                          ),
                     );
 
                     // Restore search query and options
@@ -428,12 +435,15 @@ class _HistoryViewState extends State<HistoryView> {
                     ? item.ref as String
                     : item.book.title as String,
                 titleSpanBuilder: (item) =>
-                    _searchTitleSpan(context, item as Bookmark),
+                    searchTitleSpan(context, item as Bookmark),
                 subtitleBuilder: (item) {
                   if (item.isSearch as bool) {
                     return _searchDisplay(item as Bookmark).subtitle;
                   }
-                  return bookmarkLocationSubtitle(item);
+                  return bookmarkLocationSubtitle(
+                    item,
+                    reference: _locations.referenceFor(item),
+                  );
                 },
                 subtitleTooltipBuilder: (item) {
                   if (!(item.isSearch as bool)) return null;
@@ -457,10 +467,19 @@ class _HistoryViewState extends State<HistoryView> {
     }
 
     final segments = <String>[];
+    final semantic = item.semanticSearch?.options;
+    if (semantic != null) {
+      segments.add(
+        semantic.includeLexical
+            ? kSemanticSourceBothLabel
+            : kSemanticSourceSemanticLabel,
+      );
+      if (semantic.groupIdenticalText) segments.add('איחוד טקסטים זהים');
+    }
     final settings = _searchSettingsLabel(item.searchConfiguration);
     if (settings != null) segments.add('הגדרות: $settings');
     final filter = item.searchFilterFacets;
-    final facets = filter ?? item.searchScopeFacets;
+    final facets = semantic?.facets ?? filter ?? item.searchScopeFacets;
     String? tooltip;
     if (filter != null && filter.isEmpty) {
       segments.add('ללא ספרים מסומנים');
@@ -488,11 +507,30 @@ class _HistoryViewState extends State<HistoryView> {
     return display;
   }
 
-  static List<String> _facetDisplayNames(List<String> facets) {
+  /// שמות היקף החיפוש להצגה. מפתח ספר ('id:5') נפתר לכותרת מעץ ההיקף; אם
+  /// העץ טרם נבנה, הוא נבנה במנות והרשימה מתרעננת כשהוא מוכן.
+  List<String> _facetDisplayNames(List<String> facets) {
+    final library = _library;
+    final tree = library == null ? null : ScopeTree.cachedFor(library);
     return facets.map((facet) {
-      final segments = facet.split('/').where((segment) => segment.isNotEmpty);
-      return segments.isNotEmpty ? segments.last : facet;
+      final name = ScopeTree.facetDisplayName(
+        facet,
+        tree: tree,
+        allowLegacyFallback: false,
+      );
+      if (name != null) return name;
+      if (!facet.split('/').any((segment) => segment.isNotEmpty)) return facet;
+      if (tree == null && library != null) _requestScopeTree(library);
+      return 'ספר';
     }).toList();
+  }
+
+  void _requestScopeTree(Library library) {
+    if (identical(_scopeTreeRequestedFor, library)) return;
+    _scopeTreeRequestedFor = library;
+    ScopeTree.fromLibraryAsync(library).then((_) {
+      if (mounted && identical(library, _library)) setState(() {});
+    });
   }
 
   /// קיבוץ לפי ריצות רציפות של אותו שולחן עבודה (run-length encoding).

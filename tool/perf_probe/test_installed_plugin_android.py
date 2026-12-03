@@ -21,6 +21,9 @@ import unittest
 from unittest.mock import patch
 
 from tool.perf_probe import run_installed_plugin_android as probe
+from tool.perf_probe.test_installed_pdf_android import (
+    APK_PATH, MODULE_PATH, apk_bytes, apk_evidence, host_maps, pdf_maps, pdf_report,
+)
 
 
 CAMPAIGN = "campaign-" + "a" * 32
@@ -30,6 +33,11 @@ BOOTSTRAP = {"protocol": 1, "campaignId": CAMPAIGN, "runId": "123-456", "pid": 1
 DOCUMENT = {"pluginId": "controlled", "instanceId": "same-instance", "controllerObjectId": 7,
             "nativeViewId": "9", "documentToken": "same-document"}
 LAUNCHER = "com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher"
+from tool.ci.test_flutter_sdk_identity import copy_sdk_inputs, measured_sdk_fixture
+
+SDK = measured_sdk_fixture()
+
+
 COMMIT = "c" * 40
 NATIVE_TEST_PIN = "f" * 40
 
@@ -56,6 +64,13 @@ class NativePinContractTests(unittest.TestCase):
         write_native_pin_files(self.root)
 
     def test_matching_manifest_and_all_eight_lock_entries(self):
+        self.assertEqual(probe.read_native_pin(self.root), NATIVE_TEST_PIN)
+
+    def test_accepts_quoted_lock_references(self):
+        lock = self.root / "pubspec.lock"
+        lock.write_text(lock.read_text().replace(
+            f"ref: {NATIVE_TEST_PIN}\n", f'ref: "{NATIVE_TEST_PIN}"\n'))
+        self.assertIn(f'resolved-ref: "{NATIVE_TEST_PIN}"', lock.read_text())
         self.assertEqual(probe.read_native_pin(self.root), NATIVE_TEST_PIN)
 
     def test_rejects_mismatched_or_missing_explicit_manifest_reference(self):
@@ -121,6 +136,7 @@ def report_fixture(evidence):
     return {"schemaVersion": 1, "status": "passed", "platform": "android", "buildMode": "debug",
             "pid": 123, "runId": "123-456", "commit": COMMIT, "physicalDeviceAcceptance": False,
             "policyRestored": True, "frameworkPassed": True, "testFailures": [], "errors": [], "contractErrors": [],
+            "pdfRuntime": pdf_report(),
             "pinnedStore": {"commit": probe.STORE_COMMIT},
             "androidControl": {**{key: BOOTSTRAP[key] for key in probe.IDENTITY_KEYS}, "physicalProfileRelease": "notRun"},
             "platformMatrix": {os_name: {"status": "passed" if os_name == "android" else "notRun"}
@@ -282,14 +298,26 @@ class ProtocolTests(unittest.TestCase):
 class ReportTests(unittest.TestCase):
     def setUp(self):
         self.evidence = {"home": {"fixture": "home"}, "hostQuiet": {"fixture": "quiet"}, "resume": {"fixture": "resume"}}
+        self.evidence["pdfRuntime"] = host_maps()
         self.report = report_fixture(self.evidence)
 
     def validate(self, report=None, **overrides):
         raw = json.dumps(self.report if report is None else report).encode()
-        return probe.verify_report(raw, {**completion(raw), **overrides}, BOOTSTRAP, self.evidence, COMMIT)
+        return probe.verify_report(raw, {**completion(raw), **overrides}, BOOTSTRAP, self.evidence, COMMIT,
+                                   apk=apk_evidence())
 
     def test_complete_controlled_report_is_accepted(self):
         self.assertEqual(self.validate()["status"], "passed")
+
+    def test_android_pdf_runtime_cannot_be_missing_or_skipped(self):
+        for pdf in (None, {}, {"status": "notRun"}, {"status": "unsupported"}):
+            report = copy.deepcopy(self.report)
+            if pdf is None:
+                report.pop("pdfRuntime", None)
+            else:
+                report["pdfRuntime"] = pdf
+            with self.subTest(pdf=pdf), self.assertRaisesRegex(ValueError, "PDF runtime"):
+                self.validate(report)
 
     def test_desktop_visibility_requires_explicit_unsupported_with_a_reason(self):
         for name in ("minimize", "hide"):
@@ -374,6 +402,7 @@ class RunnerTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="android-installed-host-test-")
         self.addCleanup(self.temporary.cleanup)
         self.directory = Path(self.temporary.name)
+        (self.directory / "pdf-maps.txt").write_text(pdf_maps())
         self.fake_adb = self.directory / "adb"
         self.fake_adb.write_text(f"#!{sys.executable}\n" + textwrap.dedent('''
             import json
@@ -399,6 +428,8 @@ class RunnerTests(unittest.TestCase):
                     print(state.get('resolvedHome', home))
             elif args == ['shell', '-T', 'run-as', package, 'cat', '/proc/123/stat']:
                 print('123 (probe) S ' + ' '.join(['0'] * 18 + ['1000'] + ['0'] * 10))
+            elif args == ['shell', '-T', 'run-as', package, 'cat', '/proc/123/maps']:
+                print((root / 'pdf-maps.txt').read_text())
             elif args == ['shell', 'dumpsys', 'activity', 'activities']:
                 target = 'ActivityRecord{' + state['token'] + ' u0 ' + component + ' t42}'
                 launcher = 'ActivityRecord{def u0 ' + state.get('actualHome', home) + ' t1}'
@@ -441,12 +472,14 @@ class RunnerTests(unittest.TestCase):
         self.runner.campaign = CAMPAIGN
         self.runner.launcher = LAUNCHER
         self.runner.result["sourceCommit"] = COMMIT
+        self.runner.result["apk"] = apk_evidence()
         self.runner.original = self.runner.wait_native(foreground=True)
 
     def test_build_verifies_and_installs_the_direct_flavor_output(self):
         root = self.directory / "source"
         (root / ".dart_tool").mkdir(parents=True)
         write_native_pin_files(root)
+        copy_sdk_inputs(root)
         (root / ".dart_tool/package_config.json").write_text(json.dumps({"packages": [
             {"name": name, "rootUri": (root / "native" / name).as_uri()} for name in probe.PACKAGES
         ]}))
@@ -457,36 +490,43 @@ class RunnerTests(unittest.TestCase):
         apk.parent.mkdir(parents=True)
         stale = apk.with_name("app-debug.apk")
         stale.write_bytes(b"stale unflavored APK")
-        payload = b"new direct installed-probe APK"
+        payload = apk_bytes()
         badging = (f"package: name='{probe.PACKAGE}'\n"
                    f"launchable-activity: name='{probe.ACTIVITY}'\napplication-debuggable\n").encode()
         device = {("get-state",): "device", ("shell", "getprop", "ro.kernel.qemu"): "1",
                   ("shell", "am", "get-current-user"): "0",
-                  ("shell", "getprop", "ro.product.cpu.abi"): "x86_64"}
+                  ("shell", "getprop", "ro.product.cpu.abi"): "x86_64",
+                  ("shell", "pm", "path", "--user", "0", probe.PACKAGE): "package:" + APK_PATH,
+                  ("shell", "readlink", "-f", MODULE_PATH): MODULE_PATH,
+                  ("shell", "sha256sum", APK_PATH): hashlib.sha256(payload).hexdigest() + "  " + APK_PATH,
+                  ("shell", "sha256sum", MODULE_PATH): apk_evidence()["pdfium"]["sha256"] + "  " + MODULE_PATH}
         calls = []
 
         def command(argv, **kwargs):
             calls.append(argv)
             out = b""
             if argv == [flutter, "--version", "--machine"]:
-                out = json.dumps({"frameworkVersion": "3.47.7", "frameworkRevision": COMMIT}).encode()
+                out = json.dumps(SDK).encode()
             elif argv[:3] == [flutter, "build", "apk"]:
                 self.assertIn("--flavor", argv)
                 self.assertEqual(argv[argv.index("--flavor") + 1], "direct")
                 self.assertEqual(kwargs["env"]["ORG_GRADLE_PROJECT_otzariaInstalledProbe"], "true")
                 self.assertNotIn("ORG_GRADLE_PROJECT_otzariaStartupProbe", kwargs["env"])
+                self.assertIs(kwargs["build_stderr_tail"], True)
                 apk.write_bytes(payload)
             elif argv == ["git", "rev-parse", "HEAD"]:
                 out = COMMIT.encode()
             elif argv == ["git", "rev-parse", "HEAD^{tree}"]:
                 out = b"d" * 40
             elif argv[:2] == ["git", "-C"] and argv[3:] == ["rev-parse", "HEAD"]:
-                out = (COMMIT if argv[2] == str(sdk) else NATIVE_TEST_PIN).encode()
+                out = (SDK["frameworkRevision"] if argv[2] == str(sdk) else NATIVE_TEST_PIN).encode()
             elif argv[:3] == ["aapt2", "dump", "badging"]:
                 self.assertEqual(argv[3], str(apk))
                 self.assertEqual(apk.read_bytes(), payload)
                 out = badging
             elif argv == [flutter, "pub", "get", "--enforce-lockfile"]:
+                pass
+            elif argv == ["git", "ls-files", "--error-unmatch", "--", *probe.SDK_INPUTS]:
                 pass
             elif argv[:1] == ["git"] and argv[-3:] == ["status", "--porcelain", "--untracked-files=no"]:
                 pass
@@ -507,13 +547,113 @@ class RunnerTests(unittest.TestCase):
             self.runner.build()
 
         self.assertIn(["aapt2", "dump", "badging", str(apk)], calls)
+        self.assertEqual(self.runner.result["sdkInputs"], probe.input_hashes(root))
+        defines = json.loads((self.runner.output / "defines.json").read_text())
+        self.assertEqual(defines["INSTALLED_PROBE_FLUTTER_VERSION"], SDK["frameworkVersion"])
         self.assertEqual(self.runner.result["apk"], {
             "package": probe.PACKAGE, "activity": probe.ACTIVITY, "debuggable": True,
             "sha256": hashlib.sha256(payload).hexdigest(), "bytes": len(payload),
+            "pdfium": apk_evidence()["pdfium"],
+            "installed": {**apk_evidence()["installed"], "apkSha256": hashlib.sha256(payload).hexdigest()},
         })
         self.assertEqual(stale.read_bytes(), b"stale unflavored APK")
         install.assert_called_once_with(apk)
 
+    def test_failed_apk_build_emits_only_bounded_stderr_tail_and_keeps_full_receipt(self):
+        payload = b"discarded prefix\n" + b"x" * probe.BUILD_STDERR_TAIL_LIMIT + b"\ninvalid:\xff\nGradle failed\n"
+        program = f"import sys; sys.stderr.buffer.write({payload!r}); sys.exit(23)"
+        diagnostics = io.StringIO()
+        with redirect_stderr(diagnostics), self.assertRaisesRegex(RuntimeError, r"failed \(23\)") as caught:
+            self.runner.command([sys.executable, "-c", program], capture=False, build_stderr_tail=True)
+        record = self.runner.commands[-1]
+        self.assertEqual(record["exitCode"], 23)
+        self.assertIn(record["stderr"], str(caught.exception))
+        self.assertEqual((self.runner.output / record["stderr"]).read_bytes(), payload)
+        diagnostic = json.loads(diagnostics.getvalue())
+        self.assertEqual(diagnostic, {
+            "type": "installedPluginApkBuildStderr", "command": record["number"],
+            "stderr": record["stderr"], "truncated": True,
+            "tail": payload[-probe.BUILD_STDERR_TAIL_LIMIT:].decode("utf-8", errors="replace"),
+        })
+        self.assertNotIn("discarded prefix", diagnostics.getvalue())
+        receipt = json.loads((self.runner.output / "commands.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(receipt["exitCode"], 23)
+        self.assertEqual(receipt["stderr"], record["stderr"])
+
+    def test_apk_build_retries_only_a_final_gradle_rate_limit(self):
+        limited = (b"FAILURE: Build failed with an exception.\nReceived status code 429 from server: Too Many Requests\n"
+                   b"[!] " + probe.GRADLE_NETWORK_ERROR + b".\n")
+        other = b"FAILURE: Build failed with an exception.\nCompilation error\n"
+        earlier_limit = limited + b"FAILURE: Build failed with an exception.\nCompilation error\n"
+        counter = self.directory / "attempts"
+
+        def build(*outputs):
+            counter.write_text("0")
+            program = ("import pathlib, sys\n"
+                       f"counter = pathlib.Path({str(counter)!r}); attempt = int(counter.read_text())\n"
+                       "counter.write_text(str(attempt + 1))\n"
+                       f"outputs = {list(outputs)!r}\n"
+                       "if attempt < len(outputs): sys.stderr.buffer.write(outputs[attempt]); sys.exit(1)\n")
+            return [sys.executable, "-c", program]
+
+        for outputs, attempts, error in (([limited], 2, None), ([limited, limited, limited], 3, RuntimeError),
+                                         ([other], 1, RuntimeError), ([earlier_limit], 1, RuntimeError)):
+            with self.subTest(outputs=outputs), patch.object(probe.time, "sleep") as sleep, \
+                    redirect_stderr(io.StringIO()):
+                argv = build(*outputs)
+                if error is None:
+                    self.assertEqual(self.runner.build_apk(argv, None).returncode, 0)
+                else:
+                    with self.assertRaisesRegex(error, r"failed \(1\)"):
+                        self.runner.build_apk(argv, None)
+                self.assertEqual(counter.read_text(), str(attempts))
+                # Popen.wait also sleeps through the shared time module; keep only the retry backoff.
+                self.assertEqual([call.args for call in sleep.call_args_list if call.args[0] >= 60],
+                                 [(60 * attempt,) for attempt in range(1, min(attempts, 3))])
+
+    def test_successful_build_and_other_failed_commands_do_not_emit_diagnostics(self):
+        for exit_code, enabled in ((0, True), (23, False)):
+            with self.subTest(exit_code=exit_code, enabled=enabled):
+                program = f'import sys; print("retained stderr", file=sys.stderr); sys.exit({exit_code})'
+                diagnostics = io.StringIO()
+                with redirect_stderr(diagnostics):
+                    if exit_code:
+                        with self.assertRaisesRegex(RuntimeError, r"failed \(23\)"):
+                            self.runner.command([sys.executable, "-c", program])
+                    else:
+                        result = self.runner.command([sys.executable, "-c", program], build_stderr_tail=enabled)
+                        self.assertEqual(result.returncode, 0)
+                self.assertEqual(diagnostics.getvalue(), "")
+                record = self.runner.commands[-1]
+                self.assertEqual((self.runner.output / record["stderr"]).read_text(), "retained stderr\n")
+
+    def test_failed_build_diagnostic_read_error_preserves_the_command_error(self):
+        original_open = Path.open
+
+        def open_file(path, mode="r", *args, **kwargs):
+            if mode == "rb" and path.suffix == ".stderr":
+                raise OSError("controlled diagnostic read failure")
+            return original_open(path, mode, *args, **kwargs)
+
+        diagnostics = io.StringIO()
+        with patch.object(Path, "open", open_file), redirect_stderr(diagnostics), \
+                self.assertRaisesRegex(RuntimeError, r"failed \(23\)"):
+            self.runner.command([sys.executable, "-c", "import sys; sys.exit(23)"], build_stderr_tail=True)
+        self.assertEqual(diagnostics.getvalue(), "")
+        record = self.runner.commands[-1]
+        self.assertEqual(record["exitCode"], 23)
+        self.assertIn("controlled diagnostic read failure", record["stderrDiagnosticError"])
+
+    def test_failed_build_diagnostic_write_error_preserves_the_command_error(self):
+        class BrokenStderr(io.StringIO):
+            def write(self, value):
+                raise OSError("controlled diagnostic write failure")
+
+        with redirect_stderr(BrokenStderr()), self.assertRaisesRegex(RuntimeError, r"failed \(23\)"):
+            self.runner.command([sys.executable, "-c", "import sys; sys.exit(23)"], build_stderr_tail=True)
+        record = self.runner.commands[-1]
+        self.assertEqual(record["exitCode"], 23)
+        self.assertIn("controlled diagnostic write failure", record["stderrDiagnosticError"])
 
     def event_stream(self, *, close_error=False, changed_after_receipt=False):
         runner, directory = self.runner, self.directory
@@ -588,6 +728,37 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue((self.runner.output / "installed-plugin-report.json").exists())
         self.assertTrue((self.runner.output / "preliminary-installed-plugin-report.json").exists())
         self.assertTrue(self.runner.result["completionReceipt"]["controlClosed"])
+        self.assertTrue(self.runner.result["pdfRuntimeVerified"])
+        self.assertTrue((self.runner.output / "bundle-runtime-host-maps.txt").exists())
+        self.assertIn(MODULE_PATH, self.runner.evidence["pdfRuntime"]["executableModulePaths"])
+
+    def test_report_cannot_complete_when_native_process_lacks_app_pdfium(self):
+        (self.directory / "pdf-maps.txt").write_text(pdf_maps(["/system/lib64/libpdfium.so"]))
+        replies = self.replies()
+        with self.assertRaisesRegex(ValueError, "executable mapping"):
+            self.runner.serve(self.event_stream())
+        self.assertNotEqual(self.runner.result["status"], "passed")
+        self.assertEqual(replies[-1]["action"], "complete")
+        self.assertFalse(replies[-1]["ok"])
+
+    def test_process_reuse_during_pdf_maps_capture_fails(self):
+        original = self.runner.original["process"]
+        with patch.object(self.runner, "read_process", side_effect=[original, {**original, "startTicks": 2000}]), \
+                self.assertRaisesRegex(ValueError, "process changed"):
+            self.runner.capture_pdf_maps()
+        self.assertNotIn("pdfRuntime", self.runner.evidence)
+
+    def test_installed_pdfium_mismatch_fails_before_launch(self):
+        replies = {
+            ("shell", "pm", "path", "--user", "0", probe.PACKAGE): "package:" + APK_PATH,
+            ("shell", "readlink", "-f", MODULE_PATH): MODULE_PATH,
+            ("shell", "sha256sum", APK_PATH): "a" * 64 + "  " + APK_PATH,
+            ("shell", "sha256sum", MODULE_PATH): "b" * 64 + "  " + MODULE_PATH,
+        }
+        with patch.object(self.runner, "text", side_effect=lambda *args: replies[args]), \
+                self.assertRaisesRegex(ValueError, "bytes differ"):
+            self.runner.verify_pdf_installation()
+        self.assertNotEqual(self.runner.result["status"], "passed")
 
     def test_complete_ack_does_not_hide_a_later_device_close_failure(self):
         replies = self.replies()

@@ -14,8 +14,6 @@ import 'package:otzaria/theme/theme_exports.dart';
 import 'package:otzaria/widgets/widgets_exports.dart';
 import 'package:otzaria/settings/widgets/settings_tab_scroll_view.dart';
 
-enum _SidebarMode { pinned, openOnBook, closed }
-
 enum _ThemeMode { light, system, dark }
 
 /// טאב הגדרות עיצוב
@@ -80,6 +78,14 @@ class DesignSettingsTab extends StatelessWidget {
       ],
     ),
     SettingsSearchEntry(
+      id: 'design.display.open_books_in_new_tab',
+      title: 'פתיחת ספרים בכרטיסייה חדשה',
+      subtitle: 'שמירת מקומות נפרדים באותו ספר',
+      tab: SettingsTab.design,
+      cardId: 'design.display',
+      keywords: ['כרטיסיות', 'לשוניות', 'עותק', 'שכפול', 'מקומות', 'ספר'],
+    ),
+    SettingsSearchEntry(
       id: 'design.display.reading_tabs_placement',
       title: 'מיקום הכרטיסיות',
       subtitle: 'כרטיסיות העיון ברצועה שלמעלה או בעמודה אנכית בצד',
@@ -96,12 +102,36 @@ class DesignSettingsTab extends StatelessWidget {
       ],
     ),
     SettingsSearchEntry(
+      id: 'design.display.fullscreen_auto_hide_toolbar',
+      title: 'הסתרת סרגל הכלים במסך מלא',
+      subtitle: 'במסך מלא הסרגל יוצג רק כשהעכבר בראש המסך',
+      tab: SettingsTab.design,
+      cardId: 'design.display',
+      keywords: [
+        'מסך מלא',
+        'ריכוז',
+        'F9',
+        'סרגל',
+        'הסתרה',
+        'מופעל',
+        'לא מופעל',
+      ],
+    ),
+    SettingsSearchEntry(
       id: 'design.pdf.book_view',
-      title: 'תצוגת ספר בPDF',
+      title: 'תצוגת ספר ב-PDF',
       subtitle: 'פתיחת ספרי PDF בתצוגת ספר או רגילה',
       tab: SettingsTab.design,
       cardId: 'design.pdf',
-      keywords: ['pdf', 'תצוגה', 'תצוגת ספר', 'רגילה', 'מופעל', 'לא מופעל'],
+      keywords: [
+        'pdf',
+        'תצוגה',
+        'תצוגת ספר',
+        'תצוגת ספר בPDF',
+        'רגילה',
+        'מופעל',
+        'לא מופעל',
+      ],
     ),
     SettingsSearchEntry(
       id: 'design.pdf.talmud_bavli_format',
@@ -125,18 +155,17 @@ class DesignSettingsTab extends StatelessWidget {
     ),
     SettingsSearchEntry(
       id: 'design.layout.sidebar_mode',
-      title: 'חלונית ניווט בין כותרות',
-      subtitle: 'הצגה / אוטומטי / הסתרה של חלונית הניווט',
+      title: 'פתיחת חלונית הניווט בפתיחת ספר',
+      subtitle: 'חלונית הניווט בין כותרות',
       tab: SettingsTab.design,
       cardId: 'design.layout',
       keywords: [
         'סייד-בר',
         'תפריט',
+        'ניווט',
+        'כותרות',
         'הצגה',
-        'אוטומטי',
         'הסתרה',
-        'קבוע',
-        'גלילה',
       ],
     ),
     SettingsSearchEntry(
@@ -289,7 +318,7 @@ class DesignSettingsTab extends StatelessWidget {
                 ),
 
                 // "צפיפות ממשק" גם בטלפון: שם היא מצומצמת כברירת מחדל, והבחירה
-                // ב"רגיל" נשמרת (DD-15). "מיקום הכרטיסיות" רק במחשב.
+                // ב"רגיל" נשמרת (DD-15). "מיקום הכרטיסיות" והסתרת הסרגל רק במחשב.
                 SettingsCard(
                   cardId: 'design.display',
                   title: context.settingsText('תצוגה'),
@@ -337,6 +366,22 @@ class DesignSettingsTab extends StatelessWidget {
                         );
                       },
                     ),
+                    SettingsSwitchTile(
+                      icon: FluentIcons.document_copy_24_regular,
+                      title: context.settingsText(
+                        'פתיחת ספרים בכרטיסייה חדשה',
+                      ),
+                      subtitle: context.settingsText(
+                        state.openBooksInNewTab
+                            ? 'פתיחה מהספרייה, מאיתור, מחיפוש או '
+                                  'מקישור תיצור עותק חדש של הספר'
+                            : 'פתיחת ספר עשויה לחזור לכרטיסייה קיימת של אותו ספר',
+                      ),
+                      value: state.openBooksInNewTab,
+                      onChanged: (value) => context.read<SettingsBloc>().add(
+                        UpdateOpenBooksInNewTab(value),
+                      ),
+                    ),
                     if (!DeviceChrome.isMobile)
                       SettingsSegmentedTile<String>(
                         rtlIcon: FluentIcons.panel_left_24_regular,
@@ -364,6 +409,24 @@ class DesignSettingsTab extends StatelessWidget {
                           );
                         },
                       ),
+                    if (!DeviceChrome.isMobile)
+                      SettingsSwitchTile(
+                        icon: FluentIcons.full_screen_maximize_24_regular,
+                        title: context.settingsText(
+                          'הסתרת סרגל הכלים במסך מלא',
+                        ),
+                        subtitle: context.settingsText(
+                          state.fullscreenAutoHideToolbar
+                              ? 'הסרגל יוצג כשהעכבר בראש המסך'
+                              : 'הסרגל יוצג תמיד',
+                        ),
+                        value: state.fullscreenAutoHideToolbar,
+                        onChanged: (value) {
+                          context.read<SettingsBloc>().add(
+                            UpdateFullscreenAutoHideToolbar(value),
+                          );
+                        },
+                      ),
                   ],
                 ),
 
@@ -373,7 +436,7 @@ class DesignSettingsTab extends StatelessWidget {
                   children: [
                     SettingsSwitchTile(
                       icon: OtzariaIcons.otzaria_icon_2_page_24_regular,
-                      title: context.settingsText('תצוגת ספר בPDF'),
+                      title: context.settingsText('תצוגת ספר ב-PDF'),
                       subtitle: context.settingsText(
                         state.enablePerBookSettings
                             ? state.pdfBookViewByDefault
@@ -430,60 +493,21 @@ class DesignSettingsTab extends StatelessWidget {
                   cardId: 'design.layout',
                   title: context.settingsText('חלוניות עזר'),
                   children: [
-                    SettingsSegmentedTile<_SidebarMode>(
-                      title: context.settingsText('חלונית ניווט בין כותרות'),
+                    SettingsSwitchTile(
                       rtlIcon: FluentIcons.panel_left_24_regular,
-                      options: [
-                        SegmentOption(
-                          value: _SidebarMode.pinned,
-                          label: context.settingsText('הצגה'),
-                          subtitle: context.settingsText(
-                            'החלונית פתוחה ונעוצה תמיד',
-                          ),
-                        ),
-                        SegmentOption(
-                          value: _SidebarMode.openOnBook,
-                          label: context.settingsText('אוטומטי'),
-                          subtitle: context.settingsText(
-                            'החלונית נפתחת נעוצה עם הספר, ואפשר לבטל את הנעיצה או לסגור אותה',
-                          ),
-                        ),
-                        SegmentOption(
-                          value: _SidebarMode.closed,
-                          label: context.settingsText('הסתרה'),
-                          subtitle: context.settingsText(
-                            'החלונית לא תוצג אוטומטית עם פתיחת הספר',
-                          ),
-                        ),
-                      ],
-                      currentValue: state.pinSidebar
-                          ? _SidebarMode.pinned
-                          : state.defaultSidebarOpen
-                          ? _SidebarMode.openOnBook
-                          : _SidebarMode.closed,
-                      onChanged: (mode) {
-                        if (mode == _SidebarMode.pinned) {
-                          context.read<SettingsBloc>().add(
-                            UpdatePinSidebar(true),
-                          );
-                          context.read<SettingsBloc>().add(
-                            const UpdateDefaultSidebarOpen(true),
-                          );
-                        } else if (mode == _SidebarMode.openOnBook) {
-                          context.read<SettingsBloc>().add(
-                            UpdatePinSidebar(false),
-                          );
-                          context.read<SettingsBloc>().add(
-                            const UpdateDefaultSidebarOpen(true),
-                          );
-                        } else {
-                          context.read<SettingsBloc>().add(
-                            UpdatePinSidebar(false),
-                          );
-                          context.read<SettingsBloc>().add(
-                            const UpdateDefaultSidebarOpen(false),
-                          );
-                        }
+                      title: context.settingsText(
+                        'פתיחת חלונית הניווט בפתיחת ספר',
+                      ),
+                      subtitle: context.settingsText(
+                        state.defaultSidebarOpen
+                            ? 'חלונית הניווט תיפתח לצד הטקסט עם פתיחת הספר'
+                            : 'חלונית הניווט לא תיפתח אוטומטית עם פתיחת הספר',
+                      ),
+                      value: state.defaultSidebarOpen,
+                      onChanged: (value) {
+                        context.read<SettingsBloc>().add(
+                          UpdateDefaultSidebarOpen(value),
+                        );
                       },
                     ),
                     SettingsSwitchTile(

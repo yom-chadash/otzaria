@@ -1,17 +1,20 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/foundation.dart' hide Category;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:positioned_sliver_list/positioned_sliver_list.dart'
+    show SuperListView;
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:otzaria/widgets/text/otzaria_search_field.dart';
+import 'package:otzaria/data/cache/acronyms_cache.dart';
 import 'package:otzaria/data/data_providers/sqlite_data_provider.dart';
-import 'package:otzaria/data/data_providers/user_books_database_holder.dart';
+import 'package:otzaria/indexing/utils/book_facet_metadata_cache.dart';
 import 'package:otzaria/library/bloc/library_bloc.dart';
 import 'package:otzaria/library/bloc/library_state.dart';
 import 'package:otzaria/library/models/library.dart';
@@ -23,8 +26,12 @@ import 'package:otzaria/search/utils/find_match_utils.dart';
 import 'package:otzaria/search/utils/foundational_book_classifier.dart';
 import 'package:otzaria/search/utils/scope_tree.dart';
 import 'package:otzaria/services/commentary_service.dart';
+import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:otzaria/settings/l10n/settings_l10n_exports.dart';
+import 'package:otzaria/core/messages/library_messages.dart';
+import 'package:otzaria/core/ui_snack.dart';
 import 'package:otzaria/theme/app_surfaces.dart';
+import 'package:otzaria/theme/app_density.dart';
 import 'package:otzaria/theme/app_tokens.dart';
 import 'package:otzaria/widgets/controls/app_icon_button.dart';
 import 'package:otzaria/widgets/dialogs/input_dialog.dart';
@@ -42,8 +49,10 @@ class SearchScopeMenuButton extends StatefulWidget {
   final Set<String> selected;
   final ValueChanged<Set<String>> onChanged;
 
-  /// מציג רק ספרים מהספרייה הרשמית (בחיפוש החכם — רק להם יש וקטורים).
+  /// בחיפוש החכם: רק ספרים עם וקטורים ([coveredFilePaths]), ועד שהם ידועים
+  /// רק ספרים מהספרייה הרשמית.
   final bool officialBooksOnly;
+  final Set<String>? coveredFilePaths;
 
   /// מסתיר ספרים אישיים כשאינם באינדקס ("בלי ספרים אישיים").
   final bool excludeUserBooks;
@@ -53,6 +62,7 @@ class SearchScopeMenuButton extends StatefulWidget {
     required this.selected,
     required this.onChanged,
     this.officialBooksOnly = false,
+    this.coveredFilePaths,
     this.excludeUserBooks = false,
   });
 
@@ -80,7 +90,10 @@ class _SearchScopeMenuButtonState extends State<SearchScopeMenuButton> {
   int _baseBookGeneration = 0;
 
   ScopeTree _visibleTree(ScopeTree tree) => widget.officialBooksOnly
-      ? tree.officialOnly()
+      ? switch (widget.coveredFilePaths) {
+          final covered? => tree.coveredOnly(covered),
+          null => tree.officialOnly(),
+        }
       : widget.excludeUserBooks
       ? tree.withoutUserBooks()
       : tree;
@@ -165,6 +178,21 @@ class _SearchScopeMenuButtonState extends State<SearchScopeMenuButton> {
   }
 
   @override
+  void didUpdateWidget(covariant SearchScopeMenuButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.officialBooksOnly == widget.officialBooksOnly &&
+        identical(oldWidget.coveredFilePaths, widget.coveredFilePaths) &&
+        oldWidget.excludeUserBooks == widget.excludeUserBooks) {
+      return;
+    }
+    final library = _library;
+    final fullTree = library == null ? null : ScopeTree.cachedFor(library);
+    _treeCache = fullTree == null ? null : _visibleTree(fullTree);
+    _baseBookGeneration++;
+    _baseBookNodesCache = null;
+  }
+
+  @override
   void dispose() {
     _fieldFocus.removeListener(_onFocusChanged);
     _fieldFocus.dispose();
@@ -179,7 +207,16 @@ class _SearchScopeMenuButtonState extends State<SearchScopeMenuButton> {
     // בלחיצה מחוץ לתפריט או ב-Escape.
     if (_fieldFocus.hasFocus && _library != null && !_portal.isShowing) {
       _portal.show();
+      unawaited(_refreshAliases());
     }
+  }
+
+  Future<void> _refreshAliases() async {
+    if (!Settings.isInitialized) return;
+    final cache = AcronymsCache.instance;
+    final revision = cache.revision;
+    await Future.wait([cache.warmUp(), cache.warmUpAttached()]);
+    if (mounted && revision != cache.revision) setState(() {});
   }
 
   void _close() {
@@ -217,26 +254,36 @@ class _SearchScopeMenuButtonState extends State<SearchScopeMenuButton> {
   }
 
   Future<void> _deleteSavedScope(String name) async {
+    final before = SearchScopePreferences.loadSavedScopes();
+    final index = before.indexWhere((scope) => scope.name == name);
+    if (index < 0) return;
+    final deleted = before[index];
     final next = await SearchScopePreferences.removeSavedScope(name);
-    if (mounted) setState(() => _savedScopes = next);
+    if (!mounted) return;
+    setState(() => _savedScopes = next);
+    UiSnack.showWithAction(
+      message: LibraryMessages.savedScopeDeleted(name),
+      actionLabel: context.settingsText('בטל'),
+      onAction: () async {
+        final restored = SearchScopePreferences.loadSavedScopes().toList();
+        // שמירה חדשה באותו שם קודמת לביטול המחיקה הישנה.
+        if (!restored.any((scope) => scope.name == name)) {
+          restored.insert(index.clamp(0, restored.length), deleted);
+          await SearchScopePreferences.saveSavedScopes(restored);
+        }
+        if (mounted) setState(() => _savedScopes = restored);
+      },
+    );
   }
 
   Future<void> _loadBaseBookIds() async {
-    final repo = SqliteDataProvider.instance.repository;
-    final ids = repo == null ? <int>{} : await repo.loadBaseBookIds();
-    var userIds = <int>{};
-    final userRepo = UserBooksDatabaseHolder.instance.repositoryIfInitialized;
-    if (userRepo != null) {
-      try {
-        userIds = await userRepo.loadBaseBookIds();
-      } catch (_) {
-        userIds = <int>{};
-      }
-    }
+    // מהמטמון שנקרא ב-isolate: סריקת טבלת book על חיבור ה-UI חוסמת בדיסק איטי.
+    final cache = BookFacetMetadataCache.instance;
+    await cache.warmUp();
     if (mounted) {
       setState(() {
-        _baseBookIds = ids;
-        _baseUserBookIds = userIds;
+        _baseBookIds = cache.baseBookIds;
+        _baseUserBookIds = cache.baseUserBookIds;
         _baseBookGeneration++;
         _baseBookNodesCache = null;
       });
@@ -389,7 +436,7 @@ class _SearchScopeMenuButtonState extends State<SearchScopeMenuButton> {
     return Padding(
       padding: const EdgeInsets.only(top: 6),
       child: Wrap(
-        spacing: 6,
+        spacing: AppTokens.spaceSM,
         runSpacing: 4,
         children: [
           for (final f in filters)
@@ -417,18 +464,7 @@ class _SearchScopeMenuButtonState extends State<SearchScopeMenuButton> {
     final library = _library;
     final tree =
         _treeCache ?? (library == null ? null : ScopeTree.cachedFor(library));
-    final node = tree?.nodesByFacet[facet];
-    if (node != null) return node.title;
-
-    // מפתח ספר מהצורה 'כותרת|קטגוריה|...' נושא את הכותרת לפני ה-'|'; מפתח
-    // מזהה ('id:5') אינו שם, ואז אין מה להציג בלי העץ.
-    final pipe = facet.indexOf('|');
-    final head = pipe < 0 ? facet : facet.substring(0, pipe);
-    final segment = head.split('/').last;
-    if (segment.isEmpty || RegExp(r'^(id|uid|ext):').hasMatch(segment)) {
-      return null;
-    }
-    return segment;
+    return ScopeTree.facetDisplayName(facet, tree: tree);
   }
 
   /// הסינונים הפעילים ל-chips. בחירת קטגוריות/ספרים ספציפיים
@@ -622,6 +658,7 @@ class _MenuItem {
   final bool isHeader;
 
   bool get isDrill => onDrill != null;
+  bool get isEnabled => onTap != null || onToggle != null || onDrill != null;
 
   const _MenuItem({
     required this.label,
@@ -689,10 +726,13 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
   static const int _minSearchQueryLength = 2;
   static const int _authorSuggestionsLimit = 15;
   static const double _rowHeight = 44;
+  static const int _saveRowIndex = -2;
 
   final ScrollController _scrollController = ScrollController();
 
   late Set<String> _selection;
+  Set<String>? _cachedCategoryPart;
+  Set<String>? _cachedCategoryAncestors;
   _View _view = _View.root;
   final List<ScopeNode> _stack = [];
   int _highlight = 0;
@@ -712,7 +752,12 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
       event.kind != PointerDeviceKind.trackpad;
 
   // חיצים, סימון ותוצאות המחברים בונים את התפריט מחדש עם אותה שאילתה.
-  ({ScopeTree tree, String query, List<ScopeSearchResultItem> results})?
+  ({
+    ScopeTree tree,
+    String query,
+    int aliasRevision,
+    List<ScopeSearchResultItem> results,
+  })?
   _treeSearch;
 
   List<String> _authorResults = const [];
@@ -738,10 +783,22 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
       _stack.clear();
       _highlight = 0;
     }
+    final tree = widget.tree;
+    if (tree != null && !identical(oldWidget.tree, tree)) {
+      for (var i = 0; i < _stack.length; i++) {
+        final node = tree.nodesByFacet[_stack[i].facet];
+        if (node == null) {
+          _stack.removeRange(i, _stack.length);
+          _highlight = 0;
+          break;
+        }
+        _stack[i] = node;
+      }
+    }
     final incoming = widget.selected;
     if (incoming.length != _selection.length ||
         !incoming.containsAll(_selection)) {
-      _selection = Set<String>.from(incoming);
+      _replaceSelection(Set<String>.from(incoming));
     }
     if (_hasActiveSearch) {
       widget.onRequireTree();
@@ -772,8 +829,19 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
       normalizeFindQuery(widget.searchController.text);
   bool get _hasActiveSearch => _normalizedQuery.length >= _minSearchQueryLength;
 
-  Set<String> get _categoryPart =>
-      FacetHelper.categoryFacetsOf(_selection).toSet();
+  Set<String> get _categoryPart => _cachedCategoryPart ??= _selection
+      .where((facet) => !FacetHelper.isDimensionFacet(facet))
+      .toSet();
+
+  Set<String> get _categoryAncestors => _cachedCategoryAncestors ??=
+      ScopeTree.ancestorsOfSelectedFacets(_categoryPart);
+
+  void _replaceSelection(Set<String> next) {
+    _selection = next;
+    _cachedCategoryPart = null;
+    _cachedCategoryAncestors = null;
+  }
+
   Set<String> get _dimensionPart =>
       FacetHelper.dimensionFacetsOf(_selection).toSet();
 
@@ -805,7 +873,7 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
   }
 
   void _apply(Set<String> next) {
-    setState(() => _selection = next);
+    setState(() => _replaceSelection(next));
     widget.onChanged(Set<String>.from(next));
     widget.onKeepFocus();
   }
@@ -817,9 +885,10 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
   void _toggleCategoryFacet(String facet, bool select) {
     final tree = widget.tree;
     if (tree == null) return;
+    final categoryPart = Set<String>.of(_categoryPart);
     final nextCategory = select
-        ? tree.selectFacet(facet, _categoryPart)
-        : tree.deselectFacet(facet, _categoryPart);
+        ? tree.selectFacet(facet, categoryPart)
+        : tree.deselectFacet(facet, categoryPart);
     _setCategorySelection(nextCategory);
   }
 
@@ -892,12 +961,12 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
 
   List<int> _selectableIndices(List<_MenuItem> items) => [
     for (var i = 0; i < items.length; i++)
-      if (!items[i].isHeader) i,
+      if (items[i].isEnabled) i,
+    if (_canSaveCurrent) _saveRowIndex,
   ];
 
   void moveHighlight(int delta) {
-    final items = _currentItems();
-    final selectable = _selectableIndices(items);
+    final selectable = _selectableIndices(_currentContentItems());
     if (selectable.isEmpty) return;
     final pos = selectable.indexOf(_highlight);
     final nextPos = (pos < 0 ? 0 : pos + delta).clamp(0, selectable.length - 1);
@@ -905,10 +974,17 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
     _scrollToHighlight();
   }
 
+  _MenuItem? _highlightedItem() {
+    if (_highlight == _saveRowIndex) return _saveItem();
+    final items = _currentContentItems();
+    return _highlight >= 0 && _highlight < items.length
+        ? items[_highlight]
+        : null;
+  }
+
   void activateHighlight() {
-    final items = _currentItems();
-    if (_highlight < 0 || _highlight >= items.length) return;
-    final item = items[_highlight];
+    final item = _highlightedItem();
+    if (item == null) return;
     if (item.isDrill) {
       item.onDrill!();
     } else if (item.check == null && item.onTap != null) {
@@ -919,28 +995,52 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
   }
 
   void toggleHighlight() {
-    final items = _currentItems();
-    if (_highlight < 0 || _highlight >= items.length) return;
-    final item = items[_highlight];
-    item.onToggle?.call(!(item.check ?? false));
+    final item = _highlightedItem();
+    if (item == null) return;
+    if (_highlight == _saveRowIndex) {
+      item.onTap?.call();
+    } else {
+      item.onToggle?.call(!(item.check ?? false));
+    }
   }
 
   void _scrollToHighlight() {
-    if (!_scrollController.hasClients) return;
+    if (!_scrollController.hasClients || _highlight == _saveRowIndex) {
+      return;
+    }
     final target = _highlight * _rowHeight;
     final min = _scrollController.position.minScrollExtent;
     final max = _scrollController.position.maxScrollExtent;
     AppMotion.scrollPosition(
       _scrollController.position,
       (target - _rowHeight).clamp(min, max),
-      const Duration(milliseconds: 120),
+      AppTokens.animFast,
       curve: Curves.easeOut,
     );
   }
 
   // ── בניית הפריטים לפי המצב ────────────────────────────────────────────────
 
-  List<_MenuItem> _currentItems() {
+  bool get _canSaveCurrent {
+    final categories = _categoryPart;
+    return _selection.length > categories.length ||
+        (categories.isNotEmpty && !categories.contains('/'));
+  }
+
+  _MenuItem _saveItem() {
+    final canSave = _canSaveCurrent;
+    return _MenuItem(
+      label: context.settingsText('שמור את הבחירה הנוכחית…'),
+      subtitle: canSave
+          ? ''
+          : context.settingsText('בחרו ספרים או מסנן כדי לשמור קבוצה בשם'),
+      icon: FluentIcons.save_24_regular,
+      check: null,
+      onTap: canSave ? widget.onSaveCurrent : null,
+    );
+  }
+
+  List<_MenuItem> _currentContentItems() {
     if (_hasActiveSearch) {
       return widget.tree == null ? const [] : _searchItems();
     }
@@ -974,7 +1074,11 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
       label: node.title,
       icon: FluentIcons.folder_24_regular,
       // סימון תיקיה בוחר את התיקיה כולה; לחיצה על השורה נכנסת פנימה (מעבר מסך).
-      check: tree.categoryCheckState(node.facet, _categoryPart),
+      check: tree.categoryCheckState(
+        node.facet,
+        _categoryPart,
+        selectedAncestors: _categoryAncestors,
+      ),
       onToggle: (v) => _toggleCategoryFacet(node.facet, v),
       onDrill: () => _drillInto(node),
     );
@@ -1037,9 +1141,7 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
   List<_MenuItem> _rootItems() {
     final categoryPart = _categoryPart;
     // "נקה הכל" מוצג רק כשיש צמצום כלשהו (קטגוריה או ממד).
-    final isEverything =
-        (categoryPart.isEmpty || categoryPart.contains('/')) &&
-        _dimensionPart.isEmpty;
+    final isEverything = !_canSaveCurrent;
     // התיבה משקפת את חלק הקטגוריות בלבד, בעקביות עם התיקיות שבמסך הפנימי:
     // סט ריק = לא מסומן (אף שחיפוש בלי שום סינון עדיין רץ על הכול).
     final hasAllCategories = categoryPart.contains('/');
@@ -1078,31 +1180,27 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
           check: _selection.contains(FacetHelper.buildEraFacet(era)),
           onToggle: (v) => _toggleDimension(FacetHelper.buildEraFacet(era), v),
         ),
-      if (widget.savedScopes.isNotEmpty || !isEverything)
+      if (widget.savedScopes.isNotEmpty)
         _MenuItem.header(context.settingsText('היקפים שמורים')),
       for (final scope in widget.savedScopes)
         _savedScopeItem(scope, canUpdate: !isEverything),
-      if (!isEverything)
-        _MenuItem(
-          label: context.settingsText('שמור את הבחירה הנוכחית…'),
-          icon: FluentIcons.save_24_regular,
-          check: null,
-          onTap: widget.onSaveCurrent,
-        ),
     ];
   }
 
   List<_MenuItem> _searchItems() {
     final tree = widget.tree!;
     final query = _normalizedQuery;
+    final aliasRevision = AcronymsCache.instance.revision;
     final categoryPart = _categoryPart;
     var search = _treeSearch;
     if (search == null ||
         !identical(search.tree, tree) ||
-        search.query != query) {
+        search.query != query ||
+        search.aliasRevision != aliasRevision) {
       search = _treeSearch = (
         tree: tree,
         query: query,
+        aliasRevision: aliasRevision,
         results: tree.search(query),
       );
     }
@@ -1160,7 +1258,7 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
 
   @override
   Widget build(BuildContext context) {
-    final items = _currentItems();
+    final items = _currentContentItems();
     final waitingForTree =
         (_hasActiveSearch || _view != _View.root) && widget.tree == null;
     final waitingForBaseBooks =
@@ -1186,7 +1284,7 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
                 ? const Center(child: CircularProgressIndicator())
                 : items.isEmpty
                 ? _buildEmpty(context)
-                : ListView.builder(
+                : SuperListView.builder(
                     controller: _scrollController,
                     shrinkWrap: true,
                     padding: const EdgeInsets.symmetric(vertical: 4),
@@ -1195,6 +1293,8 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
                         _buildRow(context, items[index], index),
                   ),
           ),
+          const Divider(height: 1),
+          _buildRow(context, _saveItem(), _saveRowIndex, isFooter: true),
         ],
       ),
     );
@@ -1295,15 +1395,22 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
     );
   }
 
-  Widget _buildRow(BuildContext context, _MenuItem item, int index) {
+  Widget _buildRow(
+    BuildContext context,
+    _MenuItem item,
+    int index, {
+    bool isFooter = false,
+  }) {
     if (item.isHeader) return _buildSectionHeader(context, item.label);
     final colorScheme = Theme.of(context).colorScheme;
-    final highlighted = index == _highlight;
+    final highlighted = item.isEnabled && index == _highlight;
     final isFolder =
         item.icon == FluentIcons.folder_24_regular ||
         item.icon == FluentIcons.library_24_regular ||
         item.icon == OtzariaIcons.book_star_24_regular;
-    final iconColor = isFolder
+    final iconColor = !item.isEnabled
+        ? Theme.of(context).disabledColor
+        : isFolder
         ? colorScheme.primary
         : colorScheme.onSurfaceVariant;
 
@@ -1319,9 +1426,9 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
 
     // במגע אין hover — "רק" מוצג תמיד; בעכבר הוא נחשף בריחוף או בניווט מקלדת.
 
-    return InkWell(
+    final row = InkWell(
       canRequestFocus: false,
-      onTap: onRowTap,
+      onTap: item.isEnabled ? onRowTap : null,
       onHover: (hovering) {
         if (hovering) {
           _hoveredRow.value = index;
@@ -1330,7 +1437,11 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
         }
       },
       child: Container(
-        constraints: const BoxConstraints(minHeight: _rowHeight),
+        constraints: BoxConstraints(
+          minHeight: isFooter
+              ? math.max(_rowHeight, AppDensity.minTapTarget(context))
+              : _rowHeight,
+        ),
         decoration: highlighted
             ? BoxDecoration(color: AppSurfaces.focusedRow(colorScheme))
             : null,
@@ -1375,12 +1486,20 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
                 children: [
                   Text(
                     item.label,
-                    style: TextStyle(
-                      fontSize: 14,
-                      color: colorScheme.onSurface,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    style: isFooter
+                        ? Theme.of(context).textTheme.bodyMedium?.copyWith(
+                            color: item.isEnabled
+                                ? colorScheme.onSurface
+                                : Theme.of(context).disabledColor,
+                          )
+                        : TextStyle(
+                            fontSize: 14,
+                            color: colorScheme.onSurface,
+                          ),
+                    maxLines: isFooter ? null : 1,
+                    overflow: isFooter
+                        ? TextOverflow.clip
+                        : TextOverflow.ellipsis,
                   ),
                   if (item.subtitle.isNotEmpty)
                     Text(
@@ -1388,8 +1507,10 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
                       style: Theme.of(context).textTheme.labelSmall?.copyWith(
                         color: colorScheme.onSurfaceVariant,
                       ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                      maxLines: isFooter ? null : 1,
+                      overflow: isFooter
+                          ? TextOverflow.clip
+                          : TextOverflow.ellipsis,
                     ),
                 ],
               ),
@@ -1451,5 +1572,8 @@ class _ScopeMenuPanelState extends State<_ScopeMenuPanel> {
         ),
       ),
     );
+    return isFooter
+        ? Semantics(button: true, enabled: item.isEnabled, child: row)
+        : row;
   }
 }

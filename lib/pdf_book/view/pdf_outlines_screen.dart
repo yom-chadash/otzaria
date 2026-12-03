@@ -1,6 +1,7 @@
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:otzaria/widgets/feedback/otzaria_empty_state.dart';
 import 'package:flutter/material.dart';
+import 'package:otzaria/pdf_book/utils/pdf_outline_page_lookup.dart';
 import 'package:otzaria/widgets/lists/nav_tree_tile.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:pdfrx/pdfrx.dart';
@@ -43,15 +44,106 @@ List<PdfOutlineSearchEntry> filterPdfOutline(
 ) {
   final normalizedQuery = normalizeFindText(rawQuery);
   if (normalizedQuery.isEmpty) return entries;
-  return entries
-      .where(
-        (e) => findNormalizedTextMatches(
-          normalizedQuery: normalizedQuery,
-          normalizedPrimaryText: e.normalizedTitle,
-        ),
-      )
-      .toList();
+  // הנרמול מוחק "." ו-":", ולכן "ב." היה תואם כל כותרת עם האות ב ו"קיא:"
+  // היה שווה ל"קיא.". שאילתה שמסתיימת בסימן עמוד מחפשת את הדף כמילה שלמה.
+  final amud = _amudMark(rawQuery);
+  final dafStart = normalizedQuery.lastIndexOf(' ') + 1;
+  final daf = amud == null ? null : normalizedQuery.substring(dafStart);
+  final exact = <PdfOutlineSearchEntry>[];
+  final exactUnmarked = <PdfOutlineSearchEntry>[];
+  final prefix = <PdfOutlineSearchEntry>[];
+  final prefixUnmarked = <PdfOutlineSearchEntry>[];
+  final contains = <PdfOutlineSearchEntry>[];
+  final containsUnmarked = <PdfOutlineSearchEntry>[];
+  for (final entry in entries) {
+    final title = entry.normalizedTitle;
+    final firstMatch = title.indexOf(normalizedQuery);
+    final rank = title == normalizedQuery
+        ? 0
+        : firstMatch == 0
+        ? 1
+        : firstMatch > 0
+        ? 2
+        : -1;
+    if (rank < 0) continue;
+    final dafMatch = daf == null
+        ? (matches: true, marked: false)
+        : _titleDafMatch(
+            entry.node.title,
+            title,
+            normalizedQuery,
+            firstMatch,
+            daf,
+            dafStart,
+            amud!,
+          );
+    if (!dafMatch.matches) continue;
+    final prefersMarked = amud != null && dafMatch.marked;
+    switch (rank) {
+      case 0:
+        (prefersMarked ? exact : exactUnmarked).add(entry);
+      case 1:
+        (prefersMarked ? prefix : prefixUnmarked).add(entry);
+      default:
+        (prefersMarked ? contains : containsUnmarked).add(entry);
+    }
+  }
+  // מדויק, תחילית ואז הכלה. סימן עמוד תואם קודם באותה דרגה.
+  return [
+    ...exact,
+    ...exactUnmarked,
+    ...prefix,
+    ...prefixUnmarked,
+    ...contains,
+    ...containsUnmarked,
+  ];
 }
+
+String? _amudMark(String text) {
+  final trimmed = text.trimRight();
+  if (trimmed.endsWith('.')) return '.';
+  if (trimmed.endsWith(':')) return ':';
+  return null;
+}
+
+/// האם יש בכותרת מילה שהיא הדף [daf], בלי סימן עמוד או עם הסימן [amud].
+({bool matches, bool marked}) _titleDafMatch(
+  String rawTitle,
+  String normalizedTitle,
+  String normalizedQuery,
+  int firstMatch,
+  String daf,
+  int dafStart,
+  String amud,
+) {
+  final matches = <int>{};
+  for (var start = firstMatch; start >= 0;) {
+    matches.add(start + dafStart);
+    start = normalizedTitle.indexOf(normalizedQuery, start + 1);
+  }
+  var normalizedOffset = 0;
+  var hasWord = false;
+  var unmarked = false;
+  for (final word in rawTitle.split(_whitespace)) {
+    final normalizedWord = normalizeFindText(word);
+    if (normalizedWord.isEmpty) continue;
+    if (hasWord) normalizedOffset++;
+    hasWord = true;
+    final dafOffset = normalizedWord.length - daf.length;
+    if (normalizedWord.endsWith(daf) &&
+        (dafOffset == 0 || normalizedWord[dafOffset - 1] == ' ') &&
+        matches.contains(normalizedOffset + dafOffset)) {
+      final mark = _amudMark(word.replaceFirst(_closingPunctuation, ''));
+      if (mark == amud) return (matches: true, marked: true);
+      if (mark == null) unmarked = true;
+    }
+    normalizedOffset += normalizedWord.length;
+  }
+  return (matches: unmarked, marked: false);
+}
+
+final RegExp _whitespace = RegExp(r'\s+');
+final RegExp _closingPunctuation = RegExp(r'''[)\]}"'׳״”’»›]+$''');
 
 class OutlineView extends StatefulWidget {
   const OutlineView({
@@ -80,20 +172,6 @@ class OutlineView extends StatefulWidget {
   State<OutlineView> createState() => _OutlineViewState();
 }
 
-/// הסעיף העמוק ביותר שמתחיל בעמוד [page] או לפניו. סעיף בלי יעד מדולג, ולא עוצר
-/// את הסריקה של אחיו.
-@visibleForTesting
-PdfOutlineNode? pdfOutlineActiveNode(List<PdfOutlineNode> nodes, int page) {
-  PdfOutlineNode? bestMatch;
-  for (final node in nodes) {
-    final nodePage = node.dest?.pageNumber;
-    if (nodePage == null) continue;
-    if (nodePage > page) break;
-    bestMatch = pdfOutlineActiveNode(node.children, page) ?? node;
-  }
-  return bestMatch;
-}
-
 class _OutlineViewState extends State<OutlineView>
     with AutomaticKeepAliveClientMixin {
   static const _headerKey = ValueKey('pdf-outline-header');
@@ -112,6 +190,7 @@ class _OutlineViewState extends State<OutlineView>
   );
   bool _isManuallyScrolling = false;
   int? _lastScrolledPage;
+  PdfOutlinePageLookup? _pageLookup;
 
   /// הסעיף שהעמוד הנוכחי נמצא בו — גם כשהעמוד אינו תחילת סעיף.
   PdfOutlineNode? _activeNode;
@@ -153,8 +232,9 @@ class _OutlineViewState extends State<OutlineView>
       oldWidget.controller.removeListener(_onControllerChanged);
       widget.controller.addListener(_onControllerChanged);
     }
-    if (!identical(oldWidget.outline, widget.outline) ||
-        (!oldWidget.isPaneOpen && widget.isPaneOpen)) {
+    final outlineChanged = !identical(oldWidget.outline, widget.outline);
+    if (outlineChanged) _pageLookup = null;
+    if (outlineChanged || (!oldWidget.isPaneOpen && widget.isPaneOpen)) {
       _lastScrolledPage = null;
       SchedulerBinding.instance.addPostFrameCallback((_) {
         if (mounted) _scrollToActiveItem();
@@ -188,46 +268,17 @@ class _OutlineViewState extends State<OutlineView>
     _selected[node]?.value = true;
   }
 
-  void _ensureParentsOpen(
-    List<PdfOutlineNode> nodes,
-    PdfOutlineNode targetNode,
-  ) {
-    final path = _findPath(nodes, targetNode);
-    if (path.isEmpty) return;
+  void _ensureParentsOpen(List<PdfOutlineNode> path) {
+    bool needsExpansion(PdfOutlineNode node) =>
+        node.children.isNotEmpty && _expanded[node] != true;
 
-    // רמת הצומת היעד היא מספר אבותיו בנתיב.
-    final targetLevel = path.length - 1;
-
-    // אם הצומת ברמה 2 ומעלה (שזה רמה 3 ומעלה בספירה רגילה), פתח את כל ההורים
-    if (targetLevel >= 2) {
-      for (final node in path) {
-        if (node.children.isNotEmpty && _expanded[node] != true) {
-          setState(() {
-            _expanded[node] = true;
-            _expandedRevision++;
-          });
-        }
+    if (path.length < 3 || !path.any(needsExpansion)) return;
+    setState(() {
+      for (final node in path.where(needsExpansion)) {
+        _expanded[node] = true;
       }
-    }
-  }
-
-  // רץ בכל מעבר עמוד על כל העץ: בלי איטרטור ובלי רשימה לכל צומת.
-  List<PdfOutlineNode> _findPath(
-    List<PdfOutlineNode> nodes,
-    PdfOutlineNode targetNode,
-  ) {
-    for (var i = 0; i < nodes.length; i++) {
-      final node = nodes[i];
-      if (node == targetNode) {
-        return [node];
-      }
-
-      final subPath = _findPath(node.children, targetNode);
-      if (subPath.isNotEmpty) {
-        return [node, ...subPath];
-      }
-    }
-    return const [];
+      _expandedRevision++;
+    });
   }
 
   void _scrollToActiveItem() {
@@ -237,9 +288,10 @@ class _OutlineViewState extends State<OutlineView>
     if (currentPage == _lastScrolledPage) return;
 
     final outline = widget.outline;
-    final activeNode = outline != null && currentPage != null
-        ? pdfOutlineActiveNode(outline, currentPage)
-        : null;
+    final path = outline != null && currentPage != null
+        ? (_pageLookup ??= PdfOutlinePageLookup(outline)).pathAt(currentPage)
+        : const <PdfOutlineNode>[];
+    final activeNode = path.firstOrNull;
 
     // בגלילה ידנית רק ההדגשה מתעדכנת; הגלילה האוטומטית תחכה לסיומה.
     if (_isManuallyScrolling) {
@@ -247,11 +299,9 @@ class _OutlineViewState extends State<OutlineView>
       return;
     }
 
-    // מסומן מיד — אחרת כל עדכון של הקונטרולר חוזר על סריקת העץ וה-setState.
+    // עדכוני קונטרולר נוספים באותו עמוד אינם מפעילים גלילה חוזרת.
     _lastScrolledPage = currentPage;
-    if (activeNode != null && outline != null) {
-      _ensureParentsOpen(outline, activeNode);
-    }
+    _ensureParentsOpen(path);
     _setActiveNode(activeNode);
     // בלי setState ייתכן שאין פריים מתוזמן, והגלילה שלמטה הייתה ממתינה לו.
     SchedulerBinding.instance.ensureVisualUpdate();

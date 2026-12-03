@@ -3,6 +3,7 @@ import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/data/data_providers/file_system_data_provider.dart';
 import 'package:otzaria/models/books.dart';
+import 'package:otzaria/utils/text/text_highlight_range.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/text_book/bloc/text_book_bloc.dart';
 import 'package:otzaria/text_book/bloc/text_book_event.dart';
@@ -25,6 +26,12 @@ void main() {
 
   late TextBookBloc bloc;
   late TextBook book;
+  const range = TextHighlightRange(
+    startLine: 0,
+    endLine: 1,
+    startOffset: 2,
+    endOffset: 4,
+  );
 
   setUpAll(() async {
     await Settings.init(cacheProvider: MemoryCacheProvider());
@@ -44,6 +51,7 @@ void main() {
 
   TextBookLoaded seed({
     required String searchText,
+    Object? searchTextSource,
     SearchMode searchMode = SearchMode.exact,
   }) => TextBookLoaded(
     book: book,
@@ -59,10 +67,11 @@ void main() {
     tableOfContents: const [],
     removeNikud: false,
     visibleIndices: const [0],
-    pinLeftPane: false,
     searchText: searchText,
+    searchTextSource: searchTextSource,
     searchMode: searchMode,
     highlightText: 'ויאמר',
+    highlightRange: range,
     permanentHighlightLine: 1,
     // שורות שהמנוע החזיר, והדגשה ממוקדת מקישור עומק — שניהם נמחקו קודם
     // בכל `UpdateSearchText`, גם כשהבקשה לא השתנתה כלל.
@@ -70,6 +79,9 @@ void main() {
     pinpointHighlightText: 'אור',
     pinpointHighlightIndex: 4,
   );
+
+  // זהות חלונית החיפוש: אירוע בלי זהות נחשב חיפוש חיצוני חדש.
+  final paneSource = Object();
 
   InBookSearchTemplate template() => InBookSearchTemplate(
     wordDefaults: const {'קידומות דקדוקיות': true},
@@ -97,9 +109,17 @@ void main() {
   blocTest<TextBookBloc, TextBookState>(
     'snapshot שווה לפי ערך אינו פולט state נוסף',
     build: () => bloc,
-    seed: () => seed(searchText: 'ממון').copyWith(searchTemplate: template()),
-    act: (bloc) =>
-        bloc.add(UpdateSearchText('ממון', searchTemplate: template())),
+    seed: () => seed(
+      searchText: 'ממון',
+      searchTextSource: paneSource,
+    ).copyWith(searchTemplate: template()),
+    act: (bloc) => bloc.add(
+      UpdateSearchText(
+        'ממון',
+        textSource: paneSource,
+        searchTemplate: template(),
+      ),
+    ),
     expect: () => const <TextBookState>[],
   );
 
@@ -143,18 +163,20 @@ void main() {
   );
 
   blocTest<TextBookBloc, TextBookState>(
-    'סנכרון עם אותה שאילתה — אין פליטת state כלל, וההדגשה נשמרת',
+    'סנכרון עם אותה שאילתה — רק זהות החלונית משתנה, וההדגשה נשמרת',
     build: () => bloc,
     seed: () => seed(searchText: 'בראשית'),
     // בדיוק מה שחלונית החיפוש שולחת ב-initState שלה.
-    act: (bloc) => bloc.add(const UpdateSearchText('בראשית')),
-    // ה-state שנוצר זהה לקודם, ולכן Bloc אינו פולט אותו כלל — ההוכחה
-    // החזקה ביותר שסנכרון אינו משנה דבר. בלי ההגנה, ניקוי ההדגשה היה
-    // יוצר state שונה ונפלט כאן.
-    expect: () => const <TextBookState>[],
+    act: (bloc) => bloc.add(UpdateSearchText('בראשית', textSource: paneSource)),
+    // ה-state שנפלט שווה לקודם בכל שדה מלבד זהות החלונית. בלי ההגנה,
+    // ניקוי ההדגשה היה יוצר state שונה גם בשדות האחרים.
+    expect: () => [
+      seed(searchText: 'בראשית', searchTextSource: paneSource),
+    ],
     verify: (bloc) {
       final state = bloc.state as TextBookLoaded;
       expect(state.highlightText, 'ויאמר');
+      expect(state.highlightRange, range);
       expect(state.permanentHighlightLine, 1);
       expect(state.isHighlightYellowBackground(1), isTrue);
       // ⚠️ הליבה של הבאג: שורות התוצאה של המנוע וההדגשה הממוקדת נמחקו
@@ -180,6 +202,7 @@ void main() {
     expect: () => [
       isA<TextBookLoaded>()
           .having((s) => s.searchMode, 'searchMode', SearchMode.fuzzy)
+          .having((s) => s.highlightRange, 'טווח ההדגשה', isNull)
           .having((s) => s.searchResultLines, 'שורות התוצאה', isNull)
           .having((s) => s.pinpointHighlightText, 'ההדגשה הממוקדת', isNull),
     ],
@@ -211,6 +234,7 @@ void main() {
     expect: () => [
       isA<TextBookLoaded>()
           .having((s) => s.highlightText, 'highlightText', isEmpty)
+          .having((s) => s.highlightRange, 'טווח ההדגשה', isNull)
           .having(
             (s) => s.permanentHighlightLine,
             'permanentHighlightLine',
@@ -236,6 +260,7 @@ void main() {
       isA<TextBookLoaded>()
           .having((s) => s.searchText, 'searchText', isEmpty)
           .having((s) => s.highlightText, 'highlightText', isEmpty)
+          .having((s) => s.highlightRange, 'טווח ההדגשה', isNull)
           .having(
             (s) => s.permanentHighlightLine,
             'permanentHighlightLine',

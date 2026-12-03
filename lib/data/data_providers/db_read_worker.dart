@@ -16,6 +16,7 @@ import 'package:otzaria/migration/database/db_capabilities.dart';
 import 'package:otzaria/migration/database/query_loader.dart';
 import 'package:otzaria/migration/database/repository/seforim_repository.dart';
 import 'package:otzaria/migration/models/book.dart' as db_models;
+import 'package:otzaria/migration/models/line.dart';
 import 'package:otzaria/models/book_source.dart';
 import 'package:otzaria/models/links.dart';
 import 'package:otzaria/utils/file/document_format.dart';
@@ -54,8 +55,16 @@ class DbReadWorkerSuspended implements Exception {
   String toString() => 'DbReadWorkerSuspended';
 }
 
+/// שחרור seforim.db לא אומת. [message] מוצגת למשתמש כמות שהיא.
+class LibraryDbNotReleased extends StateError {
+  LibraryDbNotReleased(super.message);
+
+  @override
+  String toString() => message;
+}
+
 /// נזרק כשרק ה-worker לא שחרר את הקובץ, כדי שעדכון שכבר הצליח יוכל להמשיך.
-class DbReadWorkerNotReleased extends StateError {
+class DbReadWorkerNotReleased extends LibraryDbNotReleased {
   DbReadWorkerNotReleased(super.message);
 }
 
@@ -105,7 +114,17 @@ Future<Map<String, Object?>> _officialLinkContent(
 ) async {
   if (book == null) return const {'fallback': true};
   final format = documentFormatOf(fileType: book.fileType, path: book.filePath);
-  if (book.isFileBacked &&
+  final missingFileBookId = args['missingFileBookId'] as int?;
+  if (missingFileBookId != null) {
+    if (book.id != missingFileBookId ||
+        !await repository.hasStoredLines(
+          book.id,
+          uniqueTitle: args['checkUniqueTitle'] == true ? book.title : null,
+          categoryId: args['categoryId'] as int?,
+        )) {
+      return const {'fallback': true};
+    }
+  } else if (book.isFileBacked &&
       book.filePath != null &&
       (format?.isTextual ?? false)) {
     return const {'fallback': true};
@@ -132,6 +151,9 @@ Future<Object?> _readBookLines(
 ) async {
   final bookId = args['bookId'] as int;
   if (method == 'lineContents') return repository.getLineContents(bookId);
+  if (method == 'refSectionLines') {
+    return repository.getRefSectionLines(bookId, args['firstLine'] as int);
+  }
   final lines = await repository.getLines(
     bookId,
     args['startIndex'] as int,
@@ -142,7 +164,7 @@ Future<Object?> _readBookLines(
   ];
 }
 
-const _bookLineMethods = {'lineContents', 'lines'};
+const _bookLineMethods = {'lineContents', 'lines', 'refSectionLines'};
 
 /// כתובת שורה אחת: נתיב הכותרות (`breadcrumb`) או ה-heRef המלא (`heRef`).
 Future<String?> _readLineRef(
@@ -297,6 +319,7 @@ Future<List<Map<String, Object?>>> _readBatchOnFreshConnection(
               ),
             ],
             categoryId: key.$2,
+            allowLegacyOfficialTitle: false,
           );
           resolvedBooks[key] = resolved?.book;
         }
@@ -658,6 +681,11 @@ class DbReadWorker {
     requestArguments: requestArguments,
   );
 
+  /// קריאת מטא־דאטה שכבר חולקת Future אחד בין קוראים, גם כשה־fallback עמוס.
+  /// החלפת המסד ממתינה לסגירת החיבור שלה.
+  static Future<T> runMetadataOnFreshIsolate<T>(T Function() read) =>
+      _trackTemporaryRead(() => Isolate.run(read));
+
   /// מסלול ההתאוששות משתמש באותה מכסת חיבורים זמניים.
   static Future<T> runFallbackOnFreshIsolate<T>(
     FutureOr<T> Function() read, {
@@ -816,9 +844,10 @@ class DbReadWorker {
 
   /// תוכן כל שורות [bookId] ב-seforim.db שב-[dbPath], בסדר השורות.
   static Future<List<String>> lineContents(String dbPath, int bookId) async =>
-      (await batched('lineContents', {'dbPath': dbPath, 'bookId': bookId})
-              as List)
-          .cast<String>();
+      (await batched('lineContents', {
+        'dbPath': dbPath,
+        'bookId': bookId,
+      }) as List).cast<String>();
 
   /// השורות [startIndex]..[endIndex] (כולל, 0-based) של [bookId].
   static Future<List<BookLineText>> lines(
@@ -826,15 +855,23 @@ class DbReadWorker {
     int bookId,
     int startIndex,
     int endIndex,
-  ) async =>
-      (await batched('lines', {
-                'dbPath': dbPath,
-                'bookId': bookId,
-                'startIndex': startIndex,
-                'endIndex': endIndex,
-              })
-              as List)
-          .cast<BookLineText>();
+  ) async => (await batched('lines', {
+    'dbPath': dbPath,
+    'bookId': bookId,
+    'startIndex': startIndex,
+    'endIndex': endIndex,
+  }) as List).cast<BookLineText>();
+
+  /// שורות רצופות עד סוף קידומת ה-heRef של [firstLine].
+  static Future<List<Line>> refSectionLines(
+    String dbPath,
+    int bookId,
+    int firstLine,
+  ) async => (await batched('refSectionLines', {
+    'dbPath': dbPath,
+    'bookId': bookId,
+    'firstLine': firstLine,
+  }) as List).cast<Line>();
 
   static Future<void> _flushBatch() async {
     if (_batch.isEmpty) return;
@@ -1397,6 +1434,7 @@ void _workerMain(_Bootstrap bootstrap) {
         ),
       ],
       categoryId: categoryId,
+      allowLegacyOfficialTitle: false,
     );
     if (resolvedBooks.length >= _maxResolvedBooks) resolvedBooks.clear();
     return resolvedBooks[key] = resolved?.book;
@@ -1466,7 +1504,7 @@ void _workerMain(_Bootstrap bootstrap) {
       case 'breadcrumb' || 'heRef':
         final repo = await ensureRepo(args['dbPath'] as String);
         return _readLineRef(repo, method, args);
-      case 'lineContents' || 'lines':
+      case 'lineContents' || 'lines' || 'refSectionLines':
         final repo = await ensureRepo(args['dbPath'] as String);
         return _readBookLines(repo, method, args);
       case 'commentatorsByBook':

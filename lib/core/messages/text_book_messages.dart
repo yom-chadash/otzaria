@@ -49,8 +49,7 @@ abstract class TextBookMessages {
   static String pdfNotFoundForBook(String bookTitle) =>
       'לא נמצא ספר PDF עבור "$bookTitle"';
 
-  static const String pdfLocationNotFoundOpeningAtStart =
-      'לא נמצא מיקום תואם ב-PDF — הספר נפתח מתחילתו';
+  static const String pdfLocationNotFound = 'לא נמצא מיקום תואם ב-PDF';
 
   static const String pairedBookLocationNotFound =
       'לא נמצא סימן תואם בספר המקביל';
@@ -77,6 +76,8 @@ abstract class TextBookMessages {
       'הטור הוסתר בספר זה. ניתן לשנות בהגדרות צורת הדף.';
   static const String columnHiddenInWorkspace =
       'הטור הוסתר בשולחן העבודה הזה. ניתן לשנות בהגדרות צורת הדף.';
+  static const String columnHiddenInTab =
+      'הטור הוסתר בלשונית זו בלבד. ניתן לשנות בהגדרות צורת הדף.';
   static String columnHiddenInCategory(String category) =>
       'הטור הוסתר בכל ספרי "$category". ניתן לשנות בהגדרות צורת הדף.';
 

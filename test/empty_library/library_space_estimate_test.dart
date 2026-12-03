@@ -7,13 +7,14 @@ import 'package:otzaria/empty_library/services/library_package/library_package_i
 import 'package:otzaria/empty_library/services/library_package/package_folder.dart';
 import 'package:otzaria/empty_library/services/library_space_estimate.dart';
 import 'package:otzaria/utils/file/disk_free_space.dart';
+import 'package:otzaria/utils/file/download_space.dart';
 import 'package:path/path.dart' as p;
 
 import '../support/zstd_test_lib.dart';
 import 'library_package_test_support.dart';
 
 const _gib = 1 << 30;
-const _currentDbBytes = 3738877952;
+const _currentDbBytes = 4418928640;
 
 /// כותרת frame עם Frame_Content_Size של 8 בייטים, בלי Single_Segment.
 List<int> _header(int contentSize) => [
@@ -70,6 +71,33 @@ void main() {
     }, skip: lib == null ? 'libzstd אינו זמין' : false);
   });
 
+  group('estimatedDatabaseExtractedSize', () {
+    test('release v38: גודל ה-zstd משמש במקום אומדן עתיק', () {
+      expect(
+        estimatedDatabaseExtractedSize(
+          2246741848,
+          firstFrameSize: _currentDbBytes,
+        ),
+        _currentDbBytes,
+      );
+    });
+
+    test('frame ראשון קטן מדי: שומר רצפת ביטחון', () {
+      expect(
+        estimatedDatabaseExtractedSize(1000, firstFrameSize: 100),
+        1900,
+      );
+    });
+
+    test('אין FCS: fallback נגזר מגודל הארכיון, בלי קבוע קשיח', () {
+      expect(estimatedDatabaseExtractedSize(1000), 2500);
+    });
+
+    test('אין FCS או גודל ארכיון: משתמשים בגודל המסד שנמדד', () {
+      expect(estimatedDatabaseExtractedSize(0), measuredDatabaseBytes);
+    });
+  });
+
   group('extractedSizeOf', () {
     test('גודל ארכיון מלא גובר על האומדן', () {
       expect(
@@ -108,7 +136,7 @@ void main() {
   });
 
   group('הורדה', () {
-    test('על אותו כונן: ההורדה ועוד שיא החילוץ — כ-6GB ולא 8GB', () {
+    test('על אותו כונן: הצריכה לפי release הנוכחי ומרווח ביטחון', () {
       final download = measuredLibraryDownload.fold<int>(
         0,
         (sum, s) => sum + s.compressed,
@@ -117,8 +145,8 @@ void main() {
       // ה-DB מחולץ ראשון; כשהוא נמחק החילוצים הבאים קטנים ממנו.
       expect(peak, _currentDbBytes);
       final need = withSafetyMargin(download + peak);
-      expect(need, greaterThan(6 * 1000 * 1000 * 1000));
-      expect(need, lessThan(7 * _gib));
+      expect(need, greaterThan(7 * 1000 * 1000 * 1000));
+      expect(need, lessThan(8 * _gib));
     });
 
     test('שיא החילוץ כשהנכס הגדול אחרון', () {
@@ -139,8 +167,8 @@ void main() {
   });
 
   group('FAT32', () {
-    test('ה-DB הנוכחי (3.74GB) מותר', () {
-      expect(exceedsFat32FileLimit(_currentDbBytes), isFalse);
+    test('ה-DB הנוכחי (>4GiB) אינו נתמך ב-FAT32', () {
+      expect(exceedsFat32FileLimit(_currentDbBytes), isTrue);
       expect(exceedsFat32FileLimit(fat32MaxFileBytes), isFalse);
     });
 
@@ -154,7 +182,7 @@ void main() {
           supportsLargeFiles: false,
           largestFileBytes: _currentDbBytes,
         ),
-        isTrue,
+        isFalse,
       );
       expect(
         volumeCanHoldLibrary(
@@ -204,6 +232,145 @@ void main() {
       expect(comparableVolumeId('/data/x', 'C:', isAndroid: false), 'C:');
       expect(comparableVolumeId('/data/x', null, isAndroid: true), isNull);
     });
+  });
+
+  group('libraryDownloadDir', () {
+    const temp = '/data/user/0/com.otzaria/cache';
+
+    Future<String?> noVolumeCheck(String _) =>
+        throw StateError('באנדרואיד הכרך נקבע לפי הנתיב');
+
+    Future<String?> Function(String) volumes(Map<String, String?> byPath) =>
+        (dirPath) async => byPath[dirPath];
+
+    test('ספרייה על כרטיס SD מורדת לכרטיס, לא לאחסון הפנימי (#4645)', () async {
+      const sdBooks = '/storage/1234-ABCD/Android/data/com.otzaria/files/books';
+      final dir = await libraryDownloadDir(
+        sdBooks,
+        systemTemp: temp,
+        isAndroid: true,
+        volumeOf: noVolumeCheck,
+      );
+      // אותו כרך כמו היעד: המקום הפנוי נמדד, והארכיון נכתב, על הכרטיס.
+      expect(p.isWithin('/storage/1234-ABCD', dir), isTrue);
+      expect(p.isWithin(temp, dir), isFalse);
+      expect(p.isWithin(sdBooks, dir), isFalse);
+    });
+
+    test('אחסון פנימי באנדרואיד — תיקיית ה-temp של המערכת', () async {
+      expect(
+        await libraryDownloadDir(
+          '/storage/emulated/0/Android/data/com.otzaria/files/books',
+          systemTemp: temp,
+          isAndroid: true,
+          volumeOf: noVolumeCheck,
+        ),
+        temp,
+      );
+      expect(
+        await libraryDownloadDir(
+          '/data/user/0/com.otzaria/app_flutter/books',
+          systemTemp: temp,
+          isAndroid: true,
+          volumeOf: noVolumeCheck,
+        ),
+        temp,
+      );
+    });
+
+    test('מחשב: ספרייה בכונן אחר מ-temp מורדת לכונן שלה (#6443)', () async {
+      expect(
+        await libraryDownloadDir(
+          r'D:\otzaria\books',
+          systemTemp: r'C:\Temp',
+          isAndroid: false,
+          volumeOf: volumes({
+            r'D:\otzaria\books': r'D:\',
+            r'D:\otzaria\books.download': r'D:\',
+            r'C:\Temp': r'C:\',
+          }),
+        ),
+        r'D:\otzaria\books.download',
+      );
+    });
+
+    test('מחשב: אותו כונן, או כונן לא ידוע — תיקיית ה-temp', () async {
+      expect(
+        await libraryDownloadDir(
+          r'C:\otzaria\books',
+          systemTemp: r'C:\Temp',
+          isAndroid: false,
+          volumeOf: volumes({r'C:\otzaria\books': r'C:\', r'C:\Temp': r'C:\'}),
+        ),
+        r'C:\Temp',
+      );
+      expect(
+        await libraryDownloadDir(
+          '/mnt/data/books',
+          systemTemp: '/tmp',
+          isAndroid: false,
+          volumeOf: volumes({'/mnt/data/books': '/dev/sdb1', '/tmp': null}),
+        ),
+        '/tmp',
+      );
+    });
+  });
+
+  group('המשך הורדה לאחר מעבר לאחסון בכרטיס SD', () {
+    for (final scenario in const [
+      (hasSdPartial: false, legacyFits: true, useLegacy: true),
+      (hasSdPartial: false, legacyFits: false, useLegacy: false),
+      (hasSdPartial: true, legacyFits: true, useLegacy: false),
+    ]) {
+      test('בחירת מיקום לפי שריד ומקום פנוי: $scenario', () async {
+        final root = await Directory.systemTemp.createTemp('library-resume-');
+        addTearDown(() => root.delete(recursive: true));
+        final legacy = await Directory(p.join(root.path, 'internal')).create();
+        final sd = await Directory(p.join(root.path, 'sd')).create();
+        const identity = 'asset-v1|100';
+        String destPath(String directory) => p.join(directory, 'database.zst');
+
+        Future<void> writePartial(String directory) async {
+          final dest = destPath(directory);
+          await File(dest).writeAsBytes(List.filled(50, 1));
+          await File('$dest.resume').writeAsString('$identity\nasset-v1');
+        }
+
+        await writePartial(legacy.path);
+        if (scenario.hasSdPartial) await writePartial(sd.path);
+        final checked = <String, int>{};
+
+        final location = await selectLibraryDownloadDir(
+          preferredDir: sd.path,
+          legacyDir: legacy.path,
+          hasReusable: (directory) => hasReusableDownload(
+            destPath: destPath(directory),
+            identity: identity,
+            size: 100,
+          ),
+          checkSpace: (directory) async {
+            final space = await additionalDownloadSpace(
+              destPath: destPath(directory),
+              identity: identity,
+              size: 100,
+            );
+            checked[directory] = space.peak;
+            return directory == legacy.path && !scenario.legacyFits
+                ? 'אין מקום פנוי'
+                : null;
+          },
+        );
+
+        expect(location.spaceError, isNull);
+        expect(location.directory, scenario.useLegacy ? legacy.path : sd.path);
+        expect(checked[legacy.path], scenario.hasSdPartial ? isNull : 50);
+        expect(
+          checked[sd.path],
+          scenario.useLegacy ? isNull : (scenario.hasSdPartial ? 50 : 100),
+        );
+        expect(await File(destPath(legacy.path)).length(), 50);
+      });
+    }
   });
 
   group('insufficientSpaceMessage', () {

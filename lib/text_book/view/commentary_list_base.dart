@@ -13,19 +13,23 @@ import 'package:otzaria/shortcuts/shortcut_helper.dart';
 import 'package:otzaria/shortcuts/shortcut_validator.dart';
 import 'package:otzaria/shortcuts/dynamic/dynamic_shortcut_registry.dart';
 import 'package:otzaria/text_book/utils/book_note_report.dart';
+import 'package:otzaria/text_book/utils/link_target_report.dart';
 import 'package:otzaria/text_book/view/text_correction_editor.dart'
     show buildCorrectionTemplate;
 import 'package:otzaria/widgets/misc/expanding_chevron.dart';
+import 'package:otzaria/widgets/misc/keep_selection_focus_node.dart';
 import 'package:otzaria/book_common/view/content_width.dart';
 import 'package:otzaria/book_common/selection/commentary_selection.dart';
 import 'package:otzaria/book_common/selection/commentary_copy_guard.dart';
 import 'package:otzaria/book_common/utils/commentary_search_results.dart';
 import 'package:otzaria/book_common/utils/commentary_flat_items.dart';
+import 'package:otzaria/theme/app_density.dart';
 import 'package:otzaria/theme/app_fonts.dart';
 import 'package:flutter/gestures.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:otzaria/widgets/selection/pen_selection_gestures.dart';
 import 'package:otzaria/widgets/text/rtl_selection_shortcuts.dart';
 import 'package:otzaria/widgets/text/selection_copy_shortcuts.dart';
 import 'package:otzaria/widgets/misc/app_menu_exports.dart';
@@ -59,6 +63,7 @@ export 'package:otzaria/book_common/utils/commentary_search_utils.dart'
 import 'package:otzaria/book_common/utils/category_settings_utils.dart';
 import 'package:otzaria/book_common/utils/commentary_plugin_menu_entries.dart';
 import 'package:otzaria/text_book/utils/commentary_title_visibility.dart';
+import 'package:otzaria/text_book/utils/link_processing.dart';
 import 'package:otzaria/book_common/utils/commentary_type_filter.dart';
 import 'package:otzaria/book_common/utils/commentator_group_builder.dart';
 import 'package:otzaria/book_common/utils/link_anchor_markers.dart';
@@ -66,7 +71,10 @@ import 'package:otzaria/text_book/view/commentators_list_screen.dart';
 import 'package:otzaria/widgets/misc/link_preview_overlay.dart';
 import 'package:otzaria/widgets/layout/commentators_filter_screen.dart';
 import 'package:otzaria/widgets/lists/commentators_selection_panel.dart';
+import 'package:otzaria/core/messages/common_messages.dart';
+import 'package:otzaria/widgets/controls/action_buttons.dart';
 import 'package:otzaria/widgets/feedback/otzaria_empty_state.dart';
+import 'package:otzaria/widgets/feedback/otzaria_error_state.dart';
 import 'package:otzaria/widgets/misc/progressive_scrolling.dart';
 import 'package:otzaria/widgets/misc/edge_drag_handoff.dart';
 import 'package:otzaria/widgets/misc/smooth_wheel_scroll.dart';
@@ -81,6 +89,7 @@ import 'package:otzaria/widgets/feedback/scrollable_positioned_list_scrollbar.da
 import 'package:flutter/foundation.dart';
 
 import 'dart:async';
+import 'dart:math' show min, max;
 
 import 'package:otzaria/services/commentary_service.dart';
 import 'package:otzaria/text_book/utils/inline_notes_utils.dart'
@@ -96,6 +105,8 @@ import 'package:otzaria/printing/view/printing_screen.dart';
 import 'package:otzaria/widgets/feedback/loading_indicator.dart';
 import 'package:otzaria/theme/app_motion.dart';
 import 'package:otzaria/theme/app_tokens.dart';
+
+part 'commentary_list_items.dart';
 
 // Type alias לתאימות לאחור - משתמש ב-LinkGroup מה-Service
 typedef CommentaryGroup = LinkGroup;
@@ -305,9 +316,12 @@ class CommentaryListBaseState extends State<CommentaryListBase>
   // כותרת מרונדרת (displayReference) לכל מפרש מוצג — לשחזור מעברי שורה כשהבחירה
   // כוללת גם כותרות.
   final Map<String, String> _renderedTitleByKey = {};
+  final Map<String, GlobalKey> _shortenedTitleKeys = {};
   final ValueNotifier<int> _currentSearchIndexNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> _totalSearchResultsNotifier = ValueNotifier<int>(0);
-  Map<String, int> get _searchResultsPerLink => _searchBloc.state.counts;
+  final _searchStateNotifier = ValueNotifier<CommentarySearchState?>(null);
+  Map<String, int> get _searchResultsPerLink =>
+      _searchBloc.currentSearch?.counts ?? const {};
   int _lastScrollIndex = 0; // שומר את מיקום הגלילה האחרון
   // שורות המקור שהרשימה מציגה כרגע — לזיהוי מעבר לקטע אחר.
   List<int>? _sectionIndexes;
@@ -337,6 +351,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
   int _flatItemsRevision = 0;
   ({
     List<CommentaryGroup> groups,
+    List<Link>? keyedLinks,
     Map<String, bool> expansion,
     List<CommentaryFlatItem> items,
   })?
@@ -345,6 +360,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
   @visibleForTesting
   int get debugFlatItemsRevision => _flatItemsRevision;
   int _searchScrollGeneration = 0;
+  int? _activeSearchScrollGeneration;
   // הערות אישיות פר ספר-מפרש, מאונדקסות פעם אחת לפי שורה ומשותפות לכל
   // הקטעים של אותו מפרש.
   final Map<String, Future<CommentaryNotesByLine>> _personalNotesByGroup = {};
@@ -352,6 +368,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
 
   ({
     List<Link> links,
+    Map<int, List<Link>> linksByLine,
     List<int> indexes,
     List<String> commentators,
     Set<String> types,
@@ -367,6 +384,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
   ); // ה-link האחרון שנוגעו בו (לכותרות בהעתקה)
   final Object _selectionOwner = Object(); // מזהה ייחודי לבעלות על הבחירה
   final GlobalKey<SelectionAreaState> _selectionAreaKey = GlobalKey();
+  final _selectionAreaFocusNode = KeepSelectionOnWindowBlurFocusNode();
   bool _showCommentatorsFilter = false; // האם להציג את מסך בחירת המפרשים
   bool _filterWasAutoOpened = false; // האם מסך הסינון נפתח אוטומטית (לא ידנית)
   // הבקשה אינה בונה מחדש, ולכן זוכרים שנשלחה עד שנבחרו מפרשים,
@@ -404,9 +422,8 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     if (state is! TextBookLoaded) return null;
     return buildCommentaryCopyGuard(
       links,
-      selectionOf: (link) => CommentarySelectionTracker.selectionIn(
-        _itemKeys[_getLinkKey(link)]!,
-      ),
+      selectionOf: (link) =>
+          CommentarySelectionTracker.selectionIn(_itemKeys[_getLinkKey(link)]!),
       renderSettings: RenderSettings.fromProfile(
         state.commentaryDisplayProfile,
       ),
@@ -421,6 +438,12 @@ class CommentaryListBaseState extends State<CommentaryListBase>
 
   // סדר הקישורים המוצגים, שעליו מבוססים היסטי החיפוש.
   List<Link> _orderedLinks = [];
+  Future<List<Link>>? _searchLinksFuture;
+  List<Link>? _searchLinks = const [];
+
+  /// ההערות המוצגות מעל המפרשים — תוצאות החיפוש שלהן קודמות למפרשים.
+  List<String> _searchNotes = const [];
+  final List<GlobalKey> _noteKeys = [];
   Map<String, int>? _searchResultOffsets;
 
   /// היעד שממתין לגלילה: שם המפרש, ואופציונלית מפתח הקטע המדויק.
@@ -467,36 +490,47 @@ class CommentaryListBaseState extends State<CommentaryListBase>
         .join('||');
   }
 
-  // getLinksforIndexs סורק את כל קישורי הספר; future חדש גם גורם לבנייה נוספת
-  // כשהוא נפתר, ולכן נוצר מחדש רק כשהקלטים משתנים.
+  // future חדש גורם לבנייה נוספת כשהוא נפתר, ולכן נוצר רק כשהקלטים משתנים.
   Future<List<Link>> _getCachedLinks(
     List<int> indexes,
-    List<Link> links,
+    TextBookLoaded state,
     List<String> commentators,
     Set<String> types,
   ) {
     final cached = _cachedLinks;
     if (cached != null &&
-        identical(cached.links, links) &&
+        identical(cached.links, state.links) &&
+        identical(cached.linksByLine, state.linksByLine) &&
         listEquals(cached.indexes, indexes) &&
         listEquals(cached.commentators, commentators) &&
         setEquals(cached.types, types)) {
       return cached.future;
     }
-    final future = getLinksforIndexs(
+    final future = getCommentaryLinksForLines(
       indexes: indexes,
-      links: links,
+      links: state.links,
+      linksByLine: state.linksByLine,
       commentatorsToShow: commentators,
       typesToShow: types,
     );
     _cachedLinks = (
-      links: links,
+      links: state.links,
+      linksByLine: state.linksByLine,
       indexes: indexes,
       commentators: commentators,
       types: types,
       future: future,
     );
     return future;
+  }
+
+  /// קיבוץ הקישורים נכשל: מנקה את המטמון כדי שהבנייה הבאה תקבץ מחדש.
+  void _retryGrouping() {
+    setState(() {
+      _cachedGroupingSource = null;
+      _cachedGroupingSignature = null;
+      _cachedGroupsFuture = null;
+    });
   }
 
   Future<List<CommentaryGroup>> _getCachedGroups(List<Link> links) {
@@ -518,6 +552,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     final snapshot = _flatSnapshot;
     if (snapshot != null &&
         identical(snapshot.groups, groups) &&
+        identical(snapshot.keyedLinks, _keyedLinks) &&
         groups.every(
           (group) =>
               snapshot.expansion[group.bookTitle] ==
@@ -533,6 +568,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
       linkKey: _getLinkKey,
       headerIndexOut: headerIdx,
       linkIndexOut: linkIdx,
+      isLinkVisible: _itemKeys.containsKey,
     );
     _groupHeaderFlatIndex = headerIdx;
     _linkFlatIndex = linkIdx;
@@ -543,6 +579,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     _flatItemsRevision++;
     _flatSnapshot = (
       groups: groups,
+      keyedLinks: _keyedLinks,
       expansion: {
         for (final group in groups)
           group.bookTitle: _expansionStates[group.bookTitle] ?? _allExpanded,
@@ -566,6 +603,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     }
     _renderedTextByKey.removeWhere((key, _) => !currentLinkKeys.contains(key));
     _renderedTitleByKey.removeWhere((key, _) => !currentLinkKeys.contains(key));
+    _shortenedTitleKeys.removeWhere((key, _) => !currentLinkKeys.contains(key));
   }
 
   Key _flatItemKey(CommentaryFlatItem item) => item.link == null
@@ -646,9 +684,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     }
   }
 
-  Future<CommentaryNotesByLine> _personalNotesForGroup(
-    CommentaryGroup group,
-  ) {
+  Future<CommentaryNotesByLine> _personalNotesForGroup(CommentaryGroup group) {
     // המפתח כמו בשמירה מתפריט המפרש: לפי מקור ספר היעד.
     final key = personalNotesBookKeyFor(
       group.bookTitle,
@@ -706,31 +742,41 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     ];
   }
 
-  int _getItemSearchIndex(Link link) {
-    final linkKey = _getLinkKey(link);
-    if ((_searchResultsPerLink[linkKey] ?? 0) == 0) return -1;
+  int _getItemSearchIndex(Link link) => _searchIndexOf(_getLinkKey(link));
+
+  int _searchIndexOf(String key) {
+    if ((_searchResultsPerLink[key] ?? 0) == 0) return -1;
     return commentarySearchRelativeIndex(
-      key: linkKey,
+      key: key,
       currentIndex: _currentSearchIndexNotifier.value,
-      offsets: _searchResultOffsets ??= commentarySearchOffsets(
-        _orderedLinks.map(_getLinkKey),
-        _searchResultsPerLink,
-      ),
+      offsets: _searchResultOffsets ??= commentarySearchOffsets([
+        for (var i = 0; i < _searchNotes.length; i++)
+          commentaryNoteSearchKey(i),
+        ..._orderedLinks.map(_getLinkKey),
+      ], _searchResultsPerLink),
       countsByKey: _searchResultsPerLink,
     );
   }
 
   // מתודות ציבוריות לניווט בחיפוש (למשל מ-CommentatorsTabScreen)
   void navigateSearchPrev() {
-    if (_currentSearchIndexNotifier.value > 0) {
+    final search = _searchBloc.currentSearch;
+    if (search == null || search.total == 0) {
+      return;
+    }
+    if (_currentSearchIndexNotifier.value > 0 &&
+        _currentSearchIndexNotifier.value < search.total) {
       _currentSearchIndexNotifier.value--;
       _scrollToSearchResult();
     }
   }
 
   void navigateSearchNext() {
-    if (_currentSearchIndexNotifier.value <
-        _totalSearchResultsNotifier.value - 1) {
+    final search = _searchBloc.currentSearch;
+    if (search == null || search.total == 0) {
+      return;
+    }
+    if (_currentSearchIndexNotifier.value < search.total - 1) {
       _currentSearchIndexNotifier.value++;
       _scrollToSearchResult();
     }
@@ -766,7 +812,10 @@ class CommentaryListBaseState extends State<CommentaryListBase>
 
   /// ניווט לתוצאת חיפוש לפי אינדקס גלובלי (לשימוש חיצוני)
   void navigateToGlobalIndex(int index) {
-    if (index < 0 || index >= _totalSearchResultsNotifier.value) return;
+    final search = _searchBloc.currentSearch;
+    if (search == null || index < 0 || index >= search.total) {
+      return;
+    }
     _currentSearchIndexNotifier.value = index;
     _scrollToSearchResult();
   }
@@ -859,9 +908,10 @@ class CommentaryListBaseState extends State<CommentaryListBase>
                     : 0),
           ];
 
-    final links = await getLinksforIndexs(
+    final links = await getCommentaryLinksForLines(
       indexes: indexes,
       links: blocState.links,
+      linksByLine: blocState.linksByLine,
       commentatorsToShow: selectedCommentators,
     );
     if (links.isEmpty) {
@@ -907,66 +957,58 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     return Row(
       children: [
         Expanded(
-          child: ValueListenableBuilder<String>(
-            valueListenable: _searchQueryNotifier,
-            builder: (context, query, _) {
-              return ValueListenableBuilder<int>(
-                valueListenable: _totalSearchResultsNotifier,
-                builder: (context, total, _) {
-                  return ValueListenableBuilder<int>(
-                    valueListenable: _currentSearchIndexNotifier,
-                    builder: (context, currentIndex, _) {
-                      return OtzariaSearchField(
-                        focusNode: _searchFocusNode,
-                        controller: _searchController,
-                        hintText: 'חפש בתוך המפרשים המוצגים...',
-                        icon: OtzariaIcons.search_in_library_24_regular,
-                        // Enter מנווט לתוצאה הבאה ומחזיר את הפוקוס לשדה; בחירת
-                        // הכל בקבלת פוקוס הייתה מוחקת את השאילתה בתו הבא.
-                        selectAllOnFocus: false,
-                        trailingActions: [
-                          if (query.isNotEmpty && total > 1)
-                            SearchResultNavigator(
-                              current: currentIndex >= 0
-                                  ? currentIndex + 1
-                                  : null,
-                              total: total,
-                              onPrevious: currentIndex > 0
-                                  ? () {
-                                      _currentSearchIndexNotifier.value =
-                                          currentIndex - 1;
-                                      _scrollToSearchResult();
-                                    }
-                                  : null,
-                              onNext: currentIndex < total - 1
-                                  ? () {
-                                      _currentSearchIndexNotifier.value =
-                                          currentIndex + 1;
-                                      _scrollToSearchResult();
-                                    }
-                                  : null,
-                            ),
-                          OtzariaSearchAction.icon(
-                            iconData: FluentIcons.dismiss_24_regular,
-                            tooltip: 'סגור חיפוש',
-                            onPressed: _clearSearchAndCloseField,
-                          ),
-                        ],
-                        onChanged: (value) {
-                          if (_searchQueryNotifier.value != value) {
-                            _searchQueryNotifier.value = value;
-                            _currentSearchIndexNotifier.value = -1;
-                            _searchResultOffsets = null;
-                            _scheduleSearchCompute();
-                          }
-                        },
-                        onSubmitted: (_) {
-                          navigateSearchNext();
-                          _searchFocusNode.requestFocus();
-                        },
-                      );
-                    },
-                  );
+          child: ListenableBuilder(
+            listenable: Listenable.merge([
+              _searchQueryNotifier,
+              _currentSearchIndexNotifier,
+              _searchStateNotifier,
+            ]),
+            builder: (context, _) {
+              final query = _searchQueryNotifier.value;
+              final search = _searchBloc.currentSearch;
+              final total = search?.total ?? 0;
+              final currentIndex = _currentSearchIndexNotifier.value;
+              final hasCurrent = currentIndex >= 0 && currentIndex < total;
+              return OtzariaSearchField(
+                focusNode: _searchFocusNode,
+                controller: _searchController,
+                hintText: 'חפש בתוך המפרשים המוצגים...',
+                icon: OtzariaIcons.search_in_library_24_regular,
+                selectAllOnFocus: false,
+                trailingActions: [
+                  if (query.isNotEmpty)
+                    SearchResultNavigator(
+                      current: hasCurrent ? currentIndex + 1 : null,
+                      total: total,
+                      label:
+                          hasCurrent ||
+                              (total == 0 && search?.isSearching != false)
+                          ? null
+                          : commentarySearchCountText(total, -1),
+                      onPrevious: hasCurrent && currentIndex > 0
+                          ? navigateSearchPrev
+                          : null,
+                      onNext: total > 0 && currentIndex < total - 1
+                          ? navigateSearchNext
+                          : null,
+                    ),
+                  OtzariaSearchAction.icon(
+                    iconData: FluentIcons.dismiss_24_regular,
+                    tooltip: 'סגור חיפוש',
+                    onPressed: _clearSearchAndCloseField,
+                  ),
+                ],
+                onChanged: (value) {
+                  if (_searchQueryNotifier.value != value) {
+                    _searchQueryNotifier.value = value;
+                    _currentSearchIndexNotifier.value = -1;
+                    _searchResultOffsets = null;
+                    _scheduleSearchCompute();
+                  }
+                },
+                onSubmitted: (_) {
+                  navigateSearchNext();
+                  _searchFocusNode.requestFocus();
                 },
               );
             },
@@ -1024,13 +1066,17 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     final expanded = widget.externalAllExpandedNotifier;
     final byPath = widget.externalSearchResultsByPathNotifier;
     final snippets = widget.externalSearchSnippetsNotifier;
-    final search = _searchBloc.state;
-    if ((total == null || total.value == _totalSearchResultsNotifier.value) &&
+    final search = _searchBloc.currentSearch;
+    final displayTotal = search?.total ?? 0;
+    final displayByPath = search?.countsByPath ?? const <String, int>{};
+    final displaySnippets =
+        search?.snippets ?? const <CommentarySearchSnippet>[];
+    if ((total == null || total.value == displayTotal) &&
         (current == null ||
             current.value == _currentSearchIndexNotifier.value) &&
         (expanded == null || expanded.value == _allExpanded) &&
-        (byPath == null || identical(byPath.value, search.countsByPath)) &&
-        (snippets == null || identical(snippets.value, search.snippets))) {
+        (byPath == null || identical(byPath.value, displayByPath)) &&
+        (snippets == null || identical(snippets.value, displaySnippets))) {
       return;
     }
     if (SchedulerBinding.instance.schedulerPhase ==
@@ -1040,11 +1086,11 @@ class CommentaryListBaseState extends State<CommentaryListBase>
       });
       return;
     }
-    total?.value = _totalSearchResultsNotifier.value;
+    total?.value = displayTotal;
     current?.value = _currentSearchIndexNotifier.value;
     expanded?.value = _allExpanded;
-    byPath?.value = search.countsByPath;
-    snippets?.value = search.snippets;
+    byPath?.value = displayByPath;
+    snippets?.value = displaySnippets;
   }
 
   void _updateInlineStorage() {
@@ -1417,17 +1463,17 @@ class CommentaryListBaseState extends State<CommentaryListBase>
   void deactivate() {
     if (widget.shrinkWrap && _inlineStorageIdentifier != null) {
       // ה-sliver עשוי לנתק את הפריט מאבותיו לפני deactivate.
-      _inlineStorage?.writeState(
-        context,
-        (_allExpanded, Map<String, bool>.of(_expansionStates)),
-        identifier: _inlineStorageIdentifier,
-      );
+      _inlineStorage?.writeState(context, (
+        _allExpanded,
+        Map<String, bool>.of(_expansionStates),
+      ), identifier: _inlineStorageIdentifier);
     }
     super.deactivate();
   }
 
   @override
   void dispose() {
+    _selectionAreaFocusNode.dispose();
     unawaited(_searchSubscription?.cancel());
     unawaited(_searchBloc.close());
 
@@ -1457,6 +1503,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     _searchQueryNotifier.dispose();
     _currentSearchIndexNotifier.dispose();
     _totalSearchResultsNotifier.dispose();
+    _searchStateNotifier.dispose();
     _allExpandedNotifier.dispose();
     _focusNode.dispose();
     _searchFocusNode.dispose();
@@ -1485,8 +1532,19 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     final generation = ++_searchScrollGeneration;
     _commentatorScrollGeneration++;
     _pendingScrollTarget = null;
-    if (_totalSearchResultsNotifier.value == 0 || _orderedLinks.isEmpty) return;
+    if (_totalSearchResultsNotifier.value == 0) return;
     var cumulativeIndex = 0;
+    for (var i = 0; i < _searchNotes.length; i++) {
+      final results = _searchResultsPerLink[commentaryNoteSearchKey(i)] ?? 0;
+      if (_currentSearchIndexNotifier.value < cumulativeIndex + results) {
+        _scrollToNoteMatch(
+          i,
+          _currentSearchIndexNotifier.value - cumulativeIndex,
+        );
+        return;
+      }
+      cumulativeIndex += results;
+    }
     Link? targetLink;
     for (final link in _orderedLinks) {
       final results = _searchResultsPerLink[_getLinkKey(link)] ?? 0;
@@ -1514,29 +1572,65 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     if (!(_expansionStates[groupTitle] ?? _allExpanded)) {
       setState(() => _expansionStates[groupTitle] = true);
     }
-    WidgetsBinding.instance.ensureVisualUpdate();
-    await WidgetsBinding.instance.endOfFrame;
-    if (!mounted || generation != _searchScrollGeneration) return;
-    while (mounted && generation == _searchScrollGeneration) {
-      final index = _linkFlatIndex[linkKey];
-      if (index == null || !_itemScrollController.isAttached) return;
-      await _itemScrollController.jumpToAsync(
-        index: index,
-        alignment: 0.1,
-        targetRectResolver: matchTarget,
-      );
-      if (_linkFlatIndex[linkKey] != index) continue;
-      final pixels = _itemScrollController.scrollController;
-      if (pixels != null &&
-          await longLinesBuilt(
-            scrollController: pixels,
-            isCurrent: () => mounted && generation == _searchScrollGeneration,
-          )) {
-        if (!mounted || generation != _searchScrollGeneration) return;
-        continue;
+    _activeSearchScrollGeneration = generation;
+    try {
+      WidgetsBinding.instance.ensureVisualUpdate();
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || generation != _searchScrollGeneration) return;
+      while (mounted && generation == _searchScrollGeneration) {
+        final index = _linkFlatIndex[linkKey];
+        if (index == null || !_itemScrollController.isAttached) return;
+        await _itemScrollController.jumpToAsync(
+          index: index,
+          alignment: 0.1,
+          targetRectResolver: matchTarget,
+        );
+        if (_linkFlatIndex[linkKey] != index) continue;
+        final pixels = _itemScrollController.scrollController;
+        if (pixels != null &&
+            await longLinesBuilt(
+              scrollController: pixels,
+              isCurrent: () => mounted && generation == _searchScrollGeneration,
+            )) {
+          if (!mounted || generation != _searchScrollGeneration) return;
+          continue;
+        }
+        return;
       }
+    } finally {
+      if (_activeSearchScrollGeneration == generation) {
+        _activeSearchScrollGeneration = null;
+      }
+    }
+  }
+
+  /// מביא לתצוגה את ההתאמה [matchIndex] שבהערה [noteIndex], ובלי מיפוי אמין
+  /// — את ראש ההערה.
+  void _scrollToNoteMatch(int noteIndex, int matchIndex) {
+    final note = _noteKeys[noteIndex].currentContext;
+    final box = note?.findRenderObject();
+    if (note == null || box is! RenderBox) return;
+    final blocState = context.read<TextBookBloc>().state;
+    final top = blocState is! TextBookLoaded
+        ? null
+        : commentarySearchMatchTarget(
+            content: _searchNotes[noteIndex],
+            query: _activeSearchQuery,
+            displayProfile: blocState.commentaryDisplayProfile,
+            matchIndex: matchIndex,
+            partialWordMatch: _notesPartialWordMatch(),
+          )?.call(0, box)?.top;
+    if (top == null) {
+      Scrollable.ensureVisible(note, alignment: 0.1);
       return;
     }
+    final position = Scrollable.of(note).position;
+    final reveal = RenderAbstractViewport.of(
+      box,
+    ).getOffsetToReveal(box, 0.1, rect: Rect.fromLTWH(0, top, 0, 0));
+    position.jumpTo(
+      reveal.offset.clamp(position.minScrollExtent, position.maxScrollExtent),
+    );
   }
 
   void _cancelSearchNavigation() {
@@ -1561,6 +1655,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
   /// מצב הספר כשהמונח הפעיל הוא מונח החיפוש בספר — הערות הספר מודגשות בו
   /// כמו טקסט הספר. null כשהמונח בא משדה החיפוש של המפרשים.
   TextBookLoaded? _bookSearchState(BuildContext context) {
+    if (widget.showSearch && _searchQueryNotifier.value.isNotEmpty) return null;
     final state = context.read<TextBookBloc>().state;
     final query = _activeSearchQuery;
     return state is TextBookLoaded &&
@@ -1570,28 +1665,46 @@ class CommentaryListBaseState extends State<CommentaryListBase>
         : null;
   }
 
+  /// כמו `partialWordHighlight` של `_NotesCommentaryWidget._renderSettings`:
+  /// ההערות נספרות באותה התאמה שבה הן מודגשות.
+  bool _notesPartialWordMatch() {
+    final book = _bookSearchState(context);
+    return book == null ||
+        literalPartialWordMatch(
+          _activeSearchQuery,
+          wholeWord: book.searchWholeWord,
+        );
+  }
+
   void _scheduleSearchCompute() {
     final blocState = context.read<TextBookBloc>().state;
-    _searchBloc.add(
-      CommentarySearchRequested(
-        links: _orderedLinks,
-        query: _activeSearchQuery,
-        displayProfile: blocState is TextBookLoaded
-            ? blocState.commentaryDisplayProfile
-            : TextDisplayProfile.defaults,
-        includeSnippets: widget.externalSearchSnippetsNotifier != null,
-      ),
+    final previousGeneration = _searchBloc.generation;
+    _searchBloc.requestSearch(
+      links: _searchLinks,
+      query: _activeSearchQuery,
+      displayProfile: blocState is TextBookLoaded
+          ? blocState.commentaryDisplayProfile
+          : TextDisplayProfile.defaults,
+      includeSnippets: widget.externalSearchSnippetsNotifier != null,
+      notes: _searchNotes,
+      notesPartialWordMatch: _notesPartialWordMatch(),
     );
+    // הבקר משותף לניווט בחיפוש וללחיצה על עוגן.
+    if (previousGeneration != _searchBloc.generation &&
+        _activeSearchScrollGeneration == _searchScrollGeneration) {
+      _cancelSearchNavigation();
+    }
   }
 
   void _applySearchState(CommentarySearchState state) {
-    if (!mounted) return;
+    if (!mounted || !identical(state, _searchBloc.currentSearch)) return;
     if (state.counts.isEmpty) setState(() {});
+    _searchStateNotifier.value = state;
     _searchResultOffsets = null;
-    _totalSearchResultsNotifier.value = state.total;
     if (_currentSearchIndexNotifier.value >= state.total && state.total > 0) {
       _currentSearchIndexNotifier.value = 0;
     }
+    _totalSearchResultsNotifier.value = state.total;
     _publishExternalState();
   }
 
@@ -1649,6 +1762,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
   // מטמון כתובות שורות המקור להכרעת הסתרת כותרת (issue #896); מתאפס עם ה-TOC.
   Object? _sourceRefTocIdentity;
   final Map<int, String> _sourceRefByIndex = {};
+  final _groupSharesSource = Expando<bool>();
 
   String _sourceRefFor(TextBookLoaded state, int index1) {
     if (!identical(_sourceRefTocIdentity, state.tableOfContents)) {
@@ -1668,7 +1782,11 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     TextBookLoaded state,
     String displayTitle,
   ) {
-    if (!groupSharesSingleSource(group.links)) return true;
+    // קבוצות המפרשים נוצרות עם רשימת קישורים שאינה ניתנת לשינוי.
+    final sharesSource = _groupSharesSource[group] ??= groupSharesSingleSource(
+      group.links,
+    );
+    if (!sharesSource) return true;
     return !commentaryTitleMatchesReadingLocation(
       displayTitle: displayTitle,
       targetBookTitle: group.bookTitle,
@@ -1686,27 +1804,24 @@ class CommentaryListBaseState extends State<CommentaryListBase>
   Widget _buildLinkItem(
     CommentaryGroup group,
     Link link,
+    Link? previousLink,
     TextBookLoaded state,
   ) {
     final generation = _searchBloc.generation;
     final key = _getLinkKey(link);
     // שומרים את הרשימה בזמן חישוב הסדר, אך לא מציירים קישור שכבר הוסר.
     if (!_itemKeys.containsKey(key)) return const SizedBox.shrink();
-    Link? previousLink;
-    for (var i = group.links.indexOf(link) - 1; i >= 0; i--) {
-      if (_itemKeys.containsKey(_getLinkKey(group.links[i]))) {
-        previousLink = group.links[i];
-        break;
-      }
-    }
     return _CommentaryLinkItem(
       key: ValueKey(key),
       link: link,
+      captureReportContext: () => linkTargetReportContextForText(state, link),
       previousLink: previousLink,
       fontSize: widget.fontSize,
+      lineHeight: state.lineHeight,
       openBookCallback: widget.openBookCallback,
       displayProfile: state.commentaryDisplayProfile,
       copyDisplayProfile: _commentaryCopyProfile(state),
+      showAnchorMarker: state.bodyDisplayProfile.showAnchorMarkers,
       showSearch: widget.showSearch,
       searchQueryListenable: _searchQueryNotifier,
       currentSearchIndexListenable: _currentSearchIndexNotifier,
@@ -1730,14 +1845,21 @@ class CommentaryListBaseState extends State<CommentaryListBase>
       // מטמון הטקסט/הכותרת המרונדרים לכל מפרש מוצג — לשחזור מעברי שורה בהעתקה.
       onLinkRendered: (link, text) =>
           _renderedTextByKey[_getLinkKey(link)] = text,
-      onLinkTitleRendered: (link, title) =>
-          _renderedTitleByKey[_getLinkKey(link)] = title
-              .replaceAll(RegExp(r'\s+'), ' ')
-              .trim(),
+      onLinkTitleRendered: (link, title, shortenedTitleKey) {
+        final key = _getLinkKey(link);
+        _renderedTitleByKey[key] = title.replaceAll(RegExp(r'\s+'), ' ').trim();
+        if (shortenedTitleKey != null) {
+          _shortenedTitleKeys[key] = shortenedTitleKey;
+        } else {
+          _shortenedTitleKeys.remove(key);
+        }
+      },
       onOpenPersonalNote: widget.onOpenPersonalNote,
       shouldShowItemTitle: (title) => _shouldShowItemTitle(group, state, title),
+      groupBookTitle: group.bookTitle,
       personalNotes: _personalNotesForGroup(group),
       restoreLineBreaks: _restoreLineBreaks,
+      selectionForCopy: _selectionForCopy,
     );
   }
 
@@ -1751,14 +1873,15 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     if (rtlSelectionPriming) return;
     if (text != null && text.trim().isNotEmpty) {
       _savedSelectedText.value = text;
-      widget.selectionSyncController?.activate(
-        _selectionOwner,
-        selectionText: _restoreLineBreaks(text),
-        selectionLink: selectionSpansMultipleItems(_itemKeys)
-            ? null
-            : _lastSelectedLink.value ?? _singleSelectedLink(),
-        copyGuard: _multiItemCopyGuard,
-      );
+      if (widget.selectionSyncController case final controller?) {
+        final selection = _selectionForCopy(text, _lastSelectedLink.value);
+        controller.activate(
+          _selectionOwner,
+          selectionText: selection.text,
+          selectionLink: selection.link,
+          copyGuard: _multiItemCopyGuard,
+        );
+      }
     } else {
       _savedSelectedText.value = null;
       _lastSelectedLink.value = null;
@@ -1774,6 +1897,54 @@ class CommentaryListBaseState extends State<CommentaryListBase>
     titlesByKey: _renderedTitleByKey,
     textsByKey: _renderedTextByKey,
   );
+
+  ({String? text, Link? link}) _selectionForCopy(String? flat, Link? fallback) {
+    final text = _restoreLineBreaks(flat);
+    if (!selectionSpansMultipleItems(_itemKeys)) {
+      return (text: text, link: fallback ?? _singleSelectedLink());
+    }
+    if (text == null || _shortenedTitleKeys.isEmpty) {
+      return (text: text, link: null);
+    }
+    final links = selectedItemLinks(_itemKeys, _orderedLinks, _getLinkKey);
+    if (links.isEmpty) return (text: text, link: null);
+
+    final selectionBounds = commentarySelectionEndpoints(_itemKeys);
+    if (selectionBounds == null) return (text: text, link: null);
+    final top = min(selectionBounds.$1.dy, selectionBounds.$2.dy);
+    final bottom = max(selectionBounds.$1.dy, selectionBounds.$2.dy);
+    final firstTitle = utils.getTitleFromPath(links.first.path2);
+    final fullySelectedAddress = links
+        .takeWhile((link) => utils.getTitleFromPath(link.path2) == firstTitle)
+        .map(_getLinkKey)
+        .any(
+          (key) =>
+              _includesShortenedAddress(key, text, top: top, bottom: bottom),
+        );
+    if (!fullySelectedAddress) return (text: text, link: null);
+
+    final settings = context.read<SettingsBloc>().state;
+    final title = settings.replaceHolyNames
+        ? utils.replaceHolyNames(firstTitle, style: settings.holyNameStyle)
+        : firstTitle;
+    // כששני הקצוות בתוך מקטעים, כותרת הקבוצה הראשונה נמצאת מעל הבחירה.
+    return (text: '$title\n$text', link: null);
+  }
+
+  bool _includesShortenedAddress(
+    String key,
+    String selectedText, {
+    required double top,
+    required double bottom,
+  }) {
+    final box = _shortenedTitleKeys[key]?.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return false;
+    final bounds = box.localToGlobal(Offset.zero) & box.size;
+    if (bounds.bottom > bottom + 1 || bounds.bottom < top - 1) return false;
+    if (bounds.top >= top) return true;
+    final title = _renderedTitleByKey[key];
+    return title != null && selectedText.trimLeft().startsWith(title);
+  }
 
   Widget? _lastView;
 
@@ -1804,6 +1975,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
               previous.availableCommentators,
               current.availableCommentators,
             ) ||
+            previous.commentatorsLoaded != current.commentatorsLoaded ||
             previous.links != current.links || // השוואת רפרנס לביצועים
             // שורות קבועות (מפרש מתחת לשורה) אינן תלויות בגלילה.
             (widget.indexes == null &&
@@ -1811,6 +1983,7 @@ class CommentaryListBaseState extends State<CommentaryListBase>
             previous.selectedIndex != current.selectedIndex ||
             !setEquals(previous.selectedIndices, current.selectedIndices) ||
             previous.fontSize != current.fontSize ||
+            previous.lineHeight != current.lineHeight ||
             previous.bodyDisplayProfile != current.bodyDisplayProfile ||
             previous.commentaryDisplayProfile !=
                 current.commentaryDisplayProfile ||
@@ -1893,35 +2066,71 @@ class CommentaryListBaseState extends State<CommentaryListBase>
           effectiveTypes: effectiveTypes,
         );
 
+        final currentIndexes = _currentIndexes(state);
+        final hasRelevantLinks = currentIndexes.any((idx) {
+          final lineLinks = state.linksByLine[idx + 1];
+          return lineLinks != null &&
+              lineLinks.any(
+                (link) => selectedCommentators.contains(
+                  utils.getTitleFromPath(link.path2),
+                ),
+              );
+        });
+        final linksFuture = hasRelevantLinks
+            ? _getCachedLinks(
+                currentIndexes,
+                state,
+                selectedCommentators,
+                effectiveTypes,
+              )
+            : null;
+        if (!identical(linksFuture, _searchLinksFuture)) {
+          _searchLinksFuture = linksFuture;
+          _searchLinks = linksFuture == null ? const [] : null;
+        }
+        _searchNotes = notesIsActive
+            ? inline_notes.notesForLines(
+                state.content,
+                currentIndexes,
+                dbNotes: state.bookNotes,
+                decorateBody: (line, note, body) =>
+                    noteBodyWithAnchors(state, line, note, body),
+              )
+            : const [];
+        _scheduleSearchCompute();
+
         Widget buildList() {
           return Builder(
             builder: (context) {
-              // כשמשתמשים ב-availableCommentators, ממתינים שהם ייטענו
+              final noCommentatorsAtAll =
+                  widget.useAvailableCommentators &&
+                  state.commentatorsLoaded &&
+                  state.availableCommentators.isEmpty;
               if (widget.useAvailableCommentators &&
+                  !state.commentatorsLoaded &&
                   state.availableCommentators.isEmpty) {
                 return const Center(child: CircularProgressIndicator());
               }
 
-              // ריבוי-בחירה: כל הקטעים שנבחרו (Ctrl+לחיצה), לא רק העוגן.
-              final currentIndexes = _currentIndexes(state);
-
               Widget? notesWidget;
               if (notesIsActive) {
-                final relevantNotes = inline_notes.notesForLines(
-                  state.content,
-                  currentIndexes,
-                  dbNotes: state.bookNotes,
-                  decorateBody: (line, note, body) =>
-                      noteBodyWithAnchors(state, line, note, body),
-                );
+                final relevantNotes = _searchNotes;
+                while (_noteKeys.length < relevantNotes.length) {
+                  _noteKeys.add(GlobalKey());
+                }
                 if (relevantNotes.isNotEmpty) {
                   notesWidget = ListenableBuilder(
                     listenable: Listenable.merge([
                       _searchQueryNotifier,
                       widget.highlightQueryListenable,
+                      _currentSearchIndexNotifier,
+                      _totalSearchResultsNotifier,
                     ]),
                     builder: (context, _) => _NotesCommentaryWidget(
                       notes: relevantNotes,
+                      noteKeys: _noteKeys,
+                      noteSearchIndex: (i) =>
+                          _searchIndexOf(commentaryNoteSearchKey(i)),
                       searchQuery: _activeSearchQuery,
                       searchedBook: _bookSearchState(context),
                       fontSize: widget.fontSize,
@@ -1952,34 +2161,12 @@ class CommentaryListBaseState extends State<CommentaryListBase>
                 );
               });
 
-              // סינון מהיר של קישורים רלוונטיים
-              final hasRelevantLinks = currentIndexes.any((idx) {
-                final lineLinks = state.linksByLine[idx + 1];
-                if (lineLinks == null) return false;
-                return lineLinks.any(
-                  (link) => selectedCommentators.contains(
-                    utils.getTitleFromPath(link.path2),
-                  ),
-                );
-              });
-
               // אם אין קישורים רלוונטיים
               if (!hasRelevantLinks) {
                 _orderedLinks = [];
-                _scheduleSearchCompute();
-                if (state.linksLoading) {
-                  return Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(16.0),
-                      child: Text(
-                        'טוען מפרשים...',
-                        style: TextStyle(
-                          fontSize: widget.fontSize * 0.7,
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                        textAlign: TextAlign.center,
-                      ),
-                    ),
+                if (state.linksLoading && !noCommentatorsAtAll) {
+                  return const LoadingIndicator.compact(
+                    message: 'טוען מפרשים...',
                   );
                 }
                 if (notesWidget != null) {
@@ -2007,30 +2194,30 @@ class CommentaryListBaseState extends State<CommentaryListBase>
                 return OtzariaEmptyState(
                   isCompact: true,
                   icon: OtzariaIcons.links_24_regular,
-                  title: hasAnyCommentaryLinks
+                  title: noCommentatorsAtAll
+                      ? 'אין מפרשים לספר זה'
+                      : hasAnyCommentaryLinks
                       ? 'לא נמצאו מפרשים מהנבחרים לקטע זה'
                       : 'לא נמצאו מפרשים לקטע הנבחר',
                 );
               }
 
               final commentaryWidget = FutureBuilder<List<Link>>(
-                future: _getCachedLinks(
-                  currentIndexes,
-                  state.links,
-                  selectedCommentators,
-                  effectiveTypes,
-                ),
+                future: linksFuture,
                 builder: (context, thisLinksSnapshot) {
                   final linksReady =
                       thisLinksSnapshot.connectionState == ConnectionState.done;
                   if (!linksReady) _groupsReady = false;
+                  if (linksReady) {
+                    _searchLinks = thisLinksSnapshot.data ?? const [];
+                    _scheduleSearchCompute();
+                  }
                   if (!thisLinksSnapshot.hasData) {
                     // רק אם יש קישורים רלוונטיים, מציג אנימציית טעינה
                     return _buildSkeletonLoading();
                   }
                   if (thisLinksSnapshot.data!.isEmpty) {
                     _orderedLinks = [];
-                    _scheduleSearchCompute();
                     if (linksReady) _pendingScrollTarget = null;
                     // רשימה ריקה כאן נובעת מסינון הסוגים בלבד (יש קישורים
                     // רלוונטיים), ולכן מסבירים במקום להציג ריק בלי הסבר.
@@ -2050,7 +2237,6 @@ class CommentaryListBaseState extends State<CommentaryListBase>
                     _schedulePendingCommentatorScroll();
                   }
 
-                  _scheduleSearchCompute();
                   _syncItemKeys(data);
                   pruneCommentaryExpansionStates(_expansionStates, data);
 
@@ -2059,20 +2245,17 @@ class CommentaryListBaseState extends State<CommentaryListBase>
                   // שכותבת ללוח את הבחירה כמות שהיא — גם כשהיא ריקה (#674).
                   return SelectionCopyShortcuts(
                     onCopy: () async {
-                      // בחירה החוצה כמה מפרשים — לא מייחסים כותרת מקור
-                      // (היא הייתה משתייכת למפרש בודד בלבד).
-                      final link = selectionSpansMultipleItems(_itemKeys)
-                          ? null
-                          : _lastSelectedLink.value ?? _singleSelectedLink();
+                      final selection = _selectionForCopy(
+                        _savedSelectedText.value,
+                        _lastSelectedLink.value,
+                      );
                       final guard = await _multiItemCopyGuard();
                       if (!context.mounted) return;
                       await ContextMenuUtils.copyFormattedText(
                         context: context,
-                        savedSelectedText: _restoreLineBreaks(
-                          _savedSelectedText.value,
-                        ),
+                        savedSelectedText: selection.text,
                         fontSize: widget.fontSize,
-                        link: link,
+                        link: selection.link,
                         protection: guard?.protection,
                         segmentCount: guard?.segmentCount,
                       );
@@ -2093,8 +2276,17 @@ class CommentaryListBaseState extends State<CommentaryListBase>
                           if (snapshot.hasError) {
                             _groupsReady = false;
                             _pendingScrollTarget = null;
-                            return Center(
-                              child: Text('שגיאה: ${snapshot.error}'),
+                            return OtzariaErrorState(
+                              title: CommonMessages.loadFailed,
+                              details: snapshot.error,
+                              isCompact: true,
+                              actions: [
+                                ActionButton.neutral(
+                                  text: 'נסה שוב',
+                                  icon: FluentIcons.arrow_clockwise_24_regular,
+                                  onPressed: _retryGrouping,
+                                ),
+                              ],
                             );
                           }
                           final bookScope = (
@@ -2134,44 +2326,48 @@ class CommentaryListBaseState extends State<CommentaryListBase>
                             _schedulePendingCommentatorScroll();
                           }
 
-                          Widget buildList(
-                            ScrollPhysics physics,
-                          ) => ScrollablePositionedList.builder(
-                            itemScrollController: _itemScrollController,
-                            itemPositionsListener: _itemPositionsListener,
-                            listController: _listController,
-                            restorePosition: widget.shrinkWrap,
-                            findChildIndexCallback: (key) =>
-                                _flatIndexByKey[key],
-                            initialScrollIndex: flatItems.isEmpty
-                                ? 0
-                                : _lastScrollIndex.clamp(
-                                    0,
-                                    flatItems.length - 1,
-                                  ),
-                            physics: physics,
-                            shrinkWrap: widget.shrinkWrap,
-                            itemCount: flatItems.length,
-                            itemBuilder: (context, index) {
-                              final item = flatItems[index];
-                              final link = item.link;
-                              final child = link == null
-                                  ? _buildGroupHeader(item.group)
-                                  : _buildLinkItem(item.group, link, state);
-                              return KeyedSubtree(
-                                key: _flatItemKey(item),
-                                child: item.showDivider
-                                    ? Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          child,
-                                          const Divider(height: 1),
-                                        ],
-                                      )
-                                    : child,
+                          Widget buildList(ScrollPhysics physics) =>
+                              ScrollablePositionedList.builder(
+                                itemScrollController: _itemScrollController,
+                                itemPositionsListener: _itemPositionsListener,
+                                listController: _listController,
+                                restorePosition: widget.shrinkWrap,
+                                findChildIndexCallback: (key) =>
+                                    _flatIndexByKey[key],
+                                initialScrollIndex: flatItems.isEmpty
+                                    ? 0
+                                    : _lastScrollIndex.clamp(
+                                        0,
+                                        flatItems.length - 1,
+                                      ),
+                                physics: physics,
+                                shrinkWrap: widget.shrinkWrap,
+                                itemCount: flatItems.length,
+                                itemBuilder: (context, index) {
+                                  final item = flatItems[index];
+                                  final link = item.link;
+                                  final child = link == null
+                                      ? _buildGroupHeader(item.group)
+                                      : _buildLinkItem(
+                                          item.group,
+                                          link,
+                                          item.previousVisibleLink,
+                                          state,
+                                        );
+                                  return KeyedSubtree(
+                                    key: _flatItemKey(item),
+                                    child: item.showDivider
+                                        ? Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              child,
+                                              const Divider(height: 1),
+                                            ],
+                                          )
+                                        : child,
+                                  );
+                                },
                               );
-                            },
-                          );
                           final listView = widget.handOffEdgeDragsToParent
                               ? EdgeDragHandoff(
                                   builder: (_, physics) => buildList(physics),
@@ -2186,9 +2382,6 @@ class CommentaryListBaseState extends State<CommentaryListBase>
                             autofocus: widget.autofocus,
                             scrollController: _itemScrollController,
                             onNavigationStart: _cancelPendingNavigation,
-                            maxSpeed: 10000.0,
-                            curve: 10.0,
-                            accelerationFactor: 312.5,
                             onKeyEvent: (_, event) =>
                                 ContextMenuUtils.reportCommentaryErrorShortcut(
                                   context,
@@ -2202,20 +2395,27 @@ class CommentaryListBaseState extends State<CommentaryListBase>
                             child: RtlSelectionShortcuts(
                               child: SelectionArea(
                                 key: _selectionAreaKey,
+                                focusNode: _selectionAreaFocusNode,
                                 contextMenuBuilder: (context, _) =>
                                     const SizedBox.shrink(),
                                 onSelectionChanged: (selection) =>
                                     _onListSelectionChanged(
                                       selection?.plainText,
                                     ),
-                                child: ScrollablePositionedListScrollbar(
-                                  scrollController: _itemScrollController,
-                                  itemCount: flatItems.length,
-                                  onNavigationStart: _cancelPendingNavigation,
-                                  child: SmoothWheelScroll(
-                                    child: constrainToContentWidth(
-                                      _trackHeaderScroll(listView),
-                                      widget.contentMaxWidth,
+                                child: PenSelectionGestures(
+                                  onSelectionChanged: (selection) =>
+                                      _onListSelectionChanged(
+                                        selection?.plainText,
+                                      ),
+                                  child: ScrollablePositionedListScrollbar(
+                                    scrollController: _itemScrollController,
+                                    itemCount: flatItems.length,
+                                    onNavigationStart: _cancelPendingNavigation,
+                                    child: SmoothWheelScroll(
+                                      child: constrainToContentWidth(
+                                        _trackHeaderScroll(listView),
+                                        widget.contentMaxWidth,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -2311,7 +2511,9 @@ class CommentaryListBaseState extends State<CommentaryListBase>
             mainAxisSize: MainAxisSize.min,
             children: [
               Padding(
-                padding: const EdgeInsets.all(8.0),
+                padding: EdgeInsets.all(
+                  AppDensity.of(context).spacing(AppTokens.spaceSM),
+                ),
                 child: _showSearchField
                     ? _buildSearchFieldRow()
                     : _buildButtonsRow(selectedCommentators),
@@ -2326,7 +2528,9 @@ class CommentaryListBaseState extends State<CommentaryListBase>
               // כפתור גלובלי מעל הרשימה
               if (selectedCommentators.isNotEmpty)
                 Padding(
-                  padding: const EdgeInsets.all(8.0),
+                  padding: EdgeInsets.all(
+                    AppDensity.of(context).spacing(AppTokens.spaceSM),
+                  ),
                   child: Align(
                     alignment: Alignment.centerRight,
                     child: IconButton(
@@ -2357,9 +2561,12 @@ class CommentaryListBaseState extends State<CommentaryListBase>
       shrinkWrap: true,
       physics: const NeverScrollableScrollPhysics(),
       itemCount: 4, // מציג 4 שלדים של פרשנויות
-      itemBuilder: (context, index) => const Padding(
-        padding: EdgeInsets.symmetric(horizontal: 16.0, vertical: 12.0),
-        child: Column(
+      itemBuilder: (context, index) => Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: 16.0,
+          vertical: AppDensity.of(context).spacing(AppTokens.spaceSMD),
+        ),
+        child: const Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             // כותרת הפרשן
@@ -2369,790 +2576,6 @@ class CommentaryListBaseState extends State<CommentaryListBase>
           ],
         ),
       ),
-    );
-  }
-}
-
-/// כותרת קבוצת מפרשים ברשימה השטוחה — לחיצה מרחיבה/מכווצת דרך ההורה,
-/// בלי להפריע לבחירת טקסט והעתקה (במקום ExpansionTile).
-class _CommentaryGroupHeader extends StatelessWidget {
-  final String bookTitle;
-  final double fontSize;
-  final bool isExpanded;
-  final VoidCallback onTap;
-
-  const _CommentaryGroupHeader({
-    super.key,
-    required this.bookTitle,
-    required this.fontSize,
-    required this.isExpanded,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 12.0),
-        child: Row(
-          children: [
-            ExpandingChevron(
-              isExpanded: isExpanded,
-              style: ExpandingChevronStyle.tree,
-              size: 20,
-              color: Theme.of(
-                context,
-              ).colorScheme.onSurface.withValues(alpha: 0.6),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: BlocBuilder<SettingsBloc, SettingsState>(
-                builder: (context, settingsState) {
-                  String displayTitle = bookTitle;
-                  if (settingsState.replaceHolyNames) {
-                    displayTitle = utils.replaceHolyNames(
-                      displayTitle,
-                      style: settingsState.holyNameStyle,
-                    );
-                  }
-                  return Text(
-                    displayTitle,
-                    style: TextStyle(
-                      fontSize: fontSize * 0.85,
-                      fontWeight: FontWeight.bold,
-                      fontVariations: AppFonts.boldFontVariations(
-                        settingsState.commentatorsFontFamily,
-                      ),
-                      fontFamily: AppFonts.renderFontFamily(
-                        settingsState.commentatorsFontFamily,
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// קטע מפרש בודד ברשימה השטוחה. פריט עצמאי ברשימה — נבנה רק כשהוא נגלל
-/// לתצוגה, כך שפתיחת קטע עם המון מפרשים אינה בונה את כולם בבת אחת.
-class _CommentaryLinkItem extends StatefulWidget {
-  final Link link;
-
-  /// הפריט המוצג הקודם באותה קבוצה; כותרת זהה לשלו אינה מוצגת שוב (#4616).
-  final Link? previousLink;
-  final double fontSize;
-  final Function(OpenedTab) openBookCallback;
-  final TextDisplayProfile displayProfile;
-  final TextDisplayProfile copyDisplayProfile;
-  final bool showSearch;
-  final ValueListenable<String> searchQueryListenable;
-  final ValueListenable<int> currentSearchIndexListenable;
-  final ValueListenable<int> totalSearchResultsListenable;
-  final int Function(Link) getItemSearchIndex;
-  final void Function(Link, int) updateSearchResultsCount;
-  final void Function(Link, List<String>)? updateSearchSnippets;
-  final Map<String, GlobalKey> itemKeys;
-  final String Function(Link) getLinkKey;
-  final Future<CommentaryCopyGuard?> Function() multiItemCopyGuard;
-  final ValueListenable<String?> savedSelectedTextListenable;
-  final ValueListenable<Link?> lastSelectedLinkListenable;
-
-  /// הערות ספר המפרש, ממופתחות לפי שורה. אותו Future משותף לכל הקטעים.
-  final Future<CommentaryNotesByLine> personalNotes;
-
-  /// נקרא בלחיצת עכבר על פריט מפרש — לסימון המפרש הנבחר לייחוס העתקה.
-  final void Function(Link link)? onLinkPointerDown;
-
-  /// מדווח את הטקסט המרונדר של פריט מפרש — לשחזור מעברי שורה בהעתקה.
-  final void Function(Link link, String renderedPlainText)? onLinkRendered;
-
-  /// מדווח את כותרת הפריט המרונדרת (displayReference) — לשחזור מעברי שורה.
-  final void Function(Link link, String renderedTitle)? onLinkTitleRendered;
-
-  /// משחזר מעברי שורה בטקסט נבחר רב-שורתי (להעתקה מתפריט ההקשר).
-  final String? Function(String?)? restoreLineBreaks;
-
-  /// מחרוזת להדגשה מה-BLoC החיצוני, ללא שדה החיפוש הפנימי.
-  final ValueListenable<String>? highlightQueryListenable;
-  final void Function(Link link, int lineNumber)? onOpenPersonalNote;
-
-  /// מכריע אם להציג את כותרת המקור (מקבל את הכותרת ללא אות העוגן).
-  /// null = הצג תמיד.
-  final bool Function(String displayTitle)? shouldShowItemTitle;
-
-  const _CommentaryLinkItem({
-    super.key,
-    required this.link,
-    this.previousLink,
-    required this.fontSize,
-    required this.openBookCallback,
-    required this.displayProfile,
-    required this.copyDisplayProfile,
-    required this.showSearch,
-    required this.searchQueryListenable,
-    required this.currentSearchIndexListenable,
-    required this.totalSearchResultsListenable,
-    required this.getItemSearchIndex,
-    required this.updateSearchResultsCount,
-    this.updateSearchSnippets,
-    required this.itemKeys,
-    required this.getLinkKey,
-    required this.multiItemCopyGuard,
-    required this.savedSelectedTextListenable,
-    required this.lastSelectedLinkListenable,
-    required this.personalNotes,
-    this.onLinkPointerDown,
-    this.onLinkRendered,
-    this.onLinkTitleRendered,
-    this.restoreLineBreaks,
-    this.highlightQueryListenable,
-    this.onOpenPersonalNote,
-    this.shouldShowItemTitle,
-  });
-
-  @override
-  State<_CommentaryLinkItem> createState() => _CommentaryLinkItemState();
-}
-
-class _CommentaryLinkItemState extends State<_CommentaryLinkItem> {
-  Future<void> _copySelection(
-    BuildContext menuContext,
-    String? savedText,
-    Link link, {
-    bool removeNikud = false,
-  }) async {
-    final guard = await widget.multiItemCopyGuard();
-    if (!menuContext.mounted) return;
-    await ContextMenuUtils.copyFormattedText(
-      context: menuContext,
-      savedSelectedText: _restoreLineBreaks(savedText),
-      fontSize: widget.fontSize,
-      link: link,
-      removeNikud: removeNikud,
-      protection: guard?.protection,
-      segmentCount: guard?.segmentCount,
-    );
-  }
-
-  /// פריטי התוספים בהקשרי המפרש. עם סימון — על המפרש המסומן, כמו בהעתקה.
-  List<AppContextMenuEntry> _pluginEntries(
-    BuildContext menuContext,
-    String? selectedText,
-  ) {
-    if (!hasPluginContextMenuItems) return const [];
-    final state = context.read<TextBookBloc>().state;
-    if (state is! TextBookLoaded) return const [];
-    final text = _restoreLineBreaks(selectedText) ?? '';
-    final link = text.trim().isEmpty
-        ? widget.link
-        : widget.lastSelectedLinkListenable.value ?? widget.link;
-    return buildCommentaryPluginMenuEntries(
-      target: commentaryTargetForLink(link),
-      mainBook: (
-        book: state.book,
-        currentRef: state.currentTitle,
-        sectionIndex: link.index1 - 1,
-        pageNumber: null,
-      ),
-      selectedText: text,
-      // בחירה החוצה כמה מפרשים כפופה למגבלה המחמירה שביניהם, כמו בהעתקה.
-      copyGuard: () async =>
-          await widget.multiItemCopyGuard() ??
-          (
-            protection: await BookProtectionRepository.instance.forLink(link),
-            segmentCount: countTextSegments(text),
-          ),
-      menuContext: menuContext,
-      readerState: state,
-    );
-  }
-
-  String? _restoreLineBreaks(String? text) =>
-      (widget.restoreLineBreaks ?? (s) => s)(text);
-
-  /// פותח את יעד הקישור בכרטיסייה חדשה (טקסט או PDF, לפי תבנית הפתיחה).
-  Future<void> _navigateToLink(Link link) async {
-    final tab = await buildLinkTargetTab(link);
-    if (!mounted) return;
-    widget.openBookCallback(tab);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final link = widget.link;
-    final Widget itemContent = ValueListenableBuilder<String?>(
-      valueListenable: widget.savedSelectedTextListenable,
-      child: Padding(
-        key: widget.itemKeys[widget.getLinkKey(link)],
-        padding: const EdgeInsetsDirectional.only(
-          start: 32.0,
-          end: 16.0,
-          bottom: 8.0,
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            BlocBuilder<SettingsBloc, SettingsState>(
-              builder: (context, settingsState) {
-                final previousLink = widget.previousLink;
-                return FutureBuilder<String>(
-                  future: previousLink?.displayReference,
-                  builder: (context, previousSnapshot) => FutureBuilder<String>(
-                    future: link.displayReference,
-                    builder: (context, snapshot) {
-                      String displayTitle =
-                          snapshot.data ?? link.fallbackDisplayReference;
-                      final repeatsPrevious =
-                          previousLink != null &&
-                          displayTitle ==
-                              (previousSnapshot.data ??
-                                  previousLink.fallbackDisplayReference);
-                      final showTitle =
-                          !repeatsPrevious &&
-                          (widget.shouldShowItemTitle?.call(displayTitle) ??
-                              true);
-                      // קישור עם עוגן-מילה: אות הסימון שמופיעה בגוף הטקסט
-                      // נשמרת גם כשהכותרת מוסתרת — היא הקישור הוויזואלי להערה.
-                      final markerText = link.anchorStart != null
-                          ? anchorMarkerText(link)
-                          : null;
-                      if (!showTitle && markerText == null) {
-                        // דיווח ריק דורס כותרת שדווחה קודם — לשחזור העתקה נכון.
-                        WidgetsBinding.instance.addPostFrameCallback((_) {
-                          if (!mounted) return;
-                          widget.onLinkTitleRendered?.call(link, '');
-                        });
-                        return const SizedBox.shrink();
-                      }
-                      if (!showTitle) {
-                        displayTitle = markerText!;
-                      } else if (markerText != null) {
-                        displayTitle = '$markerText $displayTitle';
-                      }
-                      if (settingsState.replaceHolyNames) {
-                        displayTitle = utils.replaceHolyNames(
-                          displayTitle,
-                          style: settingsState.holyNameStyle,
-                        );
-                      }
-                      final reportedTitle = displayTitle;
-                      WidgetsBinding.instance.addPostFrameCallback((_) {
-                        if (!mounted) return;
-                        widget.onLinkTitleRendered?.call(link, reportedTitle);
-                      });
-                      return Padding(
-                        padding: const EdgeInsets.only(top: 8.0, bottom: 4.0),
-                        child: Text(
-                          displayTitle,
-                          style: TextStyle(
-                            fontSize: widget.fontSize * 0.75,
-                            fontWeight: FontWeight.normal,
-                            fontFamily: AppFonts.renderFontFamily(
-                              settingsState.commentatorsFontFamily,
-                            ),
-                            color: Theme.of(
-                              context,
-                            ).colorScheme.onSurface.withValues(alpha: 0.5),
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                );
-              },
-            ),
-            AnimatedBuilder(
-              animation: Listenable.merge([
-                widget.searchQueryListenable,
-                widget.currentSearchIndexListenable,
-                widget.totalSearchResultsListenable,
-                if (widget.highlightQueryListenable != null)
-                  widget.highlightQueryListenable!,
-              ]),
-              builder: (context, _) {
-                // שדה החיפוש הפנימי גובר כשהוקלד בו; כשהוא ריק נופלים
-                // להדגשת מונח החיפוש החיצוני (מתוצאה שנחתה בהערה).
-                final internalQuery = widget.showSearch
-                    ? widget.searchQueryListenable.value
-                    : '';
-                final searchQuery = internalQuery.isNotEmpty
-                    ? internalQuery
-                    : (widget.highlightQueryListenable?.value ?? '');
-                final currentSearchIndex =
-                    (widget.showSearch ||
-                        widget.highlightQueryListenable != null)
-                    ? widget.getItemSearchIndex(link)
-                    : 0;
-                return AppContextMenuRegion(
-                  // ריחוף מקדים את טעינת קישורי קטע היעד, כדי שהתפריט
-                  // ייבנה מוכן. הלחיצה מכסה מגע/עט, שאין בהם ריחוף.
-                  onHoverEnter: () =>
-                      TargetLineLinksService.instance.prefetchOnHover(link),
-                  onSecondaryTapDown: (_) =>
-                      TargetLineLinksService.instance.prefetch(link),
-                  // לחיצה ימנית על הטקסט המסומן בפועל לא תשחרר את הבחירה
-                  // (התנהגות ברירת המחדל של SelectableRegion ב-Windows);
-                  // לחיצה על חלק לא-מסומן מבטלת כרגיל. אין כאן מעקב
-                  // פר-שורה — הבחירה מנוהלת ע"י SelectionArea יחיד — לכן
-                  // מחשבים את קטע הבחירה ישירות מול הפסקה שעליה לחצו.
-                  shouldPreserveSelectionOnSecondaryTap: (globalPosition) {
-                    final selected = widget.savedSelectedTextListenable.value;
-                    if (selected == null || selected.isEmpty) {
-                      return false;
-                    }
-                    final root = context.findRenderObject();
-                    if (root == null) return true; // סלחני
-                    return clickIsOnSelectionWithinArea(
-                          root: root,
-                          globalPosition: globalPosition,
-                          selectedText: selected,
-                        ) ??
-                        true; // לא הוכרע — סלחני
-                  },
-                  menuBuilder: (menuCtx, _) {
-                    final savedTextAtBuild = captureSelectedTextForMenu(
-                      widget.savedSelectedTextListenable,
-                    );
-                    return ContextMenuUtils.buildCommentaryContextMenu(
-                      context: menuCtx,
-                      link: link,
-                      openBookCallback: widget.openBookCallback,
-                      fontSize: widget.fontSize,
-                      displayProfile: widget.displayProfile,
-                      copyDisplayProfile: widget.copyDisplayProfile,
-                      savedSelectedText: savedTextAtBuild,
-                      onNavigateToLink: _navigateToLink,
-                      onCopySelected: () => _copySelection(
-                        menuCtx,
-                        savedTextAtBuild,
-                        // במצב הפאנל/כרטיסייה אין מעקב פר-פריט אחר
-                        // המפרש הנבחר (אין SelectionArea פר-פריט), לכן
-                        // נופלים חזרה ל-link של הפריט שעליו נפתח התפריט.
-                        widget.lastSelectedLinkListenable.value ?? link,
-                      ),
-                      onCopySelectedWithoutNikud: () => _copySelection(
-                        menuCtx,
-                        savedTextAtBuild,
-                        widget.lastSelectedLinkListenable.value ?? link,
-                        removeNikud: true,
-                      ),
-                    )..addAll(_pluginEntries(menuCtx, savedTextAtBuild));
-                  },
-                  child: CommentaryContent(
-                    key: ValueKey(widget.getLinkKey(link)),
-                    link: link,
-                    fontSize: widget.fontSize,
-                    openBookCallback: widget.openBookCallback,
-                    displayProfile: widget.displayProfile,
-                    searchQuery: searchQuery,
-                    currentSearchIndex: currentSearchIndex,
-                    onSearchResultsCountChanged:
-                        (widget.showSearch ||
-                            widget.highlightQueryListenable != null)
-                        ? (count) =>
-                              widget.updateSearchResultsCount(link, count)
-                        : null,
-                    onSearchSnippetsChanged:
-                        widget.showSearch && widget.updateSearchSnippets != null
-                        ? (snippets) =>
-                              widget.updateSearchSnippets!(link, snippets)
-                        : null,
-                    onRendered: (text) =>
-                        widget.onLinkRendered?.call(link, text),
-                    personalNotes: widget.personalNotes,
-                    onOpenPersonalNote: widget.onOpenPersonalNote,
-                  ),
-                );
-              },
-            ),
-          ],
-        ),
-      ),
-      builder: (context, selectedText, child) => child!,
-    );
-
-    // הרשימה כולה עטופה ב-SelectionArea יחיד (בפאנל/בכרטיסייה/בתצוגה
-    // המשולבת), ולכן מחזירים את התוכן ישירות — בלי SelectionArea
-    // פר-פריט (שהיה הופך כל פריט ל"בלוק אטום" בבחירת מקלדת). עוטפים
-    // ב-Listener שקוף כדי לזהות על איזה מפרש לחץ המשתמש (לייחוס בהעתקת
-    // מקלדת Ctrl+C, שאין לה פריט-יעד).
-    return Listener(
-      onPointerDown: (_) => widget.onLinkPointerDown?.call(link),
-      child: itemContent,
-    );
-  }
-}
-
-/// עוגני הקישורים של שורה [lineIndex] בספר, בסדר שה-href של הסמנים מפנה אליו.
-List<Link> _bookAnchorLinksAt(TextBookLoaded state, int lineIndex) =>
-    (state.linksByLine[lineIndex + 1] ?? const <Link>[])
-        .where((link) => link.anchorStart != null)
-        .toList();
-
-/// גוף ההערה [note] של שורה [lineIndex] עם חלקי עוגני השורה שבו, כמו בגוף הספר.
-@visibleForTesting
-String noteBodyWithAnchors(
-  TextBookLoaded state,
-  int lineIndex,
-  int note,
-  String body,
-) {
-  if (!state.bodyDisplayProfile.showAnchorMarkers ||
-      state.book.versionTitle != null) {
-    return body;
-  }
-  final anchorLinks = _bookAnchorLinksAt(state, lineIndex);
-  if (anchorLinks.isEmpty) return body;
-  return injectLinkAnchorMarkers(
-    rawLine: body,
-    anchorLinks: anchorLinks,
-    styleIndexByCommentator: anchorStyleIndexByCommentator(anchorLinks),
-    lineIndex: lineIndex,
-    notes: state.bookNotes.notesAt(lineIndex),
-    note: note,
-  );
-}
-
-/// תצוגת המפרש הוירטואלי 'הערות' — מציגה את גוף ההערות ה-inline
-/// (<i class="footnote">) של השורות הנבחרות כאילו היו רשימת מפרשים.
-class _NotesCommentaryWidget extends StatefulWidget {
-  final List<String> notes;
-
-  /// מונח החיפוש של הרשימה — גם תוצאת חיפוש בספר שנחתה בהערה.
-  final String searchQuery;
-
-  /// הספר שבו נחפש [searchQuery], כשזה מונח החיפוש בספר: ההערות מודגשות
-  /// בפרמטרים שלו (מקורב, אפשרויות, מרווח) כמו טקסט הספר.
-  final TextBookLoaded? searchedBook;
-  final double fontSize;
-
-  /// אותו פרופיל כמו טקסט המפרשים — ההערות מוצגות כמפרש.
-  final TextDisplayProfile displayProfile;
-  final Function(OpenedTab) openBookCallback;
-
-  /// מצב הספר הראשי — דרוש לדיווח על טעות (ההערות inline בתוכו).
-  final TextBookLoaded state;
-
-  /// אינדקס השורה שאליה מיוחסות ההערות המוצגות — לדיווח הטעות.
-  final int reportLineIndex;
-  final List<int> reportLineIndexes;
-  final SelectionSyncController? selectionSyncController;
-
-  const _NotesCommentaryWidget({
-    required this.notes,
-    required this.searchQuery,
-    required this.searchedBook,
-    required this.fontSize,
-    required this.displayProfile,
-    required this.openBookCallback,
-    required this.state,
-    required this.reportLineIndex,
-    required this.reportLineIndexes,
-    this.selectionSyncController,
-  });
-
-  @override
-  State<_NotesCommentaryWidget> createState() => _NotesCommentaryWidgetState();
-}
-
-class _NotesCommentaryWidgetState extends State<_NotesCommentaryWidget> {
-  String? _selectedText;
-  final Object _selectionOwner = Object();
-  // onExit של ספאן מגיע גם אחרי שהווידג'ט הוסר מהעץ, וכבר אין context.
-  late final AppWindowKeys _previewWindow;
-
-  @override
-  void initState() {
-    super.initState();
-    _previewWindow = AppWindowKeys.of(context);
-  }
-
-  void _onNotesSelectionChanged(String? text) {
-    _selectedText = text;
-    if (text != null && text.trim().isNotEmpty) {
-      widget.selectionSyncController?.activate(
-        _selectionOwner,
-        selectionText: text,
-        copyGuard: () async => (
-          protection: widget.state.protection,
-          segmentCount: countTextSegments(text),
-        ),
-      );
-    } else {
-      widget.selectionSyncController?.clear(_selectionOwner);
-    }
-  }
-
-  @override
-  void dispose() {
-    widget.selectionSyncController?.clear(_selectionOwner);
-    super.dispose();
-  }
-
-  /// הקישור של סמן `otzaria://anchor?ref=<line>_<i>` שבגוף הערה.
-  Link? _anchorLink(String url) {
-    final parts = Uri.tryParse(url)?.queryParameters['ref']?.split('_');
-    if (parts == null || parts.length != 2) return null;
-    final line = int.tryParse(parts[0]);
-    final index = int.tryParse(parts[1]);
-    if (line == null || index == null || index < 0) return null;
-    final links = _bookAnchorLinksAt(widget.state, line);
-    return index < links.length ? links[index] : null;
-  }
-
-  void _openAnchor(String url) {
-    final link = _anchorLink(url);
-    if (link == null) return;
-    LinkPreviewOverlay.dismiss(window: _previewWindow);
-    openLinkTarget(link, (tab) => widget.openBookCallback(tab));
-  }
-
-  void _previewAnchor(String url, Offset globalPosition) {
-    final link = _anchorLink(url);
-    if (link == null) return;
-    LinkPreviewOverlay.cancelScheduledHide(AppWindowKeys.of(context));
-    LinkPreviewOverlay.show(
-      context,
-      link: link,
-      globalPosition: globalPosition,
-      hoverMode: true,
-      displayProfile: widget.displayProfile,
-      onOpen: () => _openAnchor(url),
-    );
-  }
-
-  /// ההערות הן טקסט הספר עצמו: בספר מוגן Ctrl+C עובר דרך מגבלת ההעתקה.
-  Widget _notesCopyWrapper({required Widget child}) {
-    final protection = widget.state.protection;
-    final copy = !protection.isProtected
-        ? SelectionCutFallthrough(child: child)
-        : SelectionCopyShortcuts(
-            onCopy: () => ContextMenuUtils.copyFormattedText(
-              context: context,
-              savedSelectedText: _selectedText,
-              fontSize: widget.fontSize,
-              protection: protection,
-            ),
-            child: child,
-          );
-    return Focus(
-      onKeyEvent: (_, event) {
-        if (event is! KeyDownEvent ||
-            !widget.state.book.isOfficialLibraryBook ||
-            (_selectedText?.trim().isEmpty ?? true) ||
-            DynamicShortcutRegistry.instance.match(event) != null) {
-          return KeyEventResult.ignored;
-        }
-        final shortcut =
-            ShortcutValidator.getShortcutValue(
-              ShortcutValidator.reportErrorKey,
-            ) ??
-            '';
-        if (shortcut.isEmpty ||
-            !ShortcutHelper.matchesShortcut(event, shortcut)) {
-          return KeyEventResult.ignored;
-        }
-        _reportError(context);
-        return KeyEventResult.handled;
-      },
-      child: copy,
-    );
-  }
-
-  Future<void> _reportError(BuildContext reportContext) {
-    final selected = _selectedText ?? '';
-    final target = bookNoteReportTarget(
-      content: widget.state.content,
-      bookNotes: widget.state.bookNotes,
-      lineIndexes: widget.reportLineIndexes,
-      selectedText: selected,
-    );
-    final lineIndex = target?.lineIndex ?? widget.reportLineIndex;
-    final noteHtml = target?.singleNoteHtml;
-    // A displayed word may match only the parent after punctuation is hidden.
-    // Require an exact visible selection in the note as well as in its row.
-    final useNoteContext =
-        !widget.state.bookNotes.isEmpty ||
-        noteHtml == null ||
-        !buildCorrectionTemplate(noteHtml, selected).hasSelection ||
-        lineIndex < 0 ||
-        lineIndex >= widget.state.content.length ||
-        !buildCorrectionTemplate(
-          widget.state.content[lineIndex],
-          selected,
-        ).hasSelection;
-    return ErrorReportHelper.showErrorReportDialog(
-      context: reportContext,
-      selectedText: selected,
-      state: widget.state,
-      fontSize: widget.fontSize,
-      bookTitle: widget.state.book.title,
-      savedSelectedIndex: lineIndex,
-      // PR #4285: inline notes still belong to the exact source row. Only
-      // line_note or an ambiguous inline selection uses frozen note context.
-      reportContent: widget.state.bookNotes.isEmpty ? null : widget.notes,
-      reportNote: useNoteContext ? target?.contextText ?? selected : null,
-    );
-  }
-
-  /// מונח החיפוש בספר מודגש כמו בטקסט הספר; מונח משדה המפרשים — כמו במפרשים.
-  RenderSettings _renderSettings(SettingsState settingsState) {
-    final book = widget.searchedBook;
-    return RenderSettings.fromProfile(
-      widget.displayProfile,
-      searchText: widget.searchQuery,
-      currentSearchIndex: -1,
-      searchOptions: book?.searchOptions ?? const {},
-      alternativeWords: book?.alternativeWords ?? const {},
-      spacingValues: book?.spacingValues ?? const {},
-      isFuzzySearch: book?.searchMode == SearchMode.fuzzy,
-      searchMode: book?.searchMode ?? SearchMode.exact,
-      searchDistance: book?.searchDistance ?? 0,
-      matchPolicy: book?.matchPolicy ?? SearchMatchPolicy.standard,
-      isSearchResultLine:
-          book?.lineParticipatesInSearchHighlight(widget.reportLineIndex) ??
-          false,
-      fontSize: widget.fontSize * 0.85,
-      fontFamily: settingsState.commentatorsFontFamily,
-      fontWeight: settingsState.commentatorsFontBold ? FontWeight.bold : null,
-      lineHeight: settingsState.lineHeight,
-      partialWordHighlight:
-          book == null ||
-          literalPartialWordMatch(
-            widget.searchQuery,
-            wholeWord: book.searchWholeWord,
-          ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return BlocBuilder<SettingsBloc, SettingsState>(
-      builder: (context, settingsState) {
-        final renderSettings = _renderSettings(settingsState);
-        // SelectionArea משלו: הרשימה הזו מוחזרת *מחוץ* ל-SelectionArea של
-        // רשימת המפרשים (שנבנה רק סביב ה-ListView), ולכן בלעדיו לא ניתן
-        // לבחור טקסט בהערות כלל.
-        return _notesCopyWrapper(
-          child: RtlSelectionShortcuts(
-            child: SelectionArea(
-              // ביטול תפריט ברירת המחדל של Flutter — נשתמש ב-AppContextMenuRegion.
-              contextMenuBuilder: (context, _) => const SizedBox.shrink(),
-              onSelectionChanged: (selection) =>
-                  _onNotesSelectionChanged(selection?.plainText),
-              child: AppContextMenuRegion(
-                // לחיצה ימנית על טקסט מסומן לא תשחרר את הבחירה (ברירת המחדל של
-                // SelectableRegion ב-Windows); לחיצה מחוץ לבחירה מבטלת כרגיל.
-                shouldPreserveSelectionOnSecondaryTap: (globalPosition) {
-                  final selected = _selectedText;
-                  if (selected == null || selected.isEmpty) return false;
-                  final root = context.findRenderObject();
-                  if (root == null) return true;
-                  return clickIsOnSelectionWithinArea(
-                        root: root,
-                        globalPosition: globalPosition,
-                        selectedText: selected,
-                      ) ??
-                      true;
-                },
-                menuBuilder: (menuCtx, _) => [
-                  AppContextMenuEntry(
-                    label: 'העתק',
-                    icon: FluentIcons.copy_24_regular,
-                    enabled:
-                        _selectedText != null &&
-                        _selectedText!.trim().isNotEmpty,
-                    onTap: () => ContextMenuUtils.copyFormattedText(
-                      context: menuCtx,
-                      savedSelectedText: _selectedText,
-                      fontSize: widget.fontSize,
-                      protection: widget.state.protection,
-                    ),
-                  ),
-                  if (showCopyWithoutNikud(_selectedText))
-                    AppContextMenuEntry(
-                      label: 'העתק בלי ניקוד',
-                      icon: OtzariaIcons.alef_eraser_24_filled,
-                      onTap: () => ContextMenuUtils.copyFormattedText(
-                        context: menuCtx,
-                        savedSelectedText: _selectedText,
-                        fontSize: widget.fontSize,
-                        removeNikud: true,
-                        protection: widget.state.protection,
-                      ),
-                    ),
-                  if (widget.state.book.isOfficialLibraryBook) ...[
-                    const AppContextMenuEntry.divider(),
-                    AppContextMenuEntry(
-                      label: 'דווח על טעות בספר',
-                      icon: FluentIcons.error_circle_24_regular,
-                      enabled:
-                          _selectedText != null &&
-                          _selectedText!.trim().isNotEmpty,
-                      onTap: () => _reportError(menuCtx),
-                    ),
-                  ],
-                ],
-                child: SingleChildScrollView(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16.0,
-                          vertical: 12.0,
-                        ),
-                        child: Text(
-                          kNotesCommentatorTitle,
-                          style: TextStyle(
-                            fontSize: widget.fontSize * 0.85,
-                            fontWeight: FontWeight.bold,
-                            fontVariations: AppFonts.boldFontVariations(
-                              settingsState.commentatorsFontFamily,
-                            ),
-                            fontFamily: AppFonts.renderFontFamily(
-                              settingsState.commentatorsFontFamily,
-                            ),
-                          ),
-                        ),
-                      ),
-                      ...widget.notes.map((note) {
-                        return Padding(
-                          padding: const EdgeInsets.only(
-                            right: 32.0,
-                            left: 16.0,
-                            bottom: 12.0,
-                          ),
-                          child: SmartTextWidget(
-                            text: note,
-                            settings: renderSettings,
-                            onOpenBook: (tab) {
-                              if (tab is TextBookTab) {
-                                widget.openBookCallback(tab);
-                              }
-                            },
-                            onAnchorTap: _openAnchor,
-                            onAnchorHover: _previewAnchor,
-                            onAnchorHoverExit: (_) =>
-                                LinkPreviewOverlay.scheduleHide(_previewWindow),
-                          ),
-                        );
-                      }),
-                      const Divider(height: 1),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
     );
   }
 }

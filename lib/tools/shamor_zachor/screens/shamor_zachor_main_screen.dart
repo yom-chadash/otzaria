@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:flutter/material.dart';
+import 'package:otzaria/widgets/controls/app_icon_button.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:logging/logging.dart';
@@ -31,12 +32,12 @@ import 'package:otzaria/shortcuts/shortcut_helper.dart';
 import 'package:otzaria/shortcuts/shortcut_validator.dart';
 import 'package:otzaria/widgets/navigation/app_top_bar.dart';
 import 'package:otzaria/widgets/controls/segmented_control.dart';
+import 'package:otzaria/widgets/layout/side_pane_specs.dart';
 import 'package:otzaria/widgets/navigation/nav_side_panel.dart';
 import 'package:otzaria/widgets/text/otzaria_search_field.dart';
 import 'package:otzaria/shortcuts/current_window_search_activator.dart';
 import 'package:otzaria/widgets/misc/tool_ui_helpers.dart';
 import 'package:otzaria/widgets/layout/tool_scaffold.dart';
-import 'package:otzaria/theme/app_tokens.dart';
 
 /// Main screen for Shamor Zachor with Split View (Sidebar + Content)
 class ShamorZachorMainScreen extends StatefulWidget {
@@ -240,7 +241,7 @@ class _ShamorZachorMainScreenState extends State<ShamorZachorMainScreen>
               SegmentOption<String>(
                 value: 'in_progress',
                 label: 'בתהליך',
-                icon: FluentIcons.hourglass_24_regular,
+                icon: OtzariaIcons.book_progress_24_regular,
               ),
               SegmentOption<String>(
                 value: 'completed',
@@ -254,12 +255,10 @@ class _ShamorZachorMainScreenState extends State<ShamorZachorMainScreen>
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 6),
-          child: IconButton.filledTonal(
+          child: AppIconButton(
             tooltip: 'הוסף ספרים למעקב',
-            visualDensity: VisualDensity.compact,
-            style: IconButton.styleFrom(
-              shape: AppTokens.roundedShape,
-            ),
+            size: AppIconButtonSize.medium,
+            fill: AppIconButtonFill.tonal,
             onPressed: _openAddBooksDialog,
             icon: const Icon(FluentIcons.add_24_regular),
           ),
@@ -367,27 +366,39 @@ class _ShamorZachorMainScreenState extends State<ShamorZachorMainScreen>
         _selectedCategoryObject;
   }
 
-  /// פותח את הספר הרשמי [bookId] בשורת המקור [line], ומסכת בבלי לפי
-  /// הגדרת פורמט הבבלי.
+  /// פותח את הספר הרשמי [bookId] בשורת המקור [line] (או ספר PDF שבמעקב
+  /// בעמוד [line]), ומסכת בבלי לפי הגדרת פורמט הבבלי.
   Future<void> _openBookAt(int bookId, int line) async {
     final library = context.read<LibraryBloc>().state.library;
     if (library == null) {
       UiSnack.showError(ToolsMessages.libraryStillLoading);
       return;
     }
-    final book = library.getAllBooks().whereType<TextBook>().firstWhereOrNull(
-      (b) => b.source.isOfficial && b.id == bookId,
-    );
+    // מפתח שלילי הוא ספר PDF שבמעקב, ו-[line] הוא מספר העמוד.
+    final Book? book = bookId < 0
+        ? await context.read<ShamorZachorDataProvider>().findTrackedPdf(
+            bookId,
+            library.getAllBooks().whereType<PdfBook>(),
+          )
+        : library.getAllBooks().whereType<TextBook>().firstWhereOrNull(
+            (b) => b.source.isOfficial && b.id == bookId,
+          );
+    if (!mounted) return;
     if (book == null) {
-      UiSnack.showError(LibraryMessages.bookNotFoundById(bookId));
+      UiSnack.showError(
+        bookId < 0
+            ? LibraryMessages.categoryOrBookNotFound([_selectedBookName ?? ''])
+            : LibraryMessages.bookNotFoundById(bookId),
+      );
       return;
     }
-    if (await openLibraryBookPerTalmudBavliFormat(
-      context,
-      book,
-      line,
-      navigateToPositionIfReused: true,
-    )) {
+    if (book is TextBook &&
+        await openLibraryBookPerTalmudBavliFormat(
+          context,
+          book,
+          line,
+          navigateToPositionIfReused: true,
+        )) {
       return;
     }
     if (!mounted) return;
@@ -494,15 +505,17 @@ class _ShamorZachorMainScreenState extends State<ShamorZachorMainScreen>
                                     const SizedBox(width: 16),
                                   ],
                                   Expanded(
-                                    child: OtzariaSearchField(
-                                      icon: OtzariaIcons
-                                          .search_in_library_24_regular,
-                                      controller: _searchController,
-                                      focusNode: _searchFocusNode,
-                                      hintText: 'חפש...',
-                                      onChanged: _onSearchChanged,
-                                      onSubmitted: (_) => _focusWindow(),
-                                      onClear: () => _onSearchChanged(''),
+                                    child: AppTopBarField(
+                                      child: OtzariaSearchField(
+                                        icon: OtzariaIcons
+                                            .search_in_library_24_regular,
+                                        controller: _searchController,
+                                        focusNode: _searchFocusNode,
+                                        hintText: 'חפש...',
+                                        onChanged: _onSearchChanged,
+                                        onSubmitted: (_) => _focusWindow(),
+                                        onClear: () => _onSearchChanged(''),
+                                      ),
                                     ),
                                   ),
                                 ],
@@ -554,12 +567,12 @@ class _ShamorZachorMainScreenState extends State<ShamorZachorMainScreen>
       isOpen: _isSidebarVisible,
       alignment: AlignmentDirectional.centerEnd,
       paneWidth: _sidebarWidth,
-      minMainContentWidth: 320,
+      minMainContentWidth: SidePaneSpecs.shamorZachor.minMainContentWidth,
       onClose: () => _setSidebarVisible(false),
       onOpen: () => _setSidebarVisible(true),
       isResizable: true,
-      minPaneWidth: 220,
-      maxPaneWidth: 420,
+      minPaneWidth: SidePaneSpecs.shamorZachor.minPaneWidth,
+      maxPaneWidth: SidePaneSpecs.shamorZachor.maxPaneWidth,
       onPaneWidthChanged: (nextWidth) {
         _sidebarWidth = nextWidth;
       },

@@ -34,9 +34,13 @@ const Set<String> kKnownSeforimTables = {
   'link_suppressed_side',
   'book_has_links',
   'book_acronym',
+  'book_alias_rule',
   'alt_toc_structure',
   'alt_toc_entry',
   'line_alt_toc',
+  'alt_toc_entry_number',
+  'user_alt_toc_structure',
+  'user_alt_toc_entry',
   'default_commentator',
   'default_targum',
   'book_version',
@@ -45,6 +49,7 @@ const Set<String> kKnownSeforimTables = {
   'schema_meta',
   'db_meta',
   'external_link',
+  'external_default_commentator',
   // מסכמה 7; מסד בסכמה 6, מצורף או אישי עשוי שלא להכיל אותן.
   'banner',
   'book_banner',
@@ -135,6 +140,24 @@ class DbCapabilities {
       has('tocText');
   bool get hasLineAltToc => hasAltToc && has('line_alt_toc');
 
+  /// מספר הפרק של ערכי "Chapters" ("פרק ג" לפרק שידוע רק בשמו).
+  bool get hasAltTocEntryNumber =>
+      hasAltToc &&
+      hasColumn('alt_toc_entry_number', 'altTocEntryId') &&
+      hasColumn('alt_toc_entry_number', 'number');
+
+  /// כותרות חלופיות של ספרים אישיים (user_books.db), מקושרות ל-lineIndex.
+  bool get hasUserAltToc =>
+      hasBooks &&
+      hasColumn('user_alt_toc_structure', 'id') &&
+      hasColumn('user_alt_toc_structure', 'bookId') &&
+      hasColumn('user_alt_toc_entry', 'id') &&
+      hasColumn('user_alt_toc_entry', 'structureId') &&
+      hasColumn('user_alt_toc_entry', 'parentId') &&
+      hasColumn('user_alt_toc_entry', 'level') &&
+      hasColumn('user_alt_toc_entry', 'text') &&
+      hasColumn('user_alt_toc_entry', 'lineIndex');
+
   /// קישורים דורשים גם את סוגי החיבור ואת השורות שהם מצביעים עליהן.
   bool get hasLinks => hasLines && has('link') && has('connection_type');
   bool get hasLinkAnchors => hasLinks && has('link_anchor');
@@ -144,6 +167,11 @@ class DbCapabilities {
       hasLinks && has('link_range') && has('link_coverage');
   bool get hasLinkSuppressedSide => hasLinks && has('link_suppressed_side');
   bool get hasLinkBaseProvenance => hasColumn('link', 'baseProvenance');
+
+  /// הצהרות על ספרי בסיס, המשמשות לסיווג מפרשים עם מעט קישורים.
+  bool get hasBookBaseTexts =>
+      hasColumn('book_base_text', 'bookId') &&
+      hasColumn('book_base_text', 'baseBookId');
 
   /// מהדורות: book_version בלי version_line (או להפך) אינה שמישה.
   bool get hasBookVersions =>
@@ -189,6 +217,14 @@ class DbCapabilities {
   bool get hasGenerations =>
       hasBooks && has('generation') && has('book_generation');
   bool get hasAcronyms => hasBooks && has('book_acronym');
+
+  /// טבלת כללי הכינויים קיימת עם כל העמודות הדרושות לקריאה.
+  bool get hasAliasRules => const [
+    'id',
+    'kind',
+    'pattern',
+    'replacement',
+  ].every((column) => hasColumn('book_alias_rule', column));
   bool get hasDefaultCommentators => hasBooks && has('default_commentator');
   bool get hasDefaultTargums => hasBooks && has('default_targum');
   bool get hasCategoryClosure => hasCategories && has('category_closure');
@@ -212,6 +248,15 @@ class DbCapabilities {
       hasColumn('external_link', 'sourceBookId') &&
       hasColumn('external_link', 'sourceLineIndex') &&
       hasColumn('external_link', 'targetTitle');
+
+  /// מפרשי ברירת מחדל שמסד מצורף מציע לספרים במסד אחר.
+  bool get hasExternalDefaultCommentators =>
+      hasBooks &&
+      hasColumn('external_default_commentator', 'targetSource') &&
+      hasColumn('external_default_commentator', 'targetTitle') &&
+      hasColumn('external_default_commentator', 'commentatorBookId') &&
+      hasColumn('external_default_commentator', 'kind') &&
+      hasColumn('external_default_commentator', 'position');
 
   /// בודק את [db] מחדש: שתי שאילתות סכמה, בלי קריאת נתונים.
   static DbCapabilities probe(sqlite3.Database db) {

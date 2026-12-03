@@ -1,4 +1,5 @@
 import 'package:otzaria/models/books.dart';
+import 'package:otzaria/bookmarks/models/semantic_search_history.dart';
 import 'package:otzaria/bookmarks/utils/search_history_key.dart';
 import 'package:otzaria/bookmarks/utils/reading_history_key.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
@@ -53,8 +54,13 @@ class Bookmark {
   final String ref;
   final Book book;
   final List<String> commentatorsToShow;
+
+  /// [commentatorsToShow] נבחרה במפורש, גם כשהיא ריקה; ברשומה ישנה רשימה ריקה
+  /// טוענת את ברירת המחדל של הספר.
+  final bool hasExplicitCommentators;
   final int index;
   final bool isSearch;
+  final SemanticSearchHistory? semanticSearch;
   final Map<String, Map<String, bool>>? searchOptions;
   final Map<int, List<String>>? alternativeWords;
   final Map<String, String>? spacingValues;
@@ -86,6 +92,9 @@ class Bookmark {
   final Map<String, dynamic>? searchConfiguration;
   final BookmarkTargetKind targetKind;
 
+  /// כותרת בכרטיסיית מפרשי PDF, מדויקת יותר ממספר העמוד.
+  final String? pdfCommentatorsHeading;
+
   /// טקסט תיאור שהמשתמש רואה ויכול לערוך. בעת יצירה מאותחל למילים הראשונות
   /// של הקטע המסומן. null = להציג את מיקום ברירת המחדל (ref).
   final String? label;
@@ -95,19 +104,40 @@ class Bookmark {
   final DateTime? createdAt;
   final ReadingAnchor? readingAnchor;
 
+  /// הפניית סמן בשורה (סעיף בטור) מטאב שטרם הוצג; רק כשאין [readingAnchor].
+  final String? markerReference;
+
   /// [OpenedTab.historySlot] של הטאב שממנו נלכדה רשומת ההיסטוריה.
   final String? historySlot;
 
   /// מחסניות החזרה/קדימה של הקורא; נשמרות ברשומת היסטוריה בלבד.
   final Map<String, dynamic>? navigationHistory;
 
+  /// הגדרות השאילתה לשחזור, כולל רשומות שנשמרו לפני שמירת המפה המלאה.
+  SearchConfiguration get restoredSearchConfiguration {
+    final config = searchConfiguration;
+    if (config != null) {
+      // רשומה שנלכדה בזמן עריכה עלולה לשאת טווח מעודכן רק בשדה הייעודי.
+      return SearchConfiguration.fromMap(
+        config,
+      ).copyWith(proximityScope: proximityScope);
+    }
+    final mode = searchMode ?? SearchMode.advanced;
+    return SearchConfiguration(
+      searchMode: mode,
+      distance: distance ?? (mode == SearchMode.fuzzy ? kMaxFuzzyDistance : 0),
+      proximityScope: proximityScope ?? SearchScope.wordDistance,
+    );
+  }
+
   /// זהות מקום קריאה לפי ספר, סוג יעד, slot ושולחן; חיפוש לפי שאילתה וסינון.
   String get historyKey => isSearch
-      ? searchHistoryKey(
-          query: ref,
-          scopeFacets: searchScopeFacets,
-          filterFacets: searchFilterFacets,
-        )
+      ? semanticSearch?.historyKey ??
+            searchHistoryKey(
+              query: ref,
+              scopeFacets: searchScopeFacets,
+              filterFacets: searchFilterFacets,
+            )
       : readingHistoryKey(
           bookKey: bookIdentity(book),
           targetKind: targetKind.name,
@@ -132,7 +162,9 @@ class Bookmark {
     required this.book,
     required this.index,
     this.commentatorsToShow = const [],
+    this.hasExplicitCommentators = false,
     this.isSearch = false,
+    this.semanticSearch,
     this.searchOptions,
     this.alternativeWords,
     this.spacingValues,
@@ -149,9 +181,11 @@ class Bookmark {
     this.proximityScope,
     Map<String, dynamic>? searchConfiguration,
     this.targetKind = BookmarkTargetKind.book,
+    this.pdfCommentatorsHeading,
     this.label,
     this.createdAt,
     this.readingAnchor,
+    this.markerReference,
     this.historySlot,
     this.navigationHistory,
   }) : searchConfiguration = searchConfiguration == null
@@ -174,7 +208,9 @@ class Bookmark {
       book: book,
       index: index,
       commentatorsToShow: commentatorsToShow,
+      hasExplicitCommentators: hasExplicitCommentators,
       isSearch: isSearch,
+      semanticSearch: semanticSearch,
       searchOptions: searchOptions,
       alternativeWords: alternativeWords,
       spacingValues: spacingValues,
@@ -191,9 +227,11 @@ class Bookmark {
       proximityScope: proximityScope,
       searchConfiguration: searchConfiguration,
       targetKind: targetKind,
+      pdfCommentatorsHeading: pdfCommentatorsHeading,
       label: clearLabel ? null : (label ?? this.label),
       createdAt: createdAt,
       readingAnchor: readingAnchor,
+      markerReference: markerReference,
       historySlot: historySlot ?? this.historySlot,
       navigationHistory: navigationHistory ?? this.navigationHistory,
     );
@@ -205,11 +243,18 @@ class Bookmark {
       ref: json['ref'] as String,
       index: json['index'] as int,
       readingAnchor: ReadingAnchor.tryFromJson(json['readingAnchor']),
+      markerReference: json['markerReference'] is String
+          ? json['markerReference'] as String
+          : null,
       book: Book.fromJson(castMap(json['book'])),
       commentatorsToShow: (rawCommentators ?? [])
           .map((e) => e.toString())
           .toList(),
+      hasExplicitCommentators: json['hasExplicitCommentators'] == true,
       isSearch: json['isSearch'] ?? false,
+      semanticSearch: json['semanticSearch'] is Map
+          ? SemanticSearchHistory.fromJson(castMap(json['semanticSearch']))
+          : null,
       searchOptions: json['searchOptions'] != null
           ? castMap(json['searchOptions']).map(
               (key, value) => MapEntry(
@@ -277,6 +322,7 @@ class Bookmark {
               orElse: () => BookmarkTargetKind.book,
             )
           : BookmarkTargetKind.book,
+      pdfCommentatorsHeading: json['pdfCommentatorsHeading'] as String?,
       label: json['label'] as String?,
       createdAt: json['createdAt'] != null
           ? DateTime.tryParse(json['createdAt'] as String)
@@ -314,8 +360,11 @@ class Bookmark {
       'book': book.toJson(),
       'index': index,
       if (readingAnchor != null) 'readingAnchor': readingAnchor!.toJson(),
+      'markerReference': ?markerReference,
       'commentatorsToShow': commentatorsToShow,
+      if (hasExplicitCommentators) 'hasExplicitCommentators': true,
       'isSearch': isSearch,
+      if (semanticSearch != null) 'semanticSearch': semanticSearch!.toJson(),
       'searchOptions': searchOptions,
       'alternativeWords': alternativeWords?.map(
         (key, value) => MapEntry(key.toString(), value),
@@ -336,6 +385,7 @@ class Bookmark {
       'searchConfiguration': searchConfiguration,
       'proximityScope': proximityScope?.name,
       'targetKind': targetKind.name,
+      'pdfCommentatorsHeading': ?pdfCommentatorsHeading,
       'label': label,
       'createdAt': createdAt?.toIso8601String(),
       'historySlot': ?historySlot,

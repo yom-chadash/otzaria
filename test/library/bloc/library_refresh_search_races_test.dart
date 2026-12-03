@@ -12,6 +12,7 @@ import 'package:otzaria/library/bloc/library_state.dart';
 import 'package:otzaria/library/hidden/hidden_library_selection.dart';
 import 'package:otzaria/library/hidden/hidden_library_store.dart';
 import 'package:otzaria/library/models/library.dart';
+import 'package:otzaria/library/models/library_match_filter.dart';
 import 'package:otzaria/models/books.dart';
 
 import '../../helpers/memory_settings_cache.dart';
@@ -22,7 +23,7 @@ class _Files extends Fake implements FileSystemData {
   @override
   String libraryPath = '.';
   @override
-  Future<Library> getLibrary() {
+  Future<Library> getLibrary({bool sharePendingReaderMetadata = false}) {
     if (!started.isCompleted) started.complete();
     return next.future;
   }
@@ -38,8 +39,7 @@ class _Repository extends DataRepository {
   String? staleFailureQuery;
 
   @override
-  Future<({List<Book> books, List<Category> categories})>
-  findBooksAndCategories(
+  Future<BooksAndCategoriesSearch> findBooksAndCategories(
     String query,
     Category? category, {
     List<String>? topics,
@@ -50,13 +50,14 @@ class _Repository extends DataRepository {
     bool extraBooksOnly = false,
     bool sortByRatio = true,
     Object? supersedeKey,
+    bool reuseCatalog = false,
   }) async {
     searches++;
     if (query == staleFailureQuery) {
       await staleFailureGate!.future;
       throw StateError('Delayed failure from a superseded search');
     }
-    final ({List<Book> books, List<Category> categories}) found;
+    final BooksAndCategoriesSearch found;
     try {
       found = await super.findBooksAndCategories(
         query,
@@ -69,6 +70,7 @@ class _Repository extends DataRepository {
         extraBooksOnly: extraBooksOnly,
         sortByRatio: sortByRatio,
         supersedeKey: supersedeKey,
+        reuseCatalog: reuseCatalog,
       );
     } on BookSearchSupersededException {
       superseded++;
@@ -149,6 +151,23 @@ void main() {
     await done;
     expect(bloc.state.searchResults, isNull);
   }
+
+  test('רענון אותה שאילתה שומר סינון תיקיות גם בתצוגה המקדימה', () async {
+    final filtered = bloc.stream.firstWhere(
+      (state) =>
+          state.selectedMatchFilters.contains(LibraryMatchFilter.folders),
+    );
+    bloc.add(const SelectMatchFilters({LibraryMatchFilter.folders}));
+    expect((await filtered).previewBook, isNull);
+
+    final done = bloc.stream.firstWhere(
+      (state) => state.searchResults != null && !state.isSearching,
+    );
+    bloc.add(const SearchBooks(showLocalHebrewBooks: false));
+    final refreshed = await done;
+    expect(refreshed.selectedMatchFilters, {LibraryMatchFilter.folders});
+    expect(refreshed.previewBook, isNull);
+  });
 
   test('failure from an older search does not replace newer results', () async {
     final failure = repo.staleFailureGate = Completer<void>();
@@ -319,6 +338,22 @@ void main() {
     },
   );
 
+  test('עדכון ספק חיצוני משאיר סינון פעיל לפי מחבר', () async {
+    const author = 'מחבר לדוגמה';
+    final book = TextBook(title: 'ספר בספרייה', author: author);
+    before.subCategories.first.books.add(book);
+    final filtered = bloc.stream.firstWhere((s) => s.authorFilter == author);
+    bloc.add(const ShowAuthorBooks(author));
+    await filtered;
+
+    bloc.add(const ExternalBooksChanged());
+    await Future<void>.delayed(Duration.zero);
+
+    expect(bloc.state.authorFilter, author);
+    expect(bloc.state.searchResults, [book]);
+    expect(repo.searches, 1);
+  });
+
   for (final hidden in [false, true]) {
     final change = hidden ? 'שינוי הסתרות' : 'רענון';
 
@@ -353,6 +388,36 @@ void main() {
       final state = await searched;
       expect(state.searchResults!.map((b) => b.title), ['מבחן א ספר']);
       expect(repo.searches, 2);
+    });
+
+    test('$change מעדכן סינון פעיל לפי מחבר על העץ החדש', () async {
+      const author = 'מחבר לדוגמה';
+      before.subCategories.first.books.add(
+        TextBook(title: 'ספר ישן', author: author),
+      );
+      final filtered = bloc.stream.firstWhere((s) => s.authorFilter == author);
+      bloc.add(const ShowAuthorBooks(author));
+      expect((await filtered).searchResults!.single.title, 'ספר ישן');
+
+      await startChange();
+      final changed = bloc.stream.firstWhere(
+        (s) => !identical(s.library, before),
+      );
+      final after = _library();
+      final newBook = TextBook(
+        title: 'ספר חדש',
+        author: '$author, מחבר נוסף',
+        authorNames: const [author, 'מחבר נוסף'],
+      );
+      after.subCategories.last.books.add(newBook);
+      files.next.complete(after);
+      await changed;
+      await Future<void>.delayed(Duration.zero);
+
+      expect(bloc.state.authorFilter, author);
+      expect(bloc.state.searchResults, [newBook]);
+      expect(bloc.state.previewBook, same(newBook));
+      expect(repo.searches, 1);
     });
 
     test('ניקוי האיתור בזמן $change אינו מחזיר תוצאות', () async {

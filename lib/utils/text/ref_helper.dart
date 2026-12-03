@@ -7,6 +7,8 @@ import 'package:otzaria/data/data_providers/user_books_database_holder.dart';
 import 'package:otzaria/migration/database/repository/seforim_repository.dart';
 import 'package:otzaria/models/book_source.dart';
 import 'package:otzaria/models/books.dart';
+import 'package:otzaria/pdf_book/utils/pdf_outline_page_lookup.dart';
+import 'package:otzaria/utils/text/ref_key.dart' show isHebrewNumeral;
 import 'package:pdfrx/pdfrx.dart';
 
 Future<String> refFromIndex(
@@ -58,11 +60,10 @@ Future<String?> _lineRefFromDb(
     final dbPath = SqliteDataProvider.instance.dbPath;
     if (book.source.isOfficial && dbPath.isNotEmpty) {
       return await DbReadWorker.batched(workerMethod, {
-            'dbPath': dbPath,
-            'bookId': bookId,
-            'lineIndex': index,
-          })
-          as String?;
+        'dbPath': dbPath,
+        'bookId': bookId,
+        'lineIndex': index,
+      }) as String?;
     }
     return await direct(repository, bookId);
   } catch (_) {
@@ -75,7 +76,12 @@ Future<String?> _lineRefFromDb(
 /// חישוב מיידי בלי `await` (למשל תווית יעד ברחיפה מעל פס הגלילה), והחישוב
 /// עצמו נעשה במבנה עזר שנבנה פעם אחת לכל עץ, כי היא נקראת בכל גלילה.
 String refFromTocList(int index, List<TocEntry> toc) =>
-    (_tocRefLookups[toc] ??= _TocRefLookup(toc)).refAt(index);
+    headingPathFromTocList(index, toc).join(', ');
+
+/// שרשרת הכותרות של שורה [index], מהעליונה לעמוקה — אותה כתובת כמו
+/// [refFromTocList] לפני החיבור בפסיקים, כך שפסיק שבתוך כותרת אינו גבול.
+Iterable<String> headingPathFromTocList(int index, List<TocEntry> toc) =>
+    (_tocRefLookups[toc] ??= _TocRefLookup(toc)).pathAt(index);
 
 final _tocRefLookups = Expando<_TocRefLookup>();
 
@@ -176,9 +182,9 @@ class _TocRefLookup {
     );
   }
 
-  String refAt(int index) {
+  Iterable<String> pathAt(int index) {
     final lo = _countAtMost(_sortedKeys, index);
-    if (lo == 0) return '';
+    if (lo == 0) return const [];
     final root = _roots[lo - 1];
     final parts = <String>[];
     var pos = _lastPos[root];
@@ -186,7 +192,7 @@ class _TocRefLookup {
       parts.add(_entries[pos].text.trim());
       pos = _lastBelow(root, 0, _levelCount, _ranks[pos]);
     }
-    return parts.reversed.where((part) => part.isNotEmpty).join(', ');
+    return parts.reversed.where((part) => part.isNotEmpty);
   }
 }
 
@@ -240,22 +246,38 @@ String _normalizeReferenceForDisplay(String ref) {
       .map((part) => part.trim())
       .where((part) => part.isNotEmpty);
 
+  return _deduplicateHeadings(parts, _looksLikeHeadingSegment).join(', ');
+}
+
+/// מאחדת כותרות סמוכות זהות לתצוגה, בלי לפצל פסיק בתוך כותרת.
+/// ערכי מיקום מספריים זהים נשארים רמות נפרדות.
+List<String> deduplicateDisplayHeadings(Iterable<String> headings) =>
+    _deduplicateHeadings(
+      headings,
+      (part) =>
+          _looksLikeHeadingSegment(part) &&
+          !_decimalLocation.hasMatch(part) &&
+          !isHebrewNumeral(part.replaceAll(_quoteMarks, '')),
+    );
+
+List<String> _deduplicateHeadings(
+  Iterable<String> headings,
+  bool Function(String) isHeading,
+) {
   final dedupedParts = <String>[];
-  for (final part in parts) {
+  for (final part in headings) {
     if (dedupedParts.isNotEmpty &&
         dedupedParts.last == part &&
-        _looksLikeHeadingSegment(part)) {
+        isHeading(part)) {
       continue;
     }
     dedupedParts.add(part);
   }
 
-  return dedupedParts.join(', ');
+  return dedupedParts;
 }
 
-/// רכיב שנראה ככותרת TOC (מילים/טקסט ארוך) ולא כערך מיקום גימטרי קצר.
-/// "פרק א, פרק א" הוא כפל כותרות שיש לאחד; "א, א" הוא פרק א פסוק א — שתי
-/// רמות לגיטימיות שאסור למזג.
+/// כותרות כגון "פרק א" אפשר לאחד; "א, א" עשוי לציין פרק ופסוק נפרדים.
 bool _looksLikeHeadingSegment(String part) =>
     part.contains(' ') || part.length > 3;
 
@@ -349,6 +371,7 @@ List<String> _significantWordList(String s) {
 // נקרא בכל תזוזת עכבר על פס הגלילה; הידור RegExp בכל קריאה חוסם את ה-UI.
 final _nonSpacingMarks = RegExp(r'\p{Mn}', unicode: true);
 final _quoteMarks = RegExp('''['"״׳’”“`]''');
+final _decimalLocation = RegExp(r'^\d+$');
 final _wordSeparators = RegExp(r'[-–־,.]');
 final _whitespaceRun = RegExp(r'\s+');
 final _hebrewOrDigitRun = RegExp(r'[א-ת0-9]+');
@@ -436,57 +459,19 @@ String referenceFromPageNumber(
 
 /// מיפוי כתובות לעמודי PDF רבים מתוך תמונת outline אחת, בלי לסרוק אותו לכל עמוד.
 class PdfPageReferenceLookup {
-  PdfPageReferenceLookup(List<PdfOutlineNode>? outline, [String? bookTitle])
-    : _bookTitle = bookTitle {
-    final entries = <({int page, int? parent, String title})>[];
+  PdfPageReferenceLookup(List<PdfOutlineNode>? outline, [this._bookTitle])
+    : _lookup = PdfOutlinePageLookup(outline);
 
-    void collect(List<PdfOutlineNode> nodes, int? parent, int? threshold) {
-      for (final node in nodes) {
-        final page = node.dest?.pageNumber;
-        if (page == null) continue;
-        // גם אח מוקדם בעל יעד מאוחר עוצר את הסריקה המקורית של שאר האחים.
-        threshold = threshold == null ? page : max(threshold, page);
-        final index = entries.length;
-        entries.add((page: threshold, parent: parent, title: node.title));
-        collect(node.children, index, threshold);
-      }
-    }
-
-    collect(outline ?? const [], null, null);
-    final pages = <int>[];
-    final indices = <int>[];
-    int? earliestPage;
-    for (var i = entries.length - 1; i >= 0; i--) {
-      final page = entries[i].page;
-      // הביקור האחרון בסדר DFS שמותר בעמוד הוא הנתיב שנשאר בסריקה המקורית.
-      if (earliestPage != null && page >= earliestPage) continue;
-      earliestPage = page;
-      pages.add(page);
-      indices.add(i);
-    }
-    _pages = pages.reversed.toList(growable: false);
-    _indices = indices.reversed.toList(growable: false);
-    _entries = entries;
-  }
-
-  late final List<int> _pages;
-  late final List<int> _indices;
-  late final List<({int page, int? parent, String title})> _entries;
+  final PdfOutlinePageLookup _lookup;
   final String? _bookTitle;
 
   /// הכתובת של [pageNumber], גם בקריאות שאינן לפי סדר העמודים.
   String referenceAt(int pageNumber) {
-    final count = _countAtMost(_pages, pageNumber);
-    if (count == 0) return '';
-    final titles = <String>[];
-    int? current = _indices[count - 1];
-    while (current != null) {
-      final entry = _entries[current];
-      titles.add(entry.title.trim());
-      current = entry.parent;
+    final path = _lookup.pathAt(pageNumber);
+    if (_bookTitle != null && path.lastOrNull?.title.trim() == _bookTitle) {
+      path.removeLast();
     }
-    if (_bookTitle != null && titles.last == _bookTitle) titles.removeLast();
-    return titles.reversed.join(', ');
+    return path.reversed.map((node) => node.title.trim()).join(', ');
   }
 }
 

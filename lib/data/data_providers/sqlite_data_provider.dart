@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
+
 import 'package:flutter/foundation.dart'
     show ValueListenable, ValueNotifier, debugPrint, visibleForTesting;
 import 'package:otzaria/attached_libraries/repository/attached_library_registry.dart';
 import 'package:otzaria/data/data_providers/book_database_resolver.dart';
+import 'package:otzaria/core/messages/library_messages.dart';
 import 'package:otzaria/data/data_providers/book_text_reader.dart';
 import 'package:otzaria/data/data_providers/db_read_worker.dart';
 import 'package:otzaria/data/data_providers/user_books_database_holder.dart';
@@ -72,25 +74,7 @@ class SqliteDataProvider {
 
     // קוראים ממתינים לחיבור ה-RO, בלי לפתוח אותו במהלך כתיבה חיצונית.
     if (_activeWriteSessions > 0) {
-      // תקרה לקורא בלבד: session פעיל ממשיך לחסום פתיחה.
-      var polls = 0;
-      for (; _activeWriteSessions > 0 && !_isInitialized; polls++) {
-        if (polls >= _maxExternalWriteWaitPolls && !libraryReplacing) {
-          // יש לאתר close שלא קיבל reopen תואם.
-          debugPrint(
-            '⚠️ [SqliteDataProvider] initialize() חרג מתקרת ההמתנה '
-            'ל-gate ($_activeWriteSessions write-sessions פעילים, '
-            '_externalWriteGate=${_externalWriteGate == null ? "null" : "ממתין"}). '
-            'חשד לדליפת write-session — קריאות יקבלו ריק עד פתיחה-מחדש.',
-          );
-          break;
-        }
-        final gate = _externalWriteGate;
-        if (gate == null) break;
-        try {
-          await gate.future.timeout(_externalWriteWaitPollInterval);
-        } catch (_) {}
-      }
+      await _waitForExternalWrite();
       // אם החיבור נפתח מחדש — סיימנו. אם עדיין יש session פעיל (חפיפה או
       // השתהות מעבר לתקרה) — מוותרים זמנית. אחרת נופלים לאתחול הרגיל למטה.
       if (_isInitialized || _activeWriteSessions > 0) {
@@ -241,6 +225,9 @@ class SqliteDataProvider {
   /// פתח מחדש את ה-RO.
   int _activeWriteSessions = 0;
 
+  /// סשן כתיבה חיצוני מונע זמנית פתיחה של חיבור הקריאה.
+  bool get isClosedForExternalWrite => _activeWriteSessions > 0;
+
   /// gate לכתיבה חיצונית (isolate סנכרון/generator) — נוצר ב-
   /// [closeForExternalWrite] ומושלם ב-[reopenAfterExternalWrite]. קוראים
   /// מקבילים ממתינים עליו ב-[initialize] במקום לקבל null, כדי שספרים/מפרשים
@@ -276,6 +263,25 @@ class SqliteDataProvider {
     if (maxPolls != null) _maxExternalWriteWaitPolls = maxPolls;
   }
 
+  Future<bool> _waitForExternalWrite() async {
+    for (var polls = 0; ; polls++) {
+      final gate = _externalWriteGate;
+      if (gate == null) return true;
+      if (polls >= _maxExternalWriteWaitPolls && !libraryReplacing) {
+        debugPrint(
+          '[SqliteDataProvider] קורא חרג מתקרת ההמתנה לכתיבה חיצונית '
+          '($_activeWriteSessions סשנים פעילים).',
+        );
+        return false;
+      }
+      try {
+        await gate.future.timeout(_externalWriteWaitPollInterval);
+      } on TimeoutException {
+        continue;
+      }
+    }
+  }
+
   /// סוגר את חיבור ה-RO לפני שאיזולייט חיצוני (diff-sync / background sync)
   /// פותח את seforim.db לכתיבה, כדי שלא תתפוס נעילת קובץ מתנגשת.
   ///
@@ -301,10 +307,9 @@ class SqliteDataProvider {
       final findRefReleased = await FindRefDbIsolate.suspendForExternalWrite();
       final readWorkerReleased = await DbReadWorker.suspendForExternalWrite();
       if (!findRefReleased || !readWorkerReleased) {
-        final message = 'לא ניתן לשחרר את seforim.db לפני החלפת הספרייה';
         throw findRefReleased
-            ? DbReadWorkerNotReleased(message)
-            : StateError(message);
+            ? DbReadWorkerNotReleased(LibraryMessages.libraryDbBusy)
+            : LibraryDbNotReleased(LibraryMessages.libraryDbBusy);
       }
     } catch (_) {
       if (releaseOnFailure) {
@@ -350,6 +355,28 @@ class SqliteDataProvider {
     }
   }
 
+  /// מחזיר הגבלות מהמאגר הפעיל, גם כשקריאה נקטעת בהחלפת המסד.
+  Future<BookProtectionTables?> getBookProtectionTables() async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      if (!await _waitForExternalWrite()) return null;
+      if (!_isInitialized) await initialize();
+      if (_externalWriteGate != null) continue;
+
+      final current = repository;
+      try {
+        final tables = await current?.getBookProtectionTables();
+        if (_externalWriteGate == null && identical(current, repository)) {
+          return tables;
+        }
+      } on DbReadWorkerSuspended {
+        if (_externalWriteGate == null && identical(current, repository)) {
+          rethrow;
+        }
+      }
+    }
+    return null;
+  }
+
   /// Retrieves quick preview of a book (40 lines around position) for instant display
   Future<String?> getBookQuickPreview(
     String title,
@@ -389,6 +416,7 @@ class SqliteDataProvider {
     }
   }
 
+  /// [throwReadErrors] מבדיל בין כשל קריאה לספר חסר או ריק.
   Future<({int startLine, int endLine, int totalLines, String text})?>
   getBookTextRangeFromDb(
     String title, {
@@ -397,11 +425,17 @@ class SqliteDataProvider {
     int? categoryId,
     String? fileType,
     BookSource preferSource = BookSource.official,
+    bool throwReadErrors = false,
   }) async {
     if (!_isInitialized) {
       await initialize();
     }
-    if (!_isInitialized) return null;
+    if (!_isInitialized) {
+      if (throwReadErrors && isClosedForExternalWrite) {
+        throw const DbReadWorkerSuspended();
+      }
+      return null;
+    }
 
     try {
       final resolvedBook = await _resolveBookRecord(
@@ -426,6 +460,7 @@ class SqliteDataProvider {
     } on DbReadWorkerBusy {
       rethrow;
     } catch (e, st) {
+      if (throwReadErrors) rethrow;
       debugPrint(
         '[SqliteDataProvider] getBookTextRangeFromDb failed for '
         '"$title": $e\n$st',
@@ -560,32 +595,7 @@ class SqliteDataProvider {
         preferSource: preferSource,
       );
       if (resolvedBook == null) return null;
-      final migrationTocEntries = await readBookTocEntries(
-        resolvedBook.repository,
-        resolvedBook.book.id,
-      );
-
-      // Convert migration TOC entries to otzaria TOC entries
-      final Map<int, TocEntry> idToEntry = {};
-      final List<TocEntry> rootEntries = [];
-
-      for (final migrationToc in migrationTocEntries) {
-        TocEntry? parent;
-        if (migrationToc.parentId != null) {
-          parent = idToEntry[migrationToc.parentId];
-        }
-
-        final otzariaToc = migrationTocToOtzariaToc(migrationToc, parent);
-        idToEntry[migrationToc.id] = otzariaToc;
-
-        if (parent != null) {
-          parent.children.add(otzariaToc);
-        } else {
-          rootEntries.add(otzariaToc);
-        }
-      }
-
-      return rootEntries;
+      return await readBookTocTree(resolvedBook);
     } catch (e, st) {
       debugPrint(
         '[SqliteDataProvider] getBookTocFromDb failed for '
@@ -674,6 +684,37 @@ class SqliteDataProvider {
       preferSource: preferSource,
     );
   }
+}
+
+/// עץ כותרות לפי מזהה ומסד שכבר אומתו.
+Future<List<TocEntry>> readBookTocTree(
+  ResolvedDbBookRecord resolvedBook,
+) async {
+  final migrationTocEntries = await readBookTocEntries(
+    resolvedBook.repository,
+    resolvedBook.book.id,
+  );
+
+  final Map<int, TocEntry> idToEntry = {};
+  final List<TocEntry> rootEntries = [];
+
+  for (final migrationToc in migrationTocEntries) {
+    TocEntry? parent;
+    if (migrationToc.parentId != null) {
+      parent = idToEntry[migrationToc.parentId];
+    }
+
+    final otzariaToc = migrationTocToOtzariaToc(migrationToc, parent);
+    idToEntry[migrationToc.id] = otzariaToc;
+
+    if (parent != null) {
+      parent.children.add(otzariaToc);
+    } else {
+      rootEntries.add(otzariaToc);
+    }
+  }
+
+  return rootEntries;
 }
 
 /// ערכי ה-TOC של [bookId]. TOC יכול למנות אלפי שורות, ולכן אינו נקרא ב-UI

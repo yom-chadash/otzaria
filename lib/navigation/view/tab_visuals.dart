@@ -2,7 +2,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:otzaria/navigation/view/tab_thumbnail_tooltip.dart';
 import 'package:otzaria/plugins/bloc/plugin_system_bloc.dart';
+import 'package:otzaria/search/bloc/search_bloc.dart';
+import 'package:otzaria/search/bloc/search_state.dart';
+import 'package:otzaria/semantic_search/bloc/semantic_results_bloc.dart';
 import 'package:otzaria/tabs/models/combined_tab.dart';
 import 'package:otzaria/tabs/models/pdf_commentators_tab.dart';
 import 'package:otzaria/tabs/models/pdf_tab.dart';
@@ -15,6 +19,7 @@ import 'package:otzaria/tabs/models/tool_tab.dart';
 import 'package:otzaria/tools/tool_catalog_entry.dart';
 import 'package:otzaria/theme/app_surfaces.dart';
 import 'package:otzaria/utils/ui/book_format_icon.dart';
+import 'package:otzaria/widgets/feedback/loading_indicator.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 
 /// אייקון הראש של כרטיסיות שתוכנן מזוהה בו — תוצאות חיפוש ומסמכי Word,
@@ -55,6 +60,9 @@ Widget? buildTabTypeIcon(
   Color? color,
 }) {
   final resolved = color ?? Theme.of(context).colorScheme.onSurface;
+  if (tab is SearchingTab) {
+    return SearchTabLeading(tab: tab, size: size, color: resolved);
+  }
   final contentIcon = tabContentIconData(tab);
   if (contentIcon != null) {
     return Icon(contentIcon, size: size, color: resolved);
@@ -81,6 +89,58 @@ Widget? buildTabTypeIcon(
     );
   }
   return null;
+}
+
+/// אייקון הראש של כרטיסיית חיפוש, וספינר במקומו כל עוד החיפוש רץ — כך
+/// רואים מכרטיסיה אחרת אם החיפוש הסתיים (#5766).
+///
+/// ⚠️ כרטיסיית חיפוש חכם יוצרת את ה-BLoC שלה רק בהצגה הראשונה, ולכן לא
+/// נוצר כאן; מאזינים ליצירתו.
+class SearchTabLeading extends StatelessWidget {
+  final SearchingTab tab;
+  final double size;
+  final Color color;
+
+  const SearchTabLeading({
+    super.key,
+    required this.tab,
+    required this.size,
+    required this.color,
+  });
+
+  Widget _build(bool running) => running
+      ? Tooltip(
+          message: 'מחפש…',
+          child: LoadingIndicator(
+            size: size,
+            strokeWidth: LoadingIndicator.inlineStrokeWidth,
+            color: color,
+          ),
+        )
+      : Icon(OtzariaIcons.search_24_regular, size: size, color: color);
+
+  @override
+  Widget build(BuildContext context) {
+    final tab = this.tab;
+    if (tab is SemanticSearchTab) {
+      return ValueListenableBuilder<SemanticResultsBloc?>(
+        valueListenable: tab.createdResultsBlocListenable,
+        builder: (context, bloc, _) => bloc == null
+            ? _build(false)
+            : BlocSelector<SemanticResultsBloc, SemanticResultsState, bool>(
+                bloc: bloc,
+                selector: (state) =>
+                    state.status == SemanticResultsStatus.loading,
+                builder: (context, running) => _build(running),
+              ),
+      );
+    }
+    return BlocSelector<SearchBloc, SearchState, bool>(
+      bloc: tab.searchBloc,
+      selector: (state) => state.isLoading || state.isCounting,
+      builder: (context, running) => _build(running),
+    );
+  }
 }
 
 /// אותו אייקון כ-[buildTabTypeIcon], כ-[IconData] ולא כווידג'ט.
@@ -121,7 +181,7 @@ const double _kMinBookTitleBesideLocation = 24;
 
 /// כותרת מוצמדת ל-start ונדהית בסוף רק כשהיא נחתכת.
 ///
-/// כש-[location] מוצג בכותרת (ראה [tabTitleHasTwin]) הוא מה שמבדיל בין
+/// כש-[location] מוצג בכותרת (ראה [tabsWithTwinTitle]) הוא מה שמבדיל בין
 /// הכרטיסיות, ולכן כשאין מקום שם הספר מתכווץ ונדהה והמיקום נשאר שלם.
 Widget buildFadedTabTitle(
   BuildContext context,
@@ -246,26 +306,41 @@ ValueListenable<String>? liveTabTitleOf(OpenedTab tab) {
   return null;
 }
 
+/// הטולטיפ של כרטיסיה סטטית: זה שהתוסף קבע לכרטיסיה שלו, ובלעדיו הכותרת.
+String tabTooltipOf(OpenedTab tab) {
+  if (tab is CombinedTab &&
+      tab.panes.whereType<ToolTab>().any(
+        (pane) => pane.tooltipOverride != null,
+      )) {
+    return tab.panes.map(tabTooltipOf).join('\n');
+  }
+  return (tab is ToolTab ? tab.tooltipOverride : null) ?? tab.title;
+}
+
 bool _hasLiveLocation(OpenedTab tab) =>
     tab is! SearchingTab && liveTabTitleOf(tab) != null;
 
-/// האם יש בין [tabs] כרטיסיית ספר אחרת עם אותו שם כמו [tab] — אז רק המיקום
-/// בספר מבדיל ביניהן, והוא מוצג בכותרת עצמה ולא רק ב-tooltip.
-bool tabTitleHasTwin(OpenedTab tab, List<OpenedTab> tabs) =>
-    _hasLiveLocation(tab) &&
-    tabs.any(
-      (other) =>
-          !identical(other, tab) &&
-          other.title == tab.title &&
-          _hasLiveLocation(other),
-    );
+/// כרטיסיות ספר שלהן כרטיסיה אחרת עם אותו שם. המיקום בספר מבדיל ביניהן.
+Set<OpenedTab> tabsWithTwinTitle(List<OpenedTab> tabs) {
+  final firstByTitle = <String, OpenedTab>{};
+  final withTwin = Set<OpenedTab>.identity();
+  for (final tab in tabs) {
+    if (!_hasLiveLocation(tab)) continue;
+    final first = firstByTitle.putIfAbsent(tab.title, () => tab);
+    if (identical(first, tab)) continue;
+    withTwin
+      ..add(first)
+      ..add(tab);
+  }
+  return withTwin;
+}
 
 /// בונה את הזוג (כותרת מוצגת, הודעת tooltip) של כרטיסיה ומתעדכן עם הכותרת
 /// החיה; לכרטיסיה סטטית שניהם שם הכרטיסיה. משותף לפס העליון ולפס הצדדי.
 class LiveTabTitleBuilder extends StatelessWidget {
   final OpenedTab tab;
 
-  /// מציג את המיקום בספר גם בכותרת עצמה (ראה [tabTitleHasTwin]).
+  /// מציג את המיקום בספר גם בכותרת עצמה (ראה [tabsWithTwinTitle]).
   final bool showLocationInTitle;
   final Widget Function(
     BuildContext context,
@@ -287,7 +362,7 @@ class LiveTabTitleBuilder extends StatelessWidget {
     final tab = this.tab;
     final liveTitle = liveTabTitleOf(tab);
     if (liveTitle == null) {
-      return builder(context, tab.title, tab.title, null);
+      return builder(context, tab.title, tabTooltipOf(tab), null);
     }
     return ValueListenableBuilder<String>(
       valueListenable: liveTitle,
@@ -309,8 +384,8 @@ class LiveTabTitleBuilder extends StatelessWidget {
   }
 }
 
-/// עוטף כותרת כרטיסיה ב-[Tooltip] רק כשיש בו ערך: הכותרת נחתכה ברוחב הזמין,
-/// או שההודעה מוסיפה מידע שאינו מוצג (למשל המיקום הנוכחי בספר).
+/// ברצועת הכרטיסיות מציג תצוגה מקדימה; מחוץ לה מציג [Tooltip] רק לכותרת
+/// שנחתכה או להודעה המוסיפה מידע, למשל המיקום הנוכחי בספר.
 class TabTitleTooltip extends StatelessWidget {
   /// הטקסט שיוצג ב-tooltip.
   final String message;
@@ -329,6 +404,11 @@ class TabTitleTooltip extends StatelessWidget {
   /// אינו בהכרח תחת ה-[DefaultTextStyle] של הכותרת.
   final TextStyle? titleStyle;
 
+  final TooltipTriggerMode triggerMode;
+
+  /// מאפשר להפריד את מלבן הריחוף מנקודת העיגון של החלונית.
+  final BuildContext? Function()? anchorContext;
+
   final Widget child;
 
   const TabTitleTooltip({
@@ -339,6 +419,8 @@ class TabTitleTooltip extends StatelessWidget {
     this.alwaysShow = false,
     this.titleWidth,
     this.titleStyle,
+    this.triggerMode = TooltipTriggerMode.manual,
+    this.anchorContext,
   });
 
   Widget _wrapIfNeeded(
@@ -357,15 +439,24 @@ class TabTitleTooltip extends StatelessWidget {
     return _tooltip;
   }
 
-  // במגע לחיצה ארוכה פותחת את תפריט הכרטיסיה, כמו לחיצה ימנית.
   Widget get _tooltip => Tooltip(
     message: message,
-    triggerMode: TooltipTriggerMode.manual,
+    triggerMode: triggerMode,
     child: child,
   );
 
   @override
   Widget build(BuildContext context) {
+    final thumbnail = TabThumbnailScope.maybeOf(context);
+    if (thumbnail != null) {
+      return TabThumbnailTooltip(
+        source: thumbnail,
+        message: message,
+        triggerMode: triggerMode,
+        anchorContext: anchorContext,
+        child: child,
+      );
+    }
     if (alwaysShow) return _tooltip;
     final available = titleWidth;
     if (available != null) {

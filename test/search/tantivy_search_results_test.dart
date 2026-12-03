@@ -164,8 +164,12 @@ void main() {
       await settingsBloc.close();
     });
 
-    Widget buildWidget({MockSettingsBloc? overrideSettingsBloc}) {
+    Widget buildWidget({
+      MockSettingsBloc? overrideSettingsBloc,
+      ThemeData? theme,
+    }) {
       return MaterialApp(
+        theme: theme,
         home: MultiBlocProvider(
           providers: [
             BlocProvider<SearchBloc>.value(value: searchBloc),
@@ -263,6 +267,49 @@ void main() {
       expect(find.text('אוצריא'), findsWidgets);
     });
 
+    testWidgets('קפיצה לסוף אלפי תוצאות בונה רק את כרטיסי היעד '
+        '(issue #4766)', (tester) async {
+      await tester.pumpWidget(buildWidget());
+      await tester.pump();
+      searchBloc.emitState(
+        searchBloc.state.copyWith(
+          totalResults: 3000,
+          results: [
+            for (var i = 0; i < 3000; i++)
+              SearchResult(
+                id: BigInt.from(i + 1),
+                title: 'ספר $i',
+                reference: 'סימן $i',
+                text: 'טקסט ${'ארוך ' * (i % 9)}$i',
+                segment: BigInt.from(i),
+                isPdf: false,
+                filePath: 'book_$i.txt',
+                mergedCount: 1,
+                merged: const [],
+                textStatus: TextStatus.ok,
+                continuesToNextLine: false,
+              ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      var cardBuilds = 0;
+      debugOnRebuildDirtyWidget = (element, _) {
+        if (element.widget is EngineResultCard) cardBuilds++;
+      };
+      addTearDown(() => debugOnRebuildDirtyWidget = null);
+
+      final scroll = tester
+          .widget<CustomScrollView>(find.byType(CustomScrollView))
+          .controller!;
+      scroll.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+
+      // SliverList בונה בקפיצה כזו כל כרטיס שבדרך: אלפי בניות.
+      expect(cardBuilds, lessThan(200));
+    });
+
     testWidgets('גלילה לתחתית טוענת עוד תוצאות אוטומטית', (tester) async {
       await tester.pumpWidget(buildWidget());
 
@@ -351,7 +398,7 @@ void main() {
       await tester.pump();
 
       await tester.drag(find.byType(CustomScrollView), const Offset(0, -2000));
-      await tester.pump();
+      await tester.pumpAndSettle();
       final scrolledOffset = tester
           .widget<CustomScrollView>(find.byType(CustomScrollView))
           .controller!
@@ -526,6 +573,46 @@ void main() {
         _highlightedTextFromInlineSpan(highlightedResultText.text),
         'טקסט',
       );
+      // q10 B: מילת החיפוש מודגשת ואדומה, בגודל הטקסט ולא גדולה ממנו.
+      final sizes = <double?>{};
+      highlightedResultText.text.visitChildren((span) {
+        if (span is TextSpan && (span.text ?? '').isNotEmpty) {
+          sizes.add(span.style?.fontSize);
+        }
+        return true;
+      });
+      expect(sizes, hasLength(1));
+    });
+
+    testWidgets('הדגשת התקציר מתעדכנת כשצבע השגיאה בערכת הנושא משתנה', (
+      tester,
+    ) async {
+      final colors = ThemeData.light().colorScheme;
+      Future<Color?> highlightColor(Color errorColor) async {
+        await tester.pumpWidget(
+          buildWidget(
+            theme: ThemeData(colorScheme: colors.copyWith(error: errorColor)),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final snippet = tester
+            .widgetList<RichText>(find.byType(RichText))
+            .singleWhere(
+              (widget) => widget.text.toPlainText() == 'טקסט עם HTML',
+            );
+        Color? color;
+        snippet.text.visitChildren((span) {
+          if (span is TextSpan && span.text == 'טקסט') {
+            color = span.style?.color;
+            return false;
+          }
+          return true;
+        });
+        return color;
+      }
+
+      expect(await highlightColor(Colors.red), Colors.red);
+      expect(await highlightColor(Colors.purple), Colors.purple);
     });
 
     testWidgets('תוצאה שהמנוע לא קרא את הטקסט שלה מציגה הודעה ולא שורה ריקה', (

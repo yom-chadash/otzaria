@@ -7,6 +7,7 @@ import 'package:otzaria/settings/l10n/settings_language.dart';
 import 'package:otzaria/text_display/text_display_exports.dart';
 import 'package:otzaria/theme/app_fonts.dart';
 import 'package:otzaria/theme/app_seed_colors.dart';
+import 'package:otzaria/theme/layout_tokens.dart';
 import 'package:otzaria/utils/text/text_manipulation.dart' show HolyNameStyle;
 
 class SettingsState extends Equatable {
@@ -62,13 +63,13 @@ class SettingsState extends Equatable {
   final bool defaultContinuousReadingMode;
   final bool defaultSidebarOpen;
   final bool defaultCommentaryOpen;
-  final bool pinSidebar;
   final double sidebarWidth;
   final double facetFilteringWidth;
 
   /// מיקום בלוק התוצאות ממקור חיצוני (תוסף) במסך החיפוש: true — קודמות
   /// (בראש הרשימה והעץ), false — מאוחרות (בסופם; ברירת המחדל).
   final bool externalResultsFirst;
+  final bool showPersonalNotesInSearch;
   final double commentaryPaneWidth;
   final String copyWithHeaders;
   final String copyHeaderFormat;
@@ -99,6 +100,9 @@ class SettingsState extends Equatable {
 
   /// האם המשתמש בחר "צפיפות ממשק" (יש ערך שמור, גם "רגיל").
   final bool compactMenuModeIsSet;
+
+  /// במסך מלא בדסקטופ סרגל הקורא מוסתר ומוצג בריחוף בראש החלונית.
+  final bool fullscreenAutoHideToolbar;
   final bool autoSync;
 
   /// `UpdateCheckFrequency.storageValue`; ריק = ברירת המחדל.
@@ -128,6 +132,8 @@ class SettingsState extends Equatable {
   bool backupIncludes(String key) => backupSections[key] ?? true;
 
   bool get backupIncludesAllSections => backupSections.values.every((v) => v);
+
+  final bool openBooksInNewTab;
 
   /// מיקום כרטיסיות העיון: `top` ברצועת הכותרת, `side` בעמודה אנכית.
   final String readingTabsPlacement;
@@ -176,10 +182,10 @@ class SettingsState extends Equatable {
     this.defaultContinuousReadingMode = false,
     required this.defaultSidebarOpen,
     required this.defaultCommentaryOpen,
-    required this.pinSidebar,
     required this.sidebarWidth,
     required this.facetFilteringWidth,
     required this.externalResultsFirst,
+    this.showPersonalNotesInSearch = true,
     required this.commentaryPaneWidth,
     required this.copyWithHeaders,
     required this.copyHeaderFormat,
@@ -199,6 +205,7 @@ class SettingsState extends Equatable {
     this.protectedModePasswordSet = false,
     this.compactMenuMode = false,
     this.compactMenuModeIsSet = false,
+    this.fullscreenAutoHideToolbar = true,
     this.autoSync = true,
     this.updateCheckFrequency = '',
     this.restoreAllWindows = false,
@@ -209,6 +216,7 @@ class SettingsState extends Equatable {
     this.splitedView = true,
     this.libraryPath = '',
     this.hebrewBooksPath = '',
+    this.openBooksInNewTab = false,
     this.readingTabsPlacement = SettingsRepository.readingTabsPlacementTop,
     this.readingTabsColumnWidth =
         SettingsRepository.defaultReadingTabsColumnWidth,
@@ -222,6 +230,14 @@ class SettingsState extends Equatable {
   }) : textDisplayPolicy = textDisplayPolicy ?? TextDisplayPolicy.empty,
        searchResultsFontSize = searchResultsFontSize ?? fontSize;
 
+  /// מרווח השורות בפועל, לפי מצב השמירה לכל ספר.
+  double lineHeightForBook(double? bookValue) =>
+      (enablePerBookSettings ? bookValue : null) ?? lineHeight;
+
+  /// הזום המקומי נשאר פעיל גם כששמירתו לפתיחה הבאה כבויה.
+  double commentatorsFontSizeForBook(double? bookValue) =>
+      bookValue ?? commentatorsFontSize;
+
   factory SettingsState.initial() {
     return SettingsState(
       isDarkMode: false,
@@ -229,7 +245,7 @@ class SettingsState extends Equatable {
       seedColor: AppSeedColors.defaultLight,
       darkSeedColor: AppSeedColors.defaultDark,
       textMaxWidth: 0, // 0 = רוחב מלא; חיובי = רוחב יעד בפיקסלים לוגיים
-      fontSize: 16,
+      fontSize: AppFonts.defaultReadingSize,
       fontFamily: AppFonts.defaultFont,
       commentatorsFontFamily: AppFonts.defaultCommentatorsFont,
       commentatorsFontSize: 22,
@@ -242,11 +258,12 @@ class SettingsState extends Equatable {
       defaultContinuousReadingMode: false,
       defaultSidebarOpen: false,
       defaultCommentaryOpen: false,
-      pinSidebar: false,
       sidebarWidth: 300,
       facetFilteringWidth: 235,
       externalResultsFirst: false,
-      commentaryPaneWidth: 400,
+      showPersonalNotesInSearch: true,
+      commentaryPaneWidth: LayoutConstraints.commentaryPaneDefaultWidth,
+
       copyWithHeaders: 'none',
       copyHeaderFormat: 'same_line_after_brackets',
       libraryViewMode: 'grid',
@@ -296,10 +313,10 @@ class SettingsState extends Equatable {
     bool? defaultContinuousReadingMode,
     bool? defaultSidebarOpen,
     bool? defaultCommentaryOpen,
-    bool? pinSidebar,
     double? sidebarWidth,
     double? facetFilteringWidth,
     bool? externalResultsFirst,
+    bool? showPersonalNotesInSearch,
     double? commentaryPaneWidth,
     String? copyWithHeaders,
     String? copyHeaderFormat,
@@ -319,6 +336,7 @@ class SettingsState extends Equatable {
     bool? protectedModePasswordSet,
     bool? compactMenuMode,
     bool? compactMenuModeIsSet,
+    bool? fullscreenAutoHideToolbar,
     bool? autoSync,
     String? updateCheckFrequency,
     bool? restoreAllWindows,
@@ -329,6 +347,7 @@ class SettingsState extends Equatable {
     bool? splitedView,
     String? libraryPath,
     String? hebrewBooksPath,
+    bool? openBooksInNewTab,
     String? readingTabsPlacement,
     double? readingTabsColumnWidth,
     bool? readingTabsColumnCollapsed,
@@ -389,10 +408,11 @@ class SettingsState extends Equatable {
       defaultSidebarOpen: defaultSidebarOpen ?? this.defaultSidebarOpen,
       defaultCommentaryOpen:
           defaultCommentaryOpen ?? this.defaultCommentaryOpen,
-      pinSidebar: pinSidebar ?? this.pinSidebar,
       sidebarWidth: sidebarWidth ?? this.sidebarWidth,
       facetFilteringWidth: facetFilteringWidth ?? this.facetFilteringWidth,
       externalResultsFirst: externalResultsFirst ?? this.externalResultsFirst,
+      showPersonalNotesInSearch:
+          showPersonalNotesInSearch ?? this.showPersonalNotesInSearch,
       commentaryPaneWidth: commentaryPaneWidth ?? this.commentaryPaneWidth,
       copyWithHeaders: copyWithHeaders ?? this.copyWithHeaders,
       copyHeaderFormat: copyHeaderFormat ?? this.copyHeaderFormat,
@@ -418,6 +438,8 @@ class SettingsState extends Equatable {
           protectedModePasswordSet ?? this.protectedModePasswordSet,
       compactMenuMode: compactMenuMode ?? this.compactMenuMode,
       compactMenuModeIsSet: compactMenuModeIsSet ?? this.compactMenuModeIsSet,
+      fullscreenAutoHideToolbar:
+          fullscreenAutoHideToolbar ?? this.fullscreenAutoHideToolbar,
       autoSync: autoSync ?? this.autoSync,
       updateCheckFrequency: updateCheckFrequency ?? this.updateCheckFrequency,
       restoreAllWindows: restoreAllWindows ?? this.restoreAllWindows,
@@ -429,6 +451,7 @@ class SettingsState extends Equatable {
       splitedView: splitedView ?? this.splitedView,
       libraryPath: libraryPath ?? this.libraryPath,
       hebrewBooksPath: hebrewBooksPath ?? this.hebrewBooksPath,
+      openBooksInNewTab: openBooksInNewTab ?? this.openBooksInNewTab,
       readingTabsPlacement: readingTabsPlacement ?? this.readingTabsPlacement,
       readingTabsColumnWidth:
           readingTabsColumnWidth ?? this.readingTabsColumnWidth,
@@ -494,10 +517,10 @@ class SettingsState extends Equatable {
     defaultContinuousReadingMode,
     defaultSidebarOpen,
     defaultCommentaryOpen,
-    pinSidebar,
     sidebarWidth,
     facetFilteringWidth,
     externalResultsFirst,
+    showPersonalNotesInSearch,
     commentaryPaneWidth,
     copyWithHeaders,
     copyHeaderFormat,
@@ -517,6 +540,7 @@ class SettingsState extends Equatable {
     protectedModePasswordSet,
     compactMenuMode,
     compactMenuModeIsSet,
+    fullscreenAutoHideToolbar,
     autoSync,
     updateCheckFrequency,
     restoreAllWindows,
@@ -527,6 +551,7 @@ class SettingsState extends Equatable {
     splitedView,
     libraryPath,
     hebrewBooksPath,
+    openBooksInNewTab,
     readingTabsPlacement,
     readingTabsColumnWidth,
     readingTabsColumnCollapsed,

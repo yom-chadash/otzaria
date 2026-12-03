@@ -23,6 +23,8 @@ void main() {
     },
     3909: {410: 'איסור והיתר הארוך, לה, יא'},
     3133: {20: 'שערי תשובה, שער א, ב'},
+    4020: {700: 'שולחן ערוך אורח חיים, שח, יח'},
+    4021: {710: 'טורי זהב, שח, יח'},
   };
 
   final titles = {
@@ -31,15 +33,24 @@ void main() {
     380: 'טור',
     3909: 'איסור והיתר הארוך',
     3133: 'שערי תשובה',
+    4020: 'שולחן ערוך אורח חיים',
+    4021: 'טורי זהב',
   };
 
   late List<({List<int> bookIds, String refKey})> lookups;
+  late List<List<String>> altTocQueries;
+  late List<List<String>?> tocQueries;
 
   FindRefRepository buildRepo({
     bool withIndex = true,
     bool withPartialKeys = true,
     Future<String> Function(int bookId)? getCategoryPath,
+    List<String> altToc = const [],
+    String tocLocation = 'לב',
+    List<int>? altStructureBookIds,
   }) {
+    altTocQueries = [];
+    tocQueries = [];
     lookups = [];
     return FindRefRepository(
       dataRepository: MockDataRepository(),
@@ -71,14 +82,29 @@ void main() {
               orderIndex: entry.key.toDouble(),
             ),
       ],
-      getTocEntriesForReference: (bookId, bookTitle, {queryTokens}) async => [
-        {
-          'reference': '$bookTitle לב',
-          'segment': 600,
-          'level': 2,
-          'dbLineId': 1,
-        },
-      ],
+      getAltStructureBookIds: altStructureBookIds == null
+          ? null
+          : () async => altStructureBookIds,
+      getTocEntriesForReference: (bookId, bookTitle, {queryTokens}) async {
+        tocQueries.add(queryTokens);
+        return [
+          if (tocLocation.isNotEmpty)
+            {
+              'reference': '$bookTitle $tocLocation',
+              'segment': 600,
+              'level': 2,
+              'dbLineId': 1,
+            },
+        ];
+      },
+      getAltTocEntriesForReference: (bookId, bookTitle, {queryTokens}) async {
+        altTocQueries.add(queryTokens!);
+        return [
+          for (final ref in altToc)
+            if (queryTokens.every(ref.split(' ').contains))
+              {'reference': ref, 'segment': 900, 'level': 2, 'dbLineId': 9},
+        ];
+      },
       resolvePartialLineRefs: !withIndex || !withPartialKeys
           ? null
           : (bookIds, partialKey) async => {
@@ -241,10 +267,88 @@ void main() {
     );
   });
 
+  // issue #5748 — "טור יורה דעה קפד ג" הגיע לשורה "חושן משפט, קפד, ג".
+  test('חלק שנקוב בשאילתה ("טור חומ שי ב") אינו מוצע בחלק אחר', () async {
+    AcronymsCache.instance.setAcronymsForTesting({
+      380: ['טור חומ', 'טור חושן משפט'],
+    });
+    addTearDown(() => AcronymsCache.instance.setAcronymsForTesting({}));
+
+    final results = await buildRepo(
+      tocLocation: 'חושן משפט סימן שי',
+    ).findRefs('טור חומ שי ב');
+
+    expect(results, isNotEmpty);
+    expect(results.where((r) => r.isSourceLine), isEmpty);
+  });
+
+  test('זנב כינוי שאינו בתוכן העניינים אינו חוסם את השורה החלקית', () async {
+    AcronymsCache.instance.setAcronymsForTesting({
+      380: ['טור חומ', 'טור חושן משפט'],
+    });
+    addTearDown(() => AcronymsCache.instance.setAcronymsForTesting({}));
+
+    final results = await buildRepo().findRefs('טור חומ שי ב');
+
+    expect(results.where((r) => r.isSourceLine), isNotEmpty);
+  });
+
+  test('סעיף מתוכן העניינים החלופי רק בחלק שנקוב בשאילתה', () async {
+    final results = await buildRepo(
+      altToc: [
+        'חושן משפט סימן לג סעיף ב',
+        'יורה דעה סימן לג סעיף ב',
+      ],
+    ).findRefs('טור חושן משפט לג ב');
+
+    expect(altTocQueries.first, ['חושן', 'משפט', 'לג', 'ב']);
+    expect(results.where((r) => r.isAltToc).map((r) => r.reference), [
+      'טור חושן משפט סימן לג סעיף ב',
+    ]);
+  });
+
+  test('נסיגת תוכן העניינים מדלגת על ספר בלי מבנה AltToc', () async {
+    await buildRepo(
+      tocLocation: '',
+      altStructureBookIds: [],
+    ).findRefs('טור חושן משפט לג ב');
+
+    expect(altTocQueries, isEmpty);
+  });
+
   test('מסד בלי מפתחות חלקיים נשאר ברמת ה-TOC', () async {
     final results = await buildRepo(
       withPartialKeys: false,
     ).findRefs('טור שט ג');
     expect(results.every((r) => !r.isSourceLine), isTrue);
+  });
+
+  test('קיצורי סעיף אחרי סימן מגיעים לאותה שורה', () async {
+    const book = 'שולחן ערוך אורח חיים';
+    for (final query in [
+      '$book שח יח',
+      "$book סי' שח סעי' יח",
+      "$book סי' שח סע' יח",
+      '$book סימן שח סעיף יח',
+    ]) {
+      final results = await buildRepo().findRefs(query);
+      expect(results.first.isSourceLine, isTrue, reason: query);
+      expect(results.first.segment, 700, reason: query);
+    }
+  });
+
+  test('סי וס"ק מגיעים לאותה שורה כמו "שח יח"', () async {
+    for (final query in ['טורי זהב שח יח', "טורי זהב סי' שח ס\"ק יח"]) {
+      final results = await buildRepo().findRefs(query);
+      expect(results.first.isSourceLine, isTrue, reason: query);
+      expect(results.first.segment, 710, reason: query);
+    }
+  });
+
+  test('הצורה המילולית של המספר הסודר מגיעה לתוכן העניינים', () async {
+    await buildRepo().findRefs('ישעיהו פרק שלישי');
+    expect(tocQueries, [
+      ['פרק', 'שלישי'],
+    ]);
   });
 }

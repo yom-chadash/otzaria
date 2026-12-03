@@ -1,7 +1,9 @@
 import 'package:otzaria/search_feedback/semantic_search_strings.dart';
 import 'package:otzaria/android_update/view/android_update_view.dart';
+
 import 'dart:async';
 import 'dart:io';
+
 import 'package:flutter/foundation.dart'
     show mapEquals, defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/material.dart';
@@ -367,12 +369,12 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
   BackupStatus? _backupStatus;
   BackupOverview? _backupOverview;
   bool _isRunningMaintenance = false;
+  bool _isCreatingBackup = false;
 
   // ── גרסאות ────────────────────────────────────────────────────────────────
   String? _appVersion;
   String? _libraryVersion;
   ({int library, int personal})? _bookCounts;
-  bool _hasLibraryChanges = false;
   bool _checkingSoftwareUpdate = false;
   bool _checkingLibraryUpdate = false;
   static const _backupFolderName = 'תיקיית גיבוי';
@@ -413,8 +415,6 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
       }
     });
     _loadVersionInfo();
-    _refreshLibraryChanges();
-    LibraryChangesNotes.instance.revision.addListener(_refreshLibraryChanges);
     _loadBackupStatus();
     _loadResolvedBackupPath();
     AppPaths.getDefaultBackupPath().then((p) {
@@ -460,15 +460,6 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
     });
   }
 
-  Future<void> _refreshLibraryChanges() async {
-    final has = await LibraryChangesNotes.instance.store.hasAny().catchError(
-      (_) => false,
-    );
-    if (mounted && has != _hasLibraryChanges) {
-      setState(() => _hasLibraryChanges = has);
-    }
-  }
-
   Future<void> _checkUpdatesNow(
     Future<String?> Function() check,
     void Function(bool checking) setChecking,
@@ -491,9 +482,6 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
       _openAdvancedSection,
     );
     unawaited(_settingsSubscription.cancel());
-    LibraryChangesNotes.instance.revision.removeListener(
-      _refreshLibraryChanges,
-    );
     super.dispose();
   }
 
@@ -870,12 +858,11 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
                         (v) => _checkingLibraryUpdate = v,
                       ),
               ),
-            if (_hasLibraryChanges)
-              ActionButton.ghost(
-                icon: FluentIcons.sparkle_24_regular,
-                text: context.settingsText('מה חדש בגרסת הספרייה'),
-                onPressed: () => LibraryChangesNotes.instance.showAll(context),
-              ),
+            ActionButton.ghost(
+              icon: FluentIcons.sparkle_24_regular,
+              text: context.settingsText('מה חדש בגרסת הספרייה'),
+              onPressed: () => LibraryChangesNotes.instance.showAll(context),
+            ),
             if (_bookCounts != null)
               ActionButton.ghost(
                 icon: OtzariaIcons.list_24_regular,
@@ -912,6 +899,10 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
   }
 
   Future<void> _createBackup() async {
+    // הכפתור מושבת בזמן ההרצה (isLoading), אבל קיצור או לחיצה כפולה מהירה
+    // יכולים להגיע לפני הבנייה מחדש; שתי יצירות במקביל כותבות לאותו קובץ.
+    if (_isCreatingBackup) return;
+    setState(() => _isCreatingBackup = true);
     try {
       final result = await BackupService.createBackup(
         includeSettings: _shouldInclude(SettingsRepository.keyBackupSettings),
@@ -969,6 +960,8 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
     } catch (e) {
       if (!mounted) return;
       UiSnack.showError(SettingsMessages.backupCreateError(e));
+    } finally {
+      if (mounted) setState(() => _isCreatingBackup = false);
     }
   }
 
@@ -982,6 +975,7 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
         fileName: p.basename(file.path),
         extension: 'json',
         bytes: bytes,
+        directoryPurpose: 'backup.export',
       );
       if (path == null || !mounted) return;
       UiSnack.showSuccess(SettingsMessages.backupExported);
@@ -1002,6 +996,7 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
         windowsOptions: modalWindowsOptions(context),
         linuxOptions: kModalLinuxOptions,
       ),
+      directoryPurpose: 'backup.restore',
     );
     final filePath = result?.path;
     if (filePath == null || !mounted) return;
@@ -1032,6 +1027,7 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
         windowsOptions: modalWindowsOptions(context),
         linuxOptions: kModalLinuxOptions,
       ),
+      directoryPurpose: 'backup.merge',
     );
     final filePath = result?.path;
     if (filePath == null || !mounted) return;
@@ -1132,6 +1128,11 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
           'נוספו: {items}.',
           args: {'items': items.join(', ')},
         ),
+      if (added.skipped > 0)
+        context.settingsText(
+          '{count} רשומות פגומות בקובץ לא יובאו.',
+          args: {'count': added.skipped},
+        ),
       if (skipped.isNotEmpty)
         context.settingsText(
           'סעיפים שלא ניתן היה לייבא: {items}.',
@@ -1166,7 +1167,8 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
     BackupImportMode mode = BackupImportMode.replace,
   }) async {
     try {
-      final result = await BackupService.restoreFromBackup(
+      final result = await BackupRestoreFlow.restoreWithProgress(
+        context,
         filePath,
         mode: mode,
       );
@@ -1246,7 +1248,7 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
     }
     if (!context.mounted) return;
     final settingsBloc = context.read<SettingsBloc>();
-    final result = await showDialog<bool>(
+    final result = await showDialogUntilTornDown<bool>(
       context: context,
       builder: settingsDialogBuilder(
         context,
@@ -1304,10 +1306,10 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
             title: context.settingsText('שחזר את כל החלונות בהפעלה'),
             subtitle: state.restoreAllWindows
                 ? context.settingsText(
-                    'כל החלונות שהיו פתוחים בסגירה ייפתחו שוב, במקומם',
+                    'אחרי "יציאה מכל החלונות", כל החלונות ייפתחו שוב במקומם',
                   )
                 : context.settingsText(
-                    'ייפתח חלון אחד, עם הכרטיסיות של כל החלונות',
+                    'אחרי "יציאה מכל החלונות", הכרטיסיות של כולם ייפתחו בחלון אחד',
                   ),
             value: state.restoreAllWindows,
             onChanged: (value) => context.read<SettingsBloc>().add(
@@ -1325,6 +1327,7 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
             ActionButton.recommended(
               icon: FluentIcons.arrow_upload_24_regular,
               text: context.settingsText('צור כעת'),
+              isLoading: _isCreatingBackup,
               onPressed: _createBackup,
             ),
             AppDropdownField<String>(
@@ -1378,45 +1381,49 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
         ),
 
         // ── גיבוי אוטומטי ──
-        ExpandableSection(
-          headerKey: _backupHeaderKey,
-          icon: FluentIcons.calendar_clock_24_regular,
-          title: context.settingsText('גיבוי אוטומטי'),
-          subtitle: _buildAutoBackupSubtitle(autoFrequency),
-          trailing: AppDropdownField<String>(
-            value: autoFrequency,
-            entries: [
-              AppMenuEntry(
-                value: 'none',
-                label: context.settingsText('ללא'),
-                subtitle: context.settingsText('גיבוי אוטומטי מושבת'),
-              ),
-              AppMenuEntry(
-                value: 'daily',
-                label: context.settingsText('יומי'),
-                subtitle: context.settingsText('יתבצע גיבוי בכל יום'),
-              ),
-              AppMenuEntry(
-                value: 'weekly',
-                label: context.settingsText('שבועי'),
-                subtitle: context.settingsText('יתבצע גיבוי כל שבוע'),
-              ),
-              AppMenuEntry(
-                value: 'monthly',
-                label: context.settingsText('חודשי'),
-                subtitle: context.settingsText('יתבצע גיבוי כל חודש'),
-              ),
-            ],
-            onSelected: (value) {
-              if (value == null) return;
-              context.read<SettingsBloc>().add(
-                UpdateAutoBackupFrequency(value),
-              );
-            },
-            isExpanded: false,
-          ),
-          onTap: () => setState(() => _isBackupExpanded = !_isBackupExpanded),
+        ExpandableCard(
+          wrapInCard: false,
           isExpanded: _isBackupExpanded,
+          header: ExpandableSettingsTile(
+            headerKey: _backupHeaderKey,
+            icon: FluentIcons.calendar_clock_24_regular,
+            title: context.settingsText('גיבוי אוטומטי'),
+            subtitle: _buildAutoBackupSubtitle(autoFrequency),
+            trailing: AppDropdownField<String>(
+              value: autoFrequency,
+              entries: [
+                AppMenuEntry(
+                  value: 'none',
+                  label: context.settingsText('ללא'),
+                  subtitle: context.settingsText('גיבוי אוטומטי מושבת'),
+                ),
+                AppMenuEntry(
+                  value: 'daily',
+                  label: context.settingsText('יומי'),
+                  subtitle: context.settingsText('יתבצע גיבוי בכל יום'),
+                ),
+                AppMenuEntry(
+                  value: 'weekly',
+                  label: context.settingsText('שבועי'),
+                  subtitle: context.settingsText('יתבצע גיבוי כל שבוע'),
+                ),
+                AppMenuEntry(
+                  value: 'monthly',
+                  label: context.settingsText('חודשי'),
+                  subtitle: context.settingsText('יתבצע גיבוי כל חודש'),
+                ),
+              ],
+              onSelected: (value) {
+                if (value == null) return;
+                context.read<SettingsBloc>().add(
+                  UpdateAutoBackupFrequency(value),
+                );
+              },
+              isExpanded: false,
+            ),
+            isExpanded: _isBackupExpanded,
+            onTap: () => setState(() => _isBackupExpanded = !_isBackupExpanded),
+          ),
           children: [
             // במובייל dart:io לא יכול לכתוב לתיקייה שנבחרת דרך SAF —
             // הגיבוי נשאר בתיקייה הפנימית והייצוא נעשה דרך "ייצא קובץ".
@@ -1424,6 +1431,7 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
               SettingsPathTile(
                 icon: FluentIcons.folder_24_regular,
                 title: context.settingsText('תיקיית גיבוי'),
+                directoryPurpose: 'backup.location',
                 currentPath: _resolvedBackupPath,
                 placeholder: context.settingsText(
                   'שימוש בתיקיית ברירת המחדל',
@@ -1432,6 +1440,7 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
                 clearPathEnabled: state.backupPath.isNotEmpty,
                 onFolderChanged: _setBackupPath,
                 requestChangeLocation: makeChangeLocationCallback(
+                  directoryPurpose: 'backup.location',
                   currentPath: _resolvedBackupPath,
                   folderName: _backupFolderName,
                   onPathChanged: _setBackupPath,
@@ -1696,7 +1705,7 @@ class _SystemSettingsTabState extends State<SystemSettingsTab> {
       changelog = notFoundText;
     }
     if (!context.mounted) return;
-    showDialog(
+    showDialogUntilTornDown(
       context: context,
       builder: settingsDialogBuilder(
         context,

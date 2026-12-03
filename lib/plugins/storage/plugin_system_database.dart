@@ -1,15 +1,52 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 
+import 'package:characters/characters.dart';
 import 'package:flutter/foundation.dart';
 import 'package:otzaria/data/sqlite/sqlite3_api.dart';
 import 'package:otzaria/core/app_paths.dart';
+import 'package:otzaria/core/portable_path_rewrite.dart';
 import 'package:otzaria/plugins/models/installed_plugin.dart';
+import 'package:otzaria/plugins/models/plugin_group.dart';
+import 'package:otzaria/plugins/models/plugin_manifest.dart';
 import 'package:otzaria/plugins/models/plugin_valid_permissions.dart';
 import 'package:otzaria/plugins/models/plugin_permission_grant.dart';
 import 'package:otzaria/plugins/models/plugin_published_record.dart';
 import 'package:otzaria/migration/database/sqlite3_utils.dart';
 import 'package:otzaria/plugins/storage/plugin_correction_draft_store.dart';
+
+/// מזהה שכבר משויך להתקנה או לנתונים שמורים של תוסף.
+class PluginInstallIdentityInUse implements Exception {
+  const PluginInstallIdentityInUse();
+}
+
+typedef _InstalledPluginSnapshot = (InstalledPlugin, Map<String, dynamic>);
+
+enum _PluginGroupOperation { create, update, delete, move, restore }
+
+class _PluginGroupWrite {
+  final _PluginGroupOperation operation;
+  final PluginGroup? group;
+  final PluginGroup? expectedGroup;
+  final String? groupId;
+  final String? pluginId;
+  final List<PluginGroup> groups;
+  final Set<String> pluginScope;
+  final bool keepExisting;
+
+  const _PluginGroupWrite(
+    this.operation, {
+    this.group,
+    this.expectedGroup,
+    this.groupId,
+    this.pluginId,
+    this.groups = const [],
+    this.pluginScope = const {},
+    this.keepExisting = false,
+  });
+}
 
 class PluginSystemDatabase {
   PluginSystemDatabase._();
@@ -20,6 +57,7 @@ class PluginSystemDatabase {
 
   Database? _database;
   Future<Database>? _opening;
+  Future<void>? _closingInBackground;
   String? _storageMoveRequestId;
   Completer<void>? _storageMoveReleased;
   Completer<void>? _storageMoveWritesReleased;
@@ -38,7 +76,15 @@ class PluginSystemDatabase {
   Future<Database> _connection() async {
     while (true) {
       final released = _storageMoveReleased;
-      if (released != null) await released.future;
+      if (released != null) {
+        await released.future;
+        continue;
+      }
+      // פתיחה בזמן המיזוג ברקע הייתה מחזיקה את הקובץ אחרי שהסגירה הסתיימה.
+      if (_closingInBackground case final closing?) {
+        await closing;
+        continue;
+      }
       if (_database != null) return _database!;
 
       final opening = _opening ??= _initDatabase();
@@ -49,13 +95,7 @@ class PluginSystemDatabase {
         if (identical(_opening, opening)) _opening = null;
         rethrow;
       }
-      if (_storageMoveReleased != null) {
-        if (identical(_opening, opening)) {
-          _opening = null;
-          opened.close();
-        }
-        continue;
-      }
+      if (_storageMoveReleased != null) continue;
       _database = opened;
       if (identical(_opening, opening)) _opening = null;
       return opened;
@@ -67,11 +107,109 @@ class PluginSystemDatabase {
 
   Future<Database> _initDatabase() async {
     final dbPath = _dbPath = await AppPaths.resolvePluginsDbPath();
-    final db = openWritableDatabase(dbPath, 'PluginSystemDatabase');
-    _createSchema(db);
-    ensureSchemaUpgrades(db);
-    return db;
+    return _openInBackground(dbPath);
   }
+
+  // הפתיחה הראשונה יוצרת את קובץ ה-shm תחת נעילה גלובלית של SQLite, ובמחשב
+  // עמוס זה נמשך שניות (#5763). סטטית כדי לא ללכוד את this.
+  static Future<Database> _openInBackground(String dbPath) =>
+      openSqliteInBackground(() {
+        final db = openWritableDatabase(dbPath, 'PluginSystemDatabase');
+        try {
+          _createSchema(db);
+          ensureSchemaUpgrades(db);
+          return db;
+        } catch (_) {
+          db.close();
+          rethrow;
+        }
+      });
+
+  /// מופעל במיגרציית השורש לפני טעינת רשימת התוספים. רק נתיבי ההתקנה
+  /// והפיתוח משוכתבים; הרשאות, נתוני משתמש ושאר מטא־הנתונים נשמרים.
+  ///
+  /// [roots] כוללים את השורש הנוכחי ומסודרים מהארוך לקצר.
+  Future<void> relocatePortablePaths(
+    List<String> roots,
+    String newRoot, {
+    Future<void>? startAfter,
+  }) {
+    if (_storageMoveWritesReleased case final released?) {
+      return released.future.then(
+        (_) => relocatePortablePaths(roots, newRoot, startAfter: startAfter),
+      );
+    }
+    _openWriteBatch = null;
+    final tail = _writeTail = _runPortablePathWrite(
+      _writeTail,
+      List.unmodifiable(roots),
+      newRoot,
+      startAfter,
+    );
+    _settled(tail).then((_) {
+      if (identical(_writeTail, tail)) _writeTail = null;
+    });
+    return tail;
+  }
+
+  Future<void> _runPortablePathWrite(
+    Future<void>? previous,
+    List<String> roots,
+    String newRoot,
+    Future<void>? startAfter,
+  ) async {
+    if (previous != null) await _settled(previous);
+    if (startAfter != null) await startAfter;
+    if (_closingInBackground case final closing?) await closing;
+    final path = await AppPaths.resolvePluginsDbPath();
+    if (await File(path).exists()) {
+      await _rewritePortablePathsInIsolate(path, roots, newRoot);
+    }
+  }
+
+  static Future<void> _rewritePortablePathsInIsolate(
+    String path,
+    List<String> roots,
+    String newRoot,
+  ) => Isolate.run(() {
+    final db = openSecondaryWritableConnection(
+      path,
+      'PluginPortablePaths',
+      mode: OpenMode.readWrite,
+    );
+    try {
+      // ה-marker מתקדם רק אחרי שהנתיבים נשמרו גם ב-WAL של מסד פתוח.
+      db.execute('PRAGMA synchronous=FULL');
+      withTransaction(db, () {
+        final columns = db.select('PRAGMA table_info(plugin_installation)');
+        if (columns.isEmpty) return;
+        final hasDevRoot = columns.any(
+          (column) => column['name'] == 'dev_root_path',
+        );
+        final devRootColumn = hasDevRoot ? ', dev_root_path' : '';
+        final devRootUpdate = hasDevRoot ? ', dev_root_path = ?' : '';
+        final rows = db.select(
+          'SELECT plugin_id, install_path$devRootColumn FROM plugin_installation',
+        );
+        for (final row in rows) {
+          final installPath = row['install_path'] as String;
+          final devRootPath = row['dev_root_path'] as String?;
+          final movedInstall = rewritePortablePath(installPath, roots, newRoot);
+          final movedDev = devRootPath == null
+              ? null
+              : rewritePortablePath(devRootPath, roots, newRoot);
+          if (movedInstall == installPath && movedDev == devRootPath) continue;
+          db.execute(
+            'UPDATE plugin_installation SET install_path = ?$devRootUpdate '
+            'WHERE plugin_id = ?',
+            [movedInstall, if (hasDevRoot) movedDev, row['plugin_id']],
+          );
+        }
+      }, immediate: true);
+    } finally {
+      db.close();
+    }
+  }, debugName: 'PluginPortablePaths');
 
   /// מבצע מיגרציות סכמה אידמפוטנטיות ל-DB קיים. חשוף לבדיקות.
   @visibleForTesting
@@ -97,9 +235,27 @@ class PluginSystemDatabase {
         'ALTER TABLE plugin_installation ADD COLUMN hidden_from_tools INTEGER NOT NULL DEFAULT 0',
       );
     }
+    db.execute('''
+      CREATE TABLE IF NOT EXISTS plugin_group (
+        group_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        sort_order INTEGER NOT NULL
+      )
+    ''');
+    db.execute('''
+      CREATE TABLE IF NOT EXISTS plugin_group_member (
+        plugin_id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        position INTEGER NOT NULL
+      )
+    ''');
+    db.execute(
+      'CREATE INDEX IF NOT EXISTS plugin_group_members '
+      'ON plugin_group_member(group_id, position)',
+    );
   }
 
-  void _createSchema(Database db) {
+  static void _createSchema(Database db) {
     // 1. plugin_installation
     db.execute('''
       CREATE TABLE IF NOT EXISTS plugin_installation (
@@ -178,8 +334,368 @@ class PluginSystemDatabase {
 
   // --- CRUD for Installed Plugins ---
 
+  Future<List<PluginGroup>> getPluginGroups() async {
+    await database;
+    return _readInIsolate(_selectPluginGroups, null);
+  }
+
+  Future<PluginGroupsSnapshot> getPluginGroupsSnapshot() async {
+    await database;
+    return _readInIsolate(_selectPluginGroupsSnapshot, null);
+  }
+
+  static PluginGroupsSnapshot _selectPluginGroupsSnapshot(
+    Database db,
+    Object? _,
+  ) {
+    PluginGroupsSnapshot read() => PluginGroupsSnapshot(
+      groups: _selectPluginGroups(db, null),
+      userOrders: {
+        for (final row in db.select(
+          'SELECT plugin_id, user_order FROM plugin_installation',
+        ))
+          row['plugin_id'] as String: row['user_order'] as int?,
+      },
+    );
+    if (!db.autocommit) return read();
+    late PluginGroupsSnapshot snapshot;
+    withTransaction(db, () => snapshot = read());
+    return snapshot;
+  }
+
+  static List<PluginGroup> _selectPluginGroups(Database db, Object? _) {
+    final names = <String, String>{};
+    final members = <String, List<String>>{};
+    for (final row in db.select('''
+      SELECT g.group_id, g.name, m.plugin_id
+      FROM plugin_group g
+      LEFT JOIN plugin_group_member m ON m.group_id = g.group_id
+      ORDER BY g.sort_order, g.group_id, m.position, m.plugin_id
+    ''')) {
+      final id = row['group_id'] as String;
+      names[id] = row['name'] as String;
+      final ids = members.putIfAbsent(id, () => []);
+      if (row['plugin_id'] case final String pluginId) ids.add(pluginId);
+    }
+    return List.unmodifiable([
+      for (final entry in names.entries)
+        PluginGroup(
+          id: entry.key,
+          name: entry.value,
+          pluginIds: members[entry.key]!,
+        ),
+    ]);
+  }
+
+  Future<PluginGroupsSnapshot> createPluginGroup(
+    String name,
+    List<String> pluginIds,
+  ) {
+    final random = Random.secure();
+    final id = List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    return _enqueuePluginGroupWrite(
+      _PluginGroupWrite(
+        _PluginGroupOperation.create,
+        group: PluginGroup(id: id, name: name, pluginIds: pluginIds),
+      ),
+    );
+  }
+
+  Future<PluginGroupsSnapshot> updatePluginGroup(
+    PluginGroup group, {
+    PluginGroup? expectedGroup,
+  }) => _enqueuePluginGroupWrite(
+    _PluginGroupWrite(
+      _PluginGroupOperation.update,
+      group: group,
+      expectedGroup: expectedGroup,
+    ),
+  );
+
+  Future<PluginGroupsSnapshot> deletePluginGroup(String groupId) =>
+      _enqueuePluginGroupWrite(
+        _PluginGroupWrite(
+          _PluginGroupOperation.delete,
+          groupId: groupId,
+        ),
+      );
+
+  Future<PluginGroupsSnapshot> movePluginToGroup(
+    String pluginId,
+    String? groupId,
+  ) => _enqueuePluginGroupWrite(
+    _PluginGroupWrite(
+      _PluginGroupOperation.move,
+      groupId: groupId,
+      pluginId: pluginId,
+    ),
+  );
+
+  Future<PluginGroupsSnapshot> _enqueuePluginGroupWrite(
+    _PluginGroupWrite mutation,
+  ) {
+    if (_storageMoveWritesReleased case final released?) {
+      return released.future.then((_) => _enqueuePluginGroupWrite(mutation));
+    }
+    _openWriteBatch = null;
+    final result = _runPluginGroupWrite(_writeTail, mutation);
+    final tail = _writeTail = result.then<void>((_) {});
+    _settled(tail).then((_) {
+      if (identical(_writeTail, tail)) _writeTail = null;
+    });
+    return result;
+  }
+
+  /// השחזור נוגע רק לתוספים שנכללו ושוחזרו; ייבוא ממזג שומר כל שיוך מקומי.
+  Future<PluginGroupsSnapshot> restorePluginGroups(
+    List<PluginGroup> groups, {
+    required Set<String> pluginScope,
+    required bool keepExisting,
+  }) => _enqueuePluginGroupWrite(
+    _PluginGroupWrite(
+      _PluginGroupOperation.restore,
+      groups: List.unmodifiable(groups),
+      pluginScope: Set.unmodifiable(pluginScope),
+      keepExisting: keepExisting,
+    ),
+  );
+
+  Future<PluginGroupsSnapshot> _runPluginGroupWrite(
+    Future<void>? previous,
+    _PluginGroupWrite mutation,
+  ) async {
+    if (previous != null) await _settled(previous);
+    await _connection();
+    return _writePluginGroupInIsolate(_dbPath!, mutation);
+  }
+
+  static Future<PluginGroupsSnapshot> _writePluginGroupInIsolate(
+    String path,
+    _PluginGroupWrite mutation,
+  ) => Isolate.run(() {
+    final db = openSecondaryWritableConnection(path, 'PluginGroupsWrite');
+    try {
+      // הנעילה לפני הקריאה מונעת כשל בשדרוג טרנזקציית קריאה כשחלון אחר כותב.
+      db.execute('BEGIN IMMEDIATE');
+      _applyPluginGroupWrite(db, mutation);
+      final snapshot = _selectPluginGroupsSnapshot(db, null);
+      db.execute('COMMIT');
+      return snapshot;
+    } catch (_) {
+      if (!db.autocommit) db.execute('ROLLBACK');
+      rethrow;
+    } finally {
+      db.close();
+    }
+  }, debugName: 'PluginGroupsWrite');
+
+  static void _applyPluginGroupWrite(
+    Database db,
+    _PluginGroupWrite mutation,
+  ) {
+    switch (mutation.operation) {
+      case _PluginGroupOperation.create:
+      case _PluginGroupOperation.update:
+        final group = mutation.group!;
+        final existing = _selectPluginGroups(db, null);
+        final current = existing.where((g) => g.id == group.id).firstOrNull;
+        if (mutation.operation == _PluginGroupOperation.update &&
+            (current == null ||
+                (mutation.expectedGroup != null &&
+                    current != mutation.expectedGroup))) {
+          throw const PluginGroupChanged();
+        }
+        if (existing.any(
+          (g) =>
+              g.id != group.id &&
+              g.name.toLowerCase() == group.name.toLowerCase(),
+        )) {
+          throw const PluginGroupNameInUse();
+        }
+        // ביצירה החבר הראשון הוא יעד ההפלה; בעריכה נשארים העוגנים הקיימים.
+        _appendPluginsToUserOrder(
+          db,
+          current == null
+              ? group.pluginIds.skip(1)
+              : group.pluginIds.where((id) => !current.pluginIds.contains(id)),
+        );
+        if (mutation.operation == _PluginGroupOperation.create) {
+          db.execute(
+            'INSERT INTO plugin_group (group_id, name, sort_order) '
+            'SELECT ?, ?, COALESCE(MAX(sort_order), -1) + 1 FROM plugin_group',
+            [group.id, group.name],
+          );
+        } else {
+          db.execute('UPDATE plugin_group SET name = ? WHERE group_id = ?', [
+            group.name,
+            group.id,
+          ]);
+        }
+        db.execute('DELETE FROM plugin_group_member WHERE group_id = ?', [
+          group.id,
+        ]);
+        for (var index = 0; index < group.pluginIds.length; index++) {
+          db.execute(
+            'INSERT INTO plugin_group_member (plugin_id, group_id, position) '
+            'SELECT plugin_id, ?, ? FROM plugin_installation WHERE plugin_id = ? '
+            'ON CONFLICT(plugin_id) DO UPDATE SET '
+            'group_id = excluded.group_id, position = excluded.position',
+            [group.id, index, group.pluginIds[index]],
+          );
+        }
+      case _PluginGroupOperation.delete:
+        db.execute('DELETE FROM plugin_group_member WHERE group_id = ?', [
+          mutation.groupId,
+        ]);
+        db.execute('DELETE FROM plugin_group WHERE group_id = ?', [
+          mutation.groupId,
+        ]);
+      case _PluginGroupOperation.move:
+        final groupId = mutation.groupId;
+        if (groupId == null) {
+          db.execute('DELETE FROM plugin_group_member WHERE plugin_id = ?', [
+            mutation.pluginId,
+          ]);
+          return;
+        }
+        if (db.select('SELECT 1 FROM plugin_group WHERE group_id = ?', [
+          groupId,
+        ]).isEmpty) {
+          throw const PluginGroupChanged();
+        }
+        // אותו יעד אינו משנה את הסדר כשהמשתמש משחרר שוב על אותה קבוצה.
+        if (db.select(
+          'SELECT 1 FROM plugin_group_member WHERE plugin_id = ? AND group_id = ?',
+          [mutation.pluginId, groupId],
+        ).isNotEmpty) {
+          return;
+        }
+        _appendPluginsToUserOrder(db, [mutation.pluginId!]);
+        db.execute(
+          'INSERT INTO plugin_group_member (plugin_id, group_id, position) '
+          'SELECT plugin_id, ?, '
+          '(SELECT COALESCE(MAX(position), -1) + 1 FROM plugin_group_member '
+          'WHERE group_id = ?) FROM plugin_installation WHERE plugin_id = ? '
+          'ON CONFLICT(plugin_id) DO UPDATE SET '
+          'group_id = excluded.group_id, position = excluded.position '
+          'WHERE plugin_group_member.group_id != excluded.group_id',
+          [groupId, groupId, mutation.pluginId],
+        );
+      case _PluginGroupOperation.restore:
+        _restorePluginGroups(db, mutation);
+    }
+  }
+
+  /// חבר חדש מצטרף בסוף התיקייה, בלי למשוך את יעד ההפלה למיקום המקור.
+  /// סוף הסדר הגלובלי מתאים גם לתיקייה שכל חבריה מוסתרים כרגע.
+  static void _appendPluginsToUserOrder(
+    Database db,
+    Iterable<String> pluginIds,
+  ) {
+    final moved = pluginIds.toSet();
+    if (moved.isEmpty) return;
+    final plugins =
+        db
+            .select('SELECT * FROM plugin_installation')
+            .toMapList()
+            .map(InstalledPlugin.fromDbMap)
+            .toList()
+          ..sort(InstalledPlugin.compareForDisplay);
+    final current = plugins.map((plugin) => plugin.pluginId).toList();
+    moved.retainAll(current);
+    if (moved.isEmpty) return;
+    final reordered = [
+      ...current.where((id) => !moved.contains(id)),
+      ...moved,
+    ];
+    if (listEquals(current, reordered)) return;
+    applyUserOrderUpdates(db, {
+      for (var index = 0; index < reordered.length; index++)
+        reordered[index]: index,
+    });
+  }
+
+  static void _restorePluginGroups(Database db, _PluginGroupWrite mutation) {
+    final names = {
+      for (final group in _selectPluginGroups(db, null)) group.id: group.name,
+    };
+    if (!mutation.keepExisting) {
+      for (final pluginId in mutation.pluginScope) {
+        db.execute('DELETE FROM plugin_group_member WHERE plugin_id = ?', [
+          pluginId,
+        ]);
+      }
+    }
+    for (final group in mutation.groups) {
+      if (group.pluginIds.isNotEmpty &&
+          !group.pluginIds.any(mutation.pluginScope.contains)) {
+        continue;
+      }
+      final previousName = names[group.id];
+      if (previousName == null || !mutation.keepExisting) {
+        final taken = {
+          for (final entry in names.entries)
+            if (entry.key != group.id) entry.value.toLowerCase(),
+        };
+        var name = group.name;
+        for (var suffix = 2; taken.contains(name.toLowerCase()); suffix++) {
+          final ending = ' ($suffix)';
+          name =
+              '${group.name.characters.take(PluginGroup.maxNameLength - ending.length)}$ending';
+        }
+        if (previousName == null) {
+          db.execute(
+            'INSERT INTO plugin_group (group_id, name, sort_order) '
+            'SELECT ?, ?, COALESCE(MAX(sort_order), -1) + 1 FROM plugin_group',
+            [group.id, name],
+          );
+        } else {
+          db.execute('UPDATE plugin_group SET name = ? WHERE group_id = ?', [
+            name,
+            group.id,
+          ]);
+        }
+        names[group.id] = name;
+      }
+      for (final pluginId in group.pluginIds) {
+        if (!mutation.pluginScope.contains(pluginId)) continue;
+        db.execute(
+          'INSERT INTO plugin_group_member (plugin_id, group_id, position) '
+          'SELECT plugin_id, ?, '
+          '(SELECT COALESCE(MAX(position), -1) + 1 FROM plugin_group_member '
+          'WHERE group_id = ?) FROM plugin_installation WHERE plugin_id = ? '
+          'ON CONFLICT(plugin_id) DO NOTHING',
+          [group.id, group.id, pluginId],
+        );
+      }
+    }
+  }
+
+  // מוני החיבור מזהים שינויים מקומיים וכתיבות מחיבורי SQLite אחרים.
+  (Database, int, int, List<_InstalledPluginSnapshot>)? _installedPlugins;
+
   Future<List<InstalledPlugin>> getAllInstalledPlugins() async {
     final db = await database;
+    // total_changes כולל גם כתיבות שבסוף בוטלו.
+    final version = db.autocommit
+        ? db
+              .select(
+                'SELECT total_changes() AS c, data_version AS v '
+                'FROM pragma_data_version',
+              )
+              .single
+        : null;
+    if (_installedPlugins
+        case (final cachedDb, final changes, final dataVersion, final plugins)
+        when version != null &&
+            identical(cachedDb, db) &&
+            changes == version['c'] &&
+            dataVersion == version['v']) {
+      return _copyInstalledPlugins(plugins);
+    }
     final maps = db.select('''
       SELECT p.*,
         COALESCE((
@@ -192,8 +708,40 @@ class PluginSystemDatabase {
         ), 0) AS run_on_startup_granted
       FROM plugin_installation p
     ''').toMapList();
-    return maps.map((map) => InstalledPlugin.fromDbMap(map)).toList();
+    final plugins = maps.map(InstalledPlugin.fromDbMap).toList();
+    if (version == null) return plugins;
+
+    final snapshots = [
+      for (final plugin in plugins) (plugin, plugin.manifest.toJson()),
+    ];
+    _installedPlugins = (
+      db,
+      version['c'] as int,
+      version['v'] as int,
+      snapshots,
+    );
+    return _copyInstalledPlugins(snapshots);
   }
+
+  // רשימות ומפות במניפסט ניתנות לשינוי, גם בעומק התרומות הדקלרטיביות.
+  static List<InstalledPlugin> _copyInstalledPlugins(
+    List<_InstalledPluginSnapshot> plugins,
+  ) => [
+    for (final (plugin, manifest) in plugins)
+      plugin.copyWith(
+        manifest: PluginManifest.fromJson(
+          _copyJsonValue(manifest) as Map<String, dynamic>,
+        ),
+      ),
+  ];
+
+  static Object? _copyJsonValue(Object? value) => switch (value) {
+    Map<String, dynamic> map => map.map(
+      (key, child) => MapEntry(key, _copyJsonValue(child)),
+    ),
+    List<Object?> list => [for (final child in list) _copyJsonValue(child)],
+    _ => value,
+  };
 
   Future<bool> hasEnabledPlugin() async => readHasEnabledPlugin(await database);
 
@@ -216,31 +764,61 @@ class PluginSystemDatabase {
     _insertOrUpdatePlugin(db, plugin);
   }
 
-  Future<void> insertOrUpdatePluginWithPermissions(
+  /// מחזיר האם העדכון ביטל לפחות הרשאה אחת שכבר הוענקה.
+  Future<bool> insertOrUpdatePluginWithPermissions(
     InstalledPlugin plugin,
     Map<String, bool> permissions, {
     InstalledPlugin? expectedPlugin,
     Map<String, bool> expectedPermissions = const {},
+    bool requireNewInstallation = false,
   }) async {
     final db = await database;
-    applyPluginInstall(
+    return applyPluginInstall(
       db,
       plugin,
       permissions,
       expectedPlugin: expectedPlugin,
       expectedPermissions: expectedPermissions,
+      requireNewInstallation: requireNewInstallation,
     );
   }
 
   @visibleForTesting
-  static void applyPluginInstall(
+  static bool applyPluginInstall(
     Database db,
     InstalledPlugin plugin,
     Map<String, bool> permissions, {
     InstalledPlugin? expectedPlugin,
     Map<String, bool> expectedPermissions = const {},
+    bool requireNewInstallation = false,
   }) {
-    _inSavepoint(db, 'sp_plugin_install', () {
+    return _inSavepoint(db, 'sp_plugin_install', () {
+      if (requireNewInstallation &&
+          db
+              .select(
+                '''
+            SELECT 1 FROM plugin_installation WHERE plugin_id = ?1
+            UNION ALL
+            SELECT 1 FROM plugin_permission_grant WHERE plugin_id = ?1
+            UNION ALL
+            SELECT 1 FROM plugin_kv_store WHERE plugin_id = ?1
+            UNION ALL
+            SELECT 1 FROM plugin_published_record WHERE plugin_id = ?1
+            LIMIT 1
+            ''',
+                [plugin.pluginId],
+              )
+              .isNotEmpty) {
+        throw const PluginInstallIdentityInUse();
+      }
+      final previousGrants = {
+        if (!requireNewInstallation)
+          for (final row in db.select(
+            'SELECT permission, granted FROM plugin_permission_grant WHERE plugin_id = ?',
+            [plugin.pluginId],
+          ))
+            row['permission'] as String: row['granted'] == 1,
+      };
       // הבדיקה והכתיבה באותה טרנזקציה: הסרה או החלטת משתמש מבטלות שדרוג אוטומטי.
       if (expectedPlugin != null) {
         final rows = db.select(
@@ -248,12 +826,9 @@ class PluginSystemDatabase {
           [plugin.pluginId],
         );
         final grants = {
-          for (final row in db.select(
-            'SELECT permission, granted FROM plugin_permission_grant WHERE plugin_id = ?',
-            [plugin.pluginId],
-          ))
-            if (expectedPlugin.manifest.permissions.contains(row['permission']))
-              row['permission'] as String: row['granted'] == 1,
+          for (final entry in previousGrants.entries)
+            if (expectedPlugin.manifest.permissions.contains(entry.key))
+              entry.key: entry.value,
         };
         if (rows.isEmpty ||
             !mapEquals(
@@ -264,7 +839,7 @@ class PluginSystemDatabase {
           throw StateError('Plugin changed during bundled upgrade');
         }
       }
-      _insertOrUpdatePlugin(db, plugin);
+      _insertOrUpdatePlugin(db, plugin, preserveUserOrder: true);
       db.execute(
         'DELETE FROM plugin_permission_grant WHERE plugin_id = ? '
         'AND (permission != ? OR ? = 0)',
@@ -290,6 +865,20 @@ class PluginSystemDatabase {
           [plugin.pluginId, pluginNewTabPagePermission],
         );
       }
+      final previouslyGranted = {
+        for (final entry in previousGrants.entries)
+          if (entry.value) entry.key,
+      };
+      if (previouslyGranted.isEmpty) return false;
+
+      final grantedNow = db
+          .select(
+            'SELECT permission FROM plugin_permission_grant WHERE plugin_id = ? AND granted = 1',
+            [plugin.pluginId],
+          )
+          .map((row) => row['permission'] as String)
+          .toSet();
+      return !grantedNow.containsAll(previouslyGranted);
     });
   }
 
@@ -307,47 +896,53 @@ class PluginSystemDatabase {
     }
   }
 
-  static void _insertOrUpdatePlugin(Database db, InstalledPlugin plugin) {
+  static void _insertOrUpdatePlugin(
+    Database db,
+    InstalledPlugin plugin, {
+    bool preserveUserOrder = false,
+  }) {
     final m = plugin.toDbMap();
     final cols = m.keys.join(', ');
     final placeholders = List.filled(m.length, '?').join(', ');
-    db.execute(
-      'INSERT OR REPLACE INTO plugin_installation ($cols) VALUES ($placeholders)',
-      m.values.toList(),
-    );
+    final values = 'INTO plugin_installation ($cols) VALUES ($placeholders)';
+    var sql = 'INSERT OR REPLACE $values';
+    if (preserveUserOrder) {
+      // סידור או קיבוץ יכולים לשנות את הסדר בזמן הכנת ההתקנה.
+      final updates = [
+        for (final col in m.keys)
+          if (col != 'plugin_id' && col != 'user_order') '$col = excluded.$col',
+      ].join(', ');
+      sql = 'INSERT $values ON CONFLICT(plugin_id) DO UPDATE SET $updates';
+    }
+    db.execute(sql, m.values.toList());
   }
 
-  Future<void> deletePlugin(String pluginId) async {
-    final db = await database;
-    withTransaction(db, () {
-      db.execute('DELETE FROM plugin_installation WHERE plugin_id = ?', [
-        pluginId,
-      ]);
-      db.execute('DELETE FROM plugin_permission_grant WHERE plugin_id = ?', [
-        pluginId,
-      ]);
-      deletePluginDataRows(db, pluginId);
-    });
-  }
+  /// המחיקות עוברות בתור הכתיבה, באותה טרנזקציה, ב-isolate (#5869).
+  Future<void> deletePlugin(String pluginId) => _enqueueTransaction([
+    ('DELETE FROM plugin_group_member WHERE plugin_id = ?', [pluginId]),
+    ('DELETE FROM plugin_installation WHERE plugin_id = ?', [pluginId]),
+    ('DELETE FROM plugin_permission_grant WHERE plugin_id = ?', [pluginId]),
+    ..._pluginDataDeletes(pluginId),
+  ]);
 
   /// מוחק את כל הנתונים שהתוסף אגר (KV, רשומות שפורסמו כגון אירועי לוח, לוג),
   /// בלי לגעת ברישום ההתקנה ובהרשאות שהמשתמש אישר.
-  Future<void> clearPluginData(String pluginId) async {
-    final db = await database;
-    withTransaction(db, () => deletePluginDataRows(db, pluginId));
-  }
+  Future<void> clearPluginData(String pluginId) =>
+      _enqueueTransaction(_pluginDataDeletes(pluginId));
 
   /// שורות הנתונים של [pluginId] בלבד — משותף למחיקת תוסף ולאיפוס נתוניו.
   @visibleForTesting
   static void deletePluginDataRows(Database db, String pluginId) {
-    db.execute('DELETE FROM plugin_kv_store WHERE plugin_id = ?', [pluginId]);
-    db.execute('DELETE FROM plugin_published_record WHERE plugin_id = ?', [
-      pluginId,
-    ]);
-    db.execute('DELETE FROM plugin_runtime_log WHERE plugin_id = ?', [
-      pluginId,
-    ]);
+    for (final (sql, args) in _pluginDataDeletes(pluginId)) {
+      db.execute(sql, args);
+    }
   }
+
+  static List<(String, List<Object?>)> _pluginDataDeletes(String pluginId) => [
+    ('DELETE FROM plugin_kv_store WHERE plugin_id = ?', [pluginId]),
+    ('DELETE FROM plugin_published_record WHERE plugin_id = ?', [pluginId]),
+    ('DELETE FROM plugin_runtime_log WHERE plugin_id = ?', [pluginId]),
+  ];
 
   Future<void> updatePluginShowInTools(
     String pluginId,
@@ -382,14 +977,19 @@ class PluginSystemDatabase {
   /// שומר סדר מותאם אישית של תוספים.
   ///
   /// המפתחות הם plugin_id והערכים הם מספרי סדר (קטן יותר = מוקדם יותר).
-  /// העדכון מתבצע ב-transaction כדי לשמור על עקביות.
+  /// העדכון עובר בתור הכתיבה עם פעולות הקיבוץ, בטרנזקציה ב-isolate.
   ///
   /// אין עדכון של `updated_at`: סדר התצוגה אינו מאפיין של ההתקנה, ועדכון כזה
   /// בונה מחדש את דף התוסף עם ה-WebView בזמן dispose ב-Windows.
   Future<void> updatePluginsUserOrder(Map<String, int> ordering) async {
     if (ordering.isEmpty) return;
-    final db = await database;
-    applyUserOrderUpdates(db, ordering);
+    await _enqueueTransaction([
+      for (final entry in ordering.entries)
+        (
+          'UPDATE plugin_installation SET user_order = ? WHERE plugin_id = ?',
+          [entry.value, entry.key],
+        ),
+    ]);
   }
 
   /// הלוגיקה הטהורה של [updatePluginsUserOrder] על Database נתון.
@@ -568,13 +1168,21 @@ class PluginSystemDatabase {
   Future<List<PluginPermissionGrant>> getPluginPermissions(
     String pluginId,
   ) async {
-    final db = await database;
-    final rows = db.select(
-      'SELECT * FROM plugin_permission_grant WHERE plugin_id = ? ORDER BY permission',
-      [pluginId],
-    ).toMapList();
-    return rows.map(PluginPermissionGrant.fromDbMap).toList();
+    await database;
+    return _readInIsolate(_selectPluginPermissions, pluginId);
   }
+
+  static List<PluginPermissionGrant> _selectPluginPermissions(
+    Database db,
+    String pluginId,
+  ) => db
+      .select(
+        'SELECT * FROM plugin_permission_grant WHERE plugin_id = ? ORDER BY permission',
+        [pluginId],
+      )
+      .toMapList()
+      .map(PluginPermissionGrant.fromDbMap)
+      .toList();
 
   // --- CRUD for KV Store ---
 
@@ -619,39 +1227,43 @@ class PluginSystemDatabase {
     if (bytes <= maxInlineKVReadBytes) {
       return selectKVMany(db, pluginId, namespace, keys);
     }
-    return _readKVInIsolate(pluginId, namespace, keys.toList());
+    return _readInIsolate(_selectKVRequest, (
+      pluginId,
+      namespace,
+      keys.toList(),
+    ));
   }
 
-  Future<Map<String, String>> _readKVInIsolate(
-    String pluginId,
-    String namespace,
-    List<String> keys,
-  ) async {
+  static Map<String, String> _selectKVRequest(
+    Database db,
+    (String, String, List<String>) request,
+  ) => selectKVMany(db, request.$1, request.$2, request.$3);
+
+  /// קריאה בחיבור משני ב-isolate. הקורא המתין קודם ל-[database], ולכן כתיבות
+  /// שקדמו לו בתור כבר נשמרו. [read] סטטית, כדי שתישלח ל-isolate.
+  Future<T> _readInIsolate<A, T>(T Function(Database, A) read, A arg) async {
     // קריאה שמתחילה אחרי בקשת העברה רצה על הנתיב החדש; הניקוז מחכה רק לרצות.
-    for (
-      var released = _storageMoveWritesReleased;
-      released != null;
-      released = _storageMoveWritesReleased
-    ) {
-      await released.future;
+    while (true) {
+      final released = _storageMoveWritesReleased;
+      if (released == null && _database != null) break;
+      if (released != null) await released.future;
       await database;
     }
-    final read = _selectKVInIsolate(_dbPath!, pluginId, namespace, keys);
-    final settled = _settled(read);
+    final result = _selectInIsolate(_dbPath!, read, arg);
+    final settled = _settled(result);
     _pendingReads.add(settled);
     settled.then((_) => _pendingReads.remove(settled));
-    return read;
+    return result;
   }
 
-  static Future<Map<String, String>> _selectKVInIsolate(
+  static Future<T> _selectInIsolate<A, T>(
     String path,
-    String pluginId,
-    String namespace,
-    List<String> keys,
+    T Function(Database, A) read,
+    A arg,
   ) => Isolate.run(() {
     final db = openSecondaryWritableConnection(path, 'PluginDbRead');
     try {
-      return selectKVMany(db, pluginId, namespace, keys);
+      return read(db, arg);
     } finally {
       db.close();
     }
@@ -713,7 +1325,19 @@ class PluginSystemDatabase {
       open.add((sql, args));
       return _writeTail!;
     }
-    final batch = _openWriteBatch = [(sql, args)];
+    return _scheduleWrites(_openWriteBatch = [(sql, args)]);
+  }
+
+  /// פעולת מחיקה נשארת אטומית ועצמאית גם כשכתיבות אחרות ממתינות בתור.
+  Future<void> _enqueueTransaction(List<(String, List<Object?>)> statements) {
+    if (_storageMoveWritesReleased case final released?) {
+      return released.future.then((_) => _enqueueTransaction(statements));
+    }
+    _openWriteBatch = null;
+    return _scheduleWrites(statements);
+  }
+
+  Future<void> _scheduleWrites(List<(String, List<Object?>)> batch) {
     final tail = _writeTail = _runWriteBatch(_writeTail, batch);
     _settled(tail).then((_) {
       if (identical(_writeTail, tail)) _writeTail = null;
@@ -726,7 +1350,7 @@ class PluginSystemDatabase {
     List<(String, List<Object?>)> batch,
   ) async {
     if (previous != null) await _settled(previous);
-    _openWriteBatch = null;
+    if (identical(_openWriteBatch, batch)) _openWriteBatch = null;
     await _connection();
     await _writeInIsolate(_dbPath!, batch);
   }
@@ -842,7 +1466,14 @@ class PluginSystemDatabase {
   Future<List<Map<String, dynamic>>> getPublishedRecordsFull(
     String type,
   ) async {
-    final db = await database;
+    await database;
+    return _readInIsolate(_selectPublishedRecordsFull, type);
+  }
+
+  static List<Map<String, dynamic>> _selectPublishedRecordsFull(
+    Database db,
+    String type,
+  ) {
     final results = db.select(
       'SELECT plugin_id, type, scope, record_key, payload_json FROM plugin_published_record WHERE type = ?',
       [type],
@@ -1024,11 +1655,46 @@ class PluginSystemDatabase {
 
   /// סוגר ומאפס את חיבור ה-DB כדי לאפשר החלפת תיקיית נתונים בזמן ריצה.
   Future<void> close() async {
+    if (_closingInBackground case final closing?) return closing;
     // נעילת החיבור מוקמת רק אחרי שהכתיבות שקדמו לבקשת ההעברה נוקזו.
-    if (_storageMoveReleased == null) await _drainWrites();
+    while (_storageMoveReleased == null) {
+      await _drainWrites();
+      if (_opening case final opening?) {
+        await _settled(opening);
+        // משלימים את המשכי הפתיחה לפני סגירת החיבור שנמסר לקוראים.
+        await Future<void>.delayed(Duration.zero);
+      } else if (_writeTail == null && _pendingReads.isEmpty) {
+        break;
+      }
+    }
+    // בזמן העברה הקוראים ממתינים לשחרור, ולכן הסגירה אוספת את החיבור שנפתח.
+    if (_opening case final opening?) {
+      try {
+        final opened = await opening;
+        if (identical(_opening, opening)) _database = opened;
+      } catch (error, stackTrace) {
+        debugPrint(
+          'Plugin database open failed during storage move: $error\n$stackTrace',
+        );
+      }
+      if (identical(_opening, opening)) _opening = null;
+    }
     final db = _database;
-    if (db != null) closeWithCheckpoint(db);
     _database = null;
+    _installedPlugins = null;
+    if (db == null) {
+      // קריאה שנייה מחכה לסגירה שכבר רצה, כדי שהקובץ ישוחרר כשהיא חוזרת.
+      if (_closingInBackground case final closing?) await closing;
+      return;
+    }
+    final closing = _closingInBackground = db.closeInIsolate(
+      beforeClose: checkpointWalBestEffort,
+    );
+    try {
+      await closing;
+    } finally {
+      if (identical(_closingInBackground, closing)) _closingInBackground = null;
+    }
   }
 
   Future<void> lockForStorageMove(String requestId) async {
@@ -1040,16 +1706,6 @@ class PluginSystemDatabase {
     _storageMoveWritesReleased ??= Completer<void>();
     await _drainWrites();
     _storageMoveReleased ??= Completer<void>();
-    final opening = _opening;
-    if (opening != null) {
-      try {
-        await opening;
-      } catch (error, stackTrace) {
-        debugPrint(
-          'Plugin database open failed during storage move: $error\n$stackTrace',
-        );
-      }
-    }
     await Future<void>.delayed(Duration.zero);
     await close();
   }
@@ -1073,7 +1729,9 @@ class PluginSystemDatabase {
     _pendingReads.clear();
     _database?.close();
     _database = null;
+    _installedPlugins = null;
     _opening = null;
+    _closingInBackground = null;
     _storageMoveRequestId = null;
     _storageMoveReleased = null;
     _storageMoveWritesReleased = null;

@@ -7,6 +7,7 @@ library;
 
 import 'dart:async';
 import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show FrameCallback;
@@ -20,11 +21,13 @@ import 'package:otzaria/plugins/view/safe_mode_controls.dart';
 import 'package:otzaria/plugins/view/webview_environment_holder.dart';
 import 'package:otzaria/plugins/services/startup_crash_counter.dart';
 import 'package:otzaria/plugins/services/webview2_creation_diagnostics.dart';
+import 'package:otzaria/attached_libraries/bloc/attached_libraries_bloc.dart';
 import 'package:otzaria/attached_libraries/repository/attached_library_registry.dart';
 import 'package:otzaria/attached_libraries/repository/attached_libraries_repository.dart';
 import 'package:otzaria/attached_libraries/repository/external_link_repository.dart';
 import 'package:otzaria/app_report/repository/app_report_collector.dart';
 import 'package:otzaria/app_report/services/android_anr_source.dart';
+import 'package:otzaria/app_report/services/android_hang_monitor.dart';
 import 'package:otzaria/app_report/services/app_crash_session.dart';
 import 'package:otzaria/app_report/services/app_report_service.dart';
 import 'package:otzaria/app_report/services/crash_report_decision.dart';
@@ -65,8 +68,10 @@ import 'package:otzaria/core/data_root_writability_warning.dart';
 import 'package:otzaria/core/personal_data_missing_warning.dart';
 import 'package:otzaria/core/cli_command.dart';
 import 'package:otzaria/core/ui_snack.dart';
+import 'package:otzaria/core/messages/settings_messages.dart';
 import 'package:otzaria/core/sqlite_memory_release.dart';
 import 'package:otzaria/core/error_log_file.dart';
+import 'package:otzaria/core/diagnostics/native_incident_context.dart';
 import 'package:otzaria/core/info/app_info_cli.dart';
 import 'package:otzaria/core/info/os_version.dart';
 import 'package:otzaria/core/info/app_install_timeline.dart';
@@ -75,6 +80,7 @@ import 'package:otzaria/core/portable_paths.dart';
 import 'package:otzaria/core/portable_host_shortcut.dart';
 import 'package:otzaria/core/startup_timeline.dart';
 import 'package:otzaria/core/diagnostics/developer_diagnostics.dart';
+import 'package:otzaria/core/diagnostics/memory_trend.dart';
 import 'package:otzaria/core/window_listener.dart';
 import 'package:otzaria/core/window_persistence.dart';
 import 'package:otzaria/core/windowing/app_window_keys.dart';
@@ -135,7 +141,7 @@ AppWindowListener? _appWindowListener;
 const ExternalActivationQueue _externalActivationQueue =
     ExternalActivationQueue();
 
-// מושלם כשהחלון הראשי נחשף ([presentMainWindow]). חימומי המטמון ממתינים לו
+// מושלם כשהחלון הראשי נחשף אחרי אתחול מוצלח. חימומי המטמון ממתינים לו
 // כדי שלא יתחרו בטעינת תוכן הספר הפעיל על ה-main isolate ועל seforim.db.
 final _mainWindowRevealedCompleter = Completer<void>();
 
@@ -148,11 +154,12 @@ void _markCrashScanDone() {
   if (!_crashScanCompleter.isCompleted) _crashScanCompleter.complete();
 }
 
-void _markMainWindowRevealed() {
-  if (!_mainWindowRevealedCompleter.isCompleted) {
+void _markMainWindowRevealed({required bool bootstrapFailed}) {
+  if (!bootstrapFailed && !_mainWindowRevealedCompleter.isCompleted) {
     _mainWindowRevealedCompleter.complete();
   }
   StartupTimeline.instance.finishAtReveal();
+  NativeIncidentContext.enable();
 }
 
 /// macOS בלי ריבוי תצוגות (ה-runner לא הפך את המנוע): חלון יחיד, והסיבה נרשמת ללוג.
@@ -347,8 +354,14 @@ void main(List<String> args) async {
   // נטען ב-isolate עזר במקביל לעלייה; ההמתנה לו בסוף ה-bootstrap.
   if (Platform.isWindows) SearchEngineLibrary.ensureLoaded().ignore();
   // SQLite סינכרוני יכול לחסום גם טיימרים: אין לעקוף את החשיפה עם timeout.
-  AttachedLibraryRegistry.startupGate = () =>
-      _mainWindowRevealedCompleter.future;
+  AttachedLibrariesRepository.portableMigrationGate = () async {
+    await _mainWindowRevealedCompleter.future;
+    await PortablePaths.retryFailedStartupMigration();
+  };
+  AttachedLibraryRegistry.startupGate = () async {
+    await _mainWindowRevealedCompleter.future;
+    await AttachedLibrariesRepository.instance.preparePortablePaths();
+  };
   // הפורק מריץ את ה-COM ב-thread משלו, ולכן האתחול אינו חוסם ו-timeout מספיק.
   final notificationGate = _mainWindowRevealedCompleter.future.timeout(
     const Duration(seconds: 20),
@@ -510,8 +523,7 @@ Future<void> _initializeSentry() async {
         // Use environment variable for DSN, with fallback to default
         options.dsn = const String.fromEnvironment(
           'SENTRY_DSN',
-          defaultValue:
-              'https://79d3003f822fa62bce0c928656308121@o4510914530902016.ingest.us.sentry.io/4510914532868096',
+          defaultValue: 'https://79d3003f822fa62bce0c928656308121@o4510914530902016.ingest.us.sentry.io/4510914532868096',
         );
         options.release =
             '${info.appName}@${canonicalAppVersion(info)}+${info.buildNumber}';
@@ -647,11 +659,11 @@ Future<void> _closeNativeSplash() async {
 /// חשיפת החלון הראשי: מציג את החלון המוסתר (שכבר בגבולותיו הסופיים, עם
 /// התוכן שצויר), ממקסם אם נדרש, וסוגר את ה-splash הנייטיב באותו רגע — כך החלון
 /// מופיע בבת אחת עם תוכן והסמל הצף מתפוגג, ללא קפיצה וללא פער. נקרא אחרי שהתוכן
-/// נחשף ונצבע.
-Future<void> presentMainWindow() async {
+/// נחשף ונצבע. חשיפת מסך שגיאת אתחול משאירה את שער עבודות הרקע סגור.
+Future<void> presentMainWindow({bool bootstrapFailed = false}) async {
   StartupTimeline.instance.markOnce('presentMainWindow');
   if (kIsWeb || !(Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
-    _markMainWindowRevealed();
+    _markMainWindowRevealed(bootstrapFailed: bootstrapFailed);
     return;
   }
   try {
@@ -679,8 +691,8 @@ Future<void> presentMainWindow() async {
     // הסגירה מבצעת בצד הנייטיבי את ה-uncloak; חייבת לרוץ גם אם שלב הצגה
     // נכשל — אחרת החלון נשאר cloaked (בלתי-נראה) לתמיד.
     await _closeNativeSplash();
-    // משחרר את חימומי המטמון הדחויים גם אם אחת מפעולות החלון נכשלה.
-    _markMainWindowRevealed();
+    // אחרי אתחול מוצלח, משחרר עבודות רקע גם אם פעולת חלון נכשלה.
+    _markMainWindowRevealed(bootstrapFailed: bootstrapFailed);
   }
 }
 
@@ -739,11 +751,6 @@ Future<void> _initializeProcessSingletons() async {
   });
 
   await _timedPhase('initHive', initHive);
-  // מצב נייד: אם תיקיית הנתונים זזה (אות כונן אחרת / מיקום אחר), הנתיבים
-  // האבסולוטיים השמורים משוכתבים לפני שכל קוד אחר צורך אותם. חייב לרוץ
-  // אחרי Settings.init ואחרי initHive (ה-boxes פתוחים), ולפני
-  // SqliteDataProvider ו-FileSystemData שקוראים את נתיב הספרייה.
-  await _timedPhase('portablePaths', PortablePaths.migrateIfMoved);
   // נתיב הספרייה נרשם לקובץ טקסט שה-uninstaller קורא; ההגדרות עצמן
   // ב-Hive בינארי שאינו נגיש לו (issue #1020).
   unawaited(AppPaths.recordLibraryPathForUninstaller());
@@ -754,6 +761,7 @@ Future<void> _initializeProcessSingletons() async {
   unawaited(_runDeferredWebViewPrewarm());
   unawaited(_runDeferredInputFocusHistory());
   unawaited(_runDeferredSessionContextSnapshot());
+  unawaited(_runDeferredMemoryTrend());
   unawaited(_runDeferredOsVersion());
 }
 
@@ -789,6 +797,16 @@ Future<void> _runDeferredSessionContextSnapshot() async {
     await SessionContextSnapshot.instance.start();
   } catch (error, stackTrace) {
     _logNonFatalInitializationError('Session context', error, stackTrace);
+  }
+}
+
+// דגימות המגמה כוללות קריאות FFI, ולכן ממתינים לחשיפה גם בעלייה איטית.
+Future<void> _runDeferredMemoryTrend() async {
+  await _mainWindowRevealedCompleter.future;
+  try {
+    MemoryTrend.instance.start();
+  } catch (error, stackTrace) {
+    _logNonFatalInitializationError('Memory trend', error, stackTrace);
   }
 }
 
@@ -906,9 +924,6 @@ Future<void> _initializeRestartableRuntime() async {
   );
   await _timedPhase('recoverOrphanedBackup', _recoverOrphanedDbBackup);
 
-  // initHive נקרא כבר ב-_initializeProcessSingletons. הקריאה הכפולה כאן
-  // הייתה no-op (Hive.openBox מחזיר box קיים), אבל בכל זאת חוסכת קצת זמן
-  // בקריאה הראשונה. ב-restart אין צורך לפתוח שוב — boxes לא נסגרים.
   await _timedPhase('sqlite', SqliteDataProvider.instance.initialize);
 
   // הגדרת cache של pdfrx — לא חיונית להצגת המסך הראשי. PDF הראשון יקבל
@@ -953,6 +968,7 @@ Future<void> _initializeRestartableRuntime() async {
   unawaited(_runDeferredPortableShortcut());
   unawaited(_runDeferredCrashCheck());
   unawaited(_runDeferredAnrCheck());
+  unawaited(_runDeferredAndroidHangMonitor());
   unawaited(_runDeferredAttachedLibraries());
   unawaited(_runDeferredLibraryChangesNotes());
   unawaited(_runDeferredCapabilitiesWrite());
@@ -1139,6 +1155,19 @@ Future<void> _runDeferredCrashCheck() async {
   }
 }
 
+Future<void> _runDeferredAndroidHangMonitor() async {
+  if (kIsWeb || !Platform.isAndroid) return;
+  try {
+    await _mainWindowRevealedCompleter.future.timeout(
+      const Duration(seconds: 20),
+      onTimeout: () {},
+    );
+    await AndroidHangMonitor().start();
+  } catch (error, stackTrace) {
+    _logNonFatalInitializationError('Hang monitor', error, stackTrace);
+  }
+}
+
 /// ANR של הפעלה קודמת באנדרואיד, מ-ApplicationExitInfo של המערכת.
 Future<void> _runDeferredAnrCheck() async {
   if (kIsWeb || !Platform.isAndroid) return;
@@ -1297,8 +1326,34 @@ Future<void> _runDeferredAttachedLibraryUpdates() async {
   } on TimeoutException {
     // Continue anyway, or the check never runs.
   }
+  final updates = AttachedLibraryUpdateService.instance;
   try {
-    await AttachedLibraryUpdateService.instance.runScheduledCheck();
+    // חבילה במיקום האיסוף מותקנת גם במצב לא מקוון — אין בה פנייה לרשת.
+    final dropped = await updates.importDroppedPackages();
+    for (final MapEntry(key: entry, value: result) in dropped.entries) {
+      if (result == OfficialPackageResult.installed) {
+        UiSnack.show(
+          SettingsMessages.officialLibraryInstalled(entry.displayName),
+        );
+      } else if (result != OfficialPackageResult.alreadyInstalled) {
+        UiSnack.showError(
+          SettingsMessages.droppedOfficialPackageRejected(
+            entry.offlinePackageName!,
+            AttachedLibrariesBloc.packageMessage(result),
+          ),
+        );
+      }
+    }
+    await updates.adoptManualCopies();
+  } catch (error, stackTrace) {
+    _logNonFatalInitializationError(
+      'Official library packages',
+      error,
+      stackTrace,
+    );
+  }
+  try {
+    await updates.runScheduledCheck();
   } catch (error, stackTrace) {
     _logNonFatalInitializationError(
       'Attached library updates',
@@ -1615,6 +1670,11 @@ class _AppBootstrapState extends State<AppBootstrap> {
             _error = error;
             _ready = true;
           });
+          // בלי זה החלון נשאר מוסתר וה-splash לא נסגר, ומסך השגיאה לא נראה.
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            unawaited(presentMainWindow(bootstrapFailed: true));
+          });
         });
   }
 
@@ -1663,6 +1723,15 @@ Future<void> initHive() async {
   // הגירה לגרסה אחת: שורשי Hive ו-pdfium-window-N.dll שהשאירו מנועים נוספים.
   await deleteStaleWindowRoots();
   Hive.init(await AppPaths.getDataRootPath());
+  // נתיב מסד מצב המשתמש נגזר ממיקום הספרייה או המסדים שבהגדרות.
+  await _timedPhase(
+    'portablePaths',
+    () => PortablePaths.migrateIfMoved(
+      // נעילת ה-VFS של SQLite ב-Windows משותפת גם ל-isolates.
+      // פתיחה ברקע לפני החשיפה עלולה לחסום את קריאות המסך הראשון.
+      pluginPathsGate: _mainWindowRevealedCompleter.future,
+    ),
+  );
   // המסד נפתח כאן ולא בעצלות: `TabsRepository.loadTabs` קורא אותו
   // סינכרונית מבנאי של bloc.
   await UserStateDatabase.instance.database;

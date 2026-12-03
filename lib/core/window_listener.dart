@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:window_manager/window_manager.dart';
@@ -215,6 +216,7 @@ class AppWindowListener extends WindowListener {
   VoidCallback? onWindowResizeOccurred;
   ({Future<void> done, bool quit})? _activeClose;
   Future<void>? _queuedClose;
+  Future<void>? _mainSessionActivation;
 
   /// הכנת עדכון פר-isolate, אחרי אישור הסגירה ולפני תחילת הכיבוי.
   static Future<void> Function()? prepareUpdateForClose;
@@ -238,10 +240,12 @@ class AppWindowListener extends WindowListener {
   }
 
   Future<void> _closeWritableDatabases() async {
-    await CacheDatabaseHolder.instance.close();
     await PersonalNotesDatabase.instance.close();
-    await PluginSystemDatabase.instance.close();
-    UserStateDatabase.instance.close();
+    // מתחילים לנקז כתיבות לפני הסגירה הסינכרונית של user_state.
+    await Future.wait([
+      PluginSystemDatabase.instance.close(),
+      Future<void>(UserStateDatabase.instance.close),
+    ]);
   }
 
   Future<void> _armForceExitWatchdog() async {
@@ -284,8 +288,12 @@ class AppWindowListener extends WindowListener {
         const Duration(seconds: 2),
       );
       if (info != null) return info.count <= 1;
-    } catch (e) {
-      debugPrint('windowCount failed during close: $e');
+    } catch (e, st) {
+      ErrorLogFile.appendInBackground(
+        title: 'windowCount failed during close',
+        error: e,
+        stackTrace: st,
+      );
     }
     return ViewWindowRegistry.instance.windows.isEmpty;
   }
@@ -405,19 +413,14 @@ class AppWindowListener extends WindowListener {
         await _shutdownProcessUpToFlush();
       }
       // ה-flush חייב להישאר בין שני חלקי כיבוי התהליך.
+      if (_mainSessionActivation case final activation?) await activation;
       final flushFailure = await _closeWindowScoped();
       if (endsProcess) {
         await _shutdownProcessAfterFlush(flushFailure);
       } else {
-        // אחרי ה-flush מוחקים סשן שנסגר במכוון; החלון האחרון במק שומר אותו.
-        if (!isLast) {
-          await TabsRepository().discardWindowSession();
-        }
-
-        // ה-flush של החלון האחרון ירוץ גם כאן (isolate אחד): בלי השהיה
-        // הסשן שנמחק היה נכתב מחדש. הטיוטות שייכות לכל החלונות ונשארות.
+        final slot = isLast ? null : WindowTabsSession.current.slot;
         WindowTabsSession.current.suspend();
-        await ViewWindowOpener.instance.beforeMainWindowHides();
+        await ViewWindowOpener.instance.beforeMainWindowHides(slot: slot);
         InProcessTabDrops.instance.setMainShown(false);
         // הנראות נשמרת לפי חלון: רק התוספים של הראשי מושהים.
         PluginRuntimeDispatcher.instance.setWindowShown(false);
@@ -545,11 +548,18 @@ class AppWindowListener extends WindowListener {
         timeout: const Duration(seconds: 10),
       );
       // אחרי ה-flush, שכותב ל-user_state.db — אחרת הוא היה פותח אותו מחדש.
-      await _runBestEffortShutdownStep(
-        'closeWritableDatabases',
-        _closeWritableDatabases,
-        timeout: const Duration(seconds: 2),
-      );
+      await Future.wait([
+        _runBestEffortShutdownStep(
+          'closeWritableDatabases',
+          _closeWritableDatabases,
+          timeout: const Duration(seconds: 2),
+        ),
+        _runBestEffortShutdownStep(
+          'closeCacheDatabase',
+          CacheDatabaseHolder.instance.close,
+          timeout: const Duration(seconds: 10),
+        ),
+      ]);
       // ה-exit שבהמשך חותך רשומות לוג שעוד בתור הכתיבה ברקע.
       await ErrorLogFile.flushPending();
 
@@ -716,8 +726,15 @@ class AppWindowListener extends WindowListener {
     ViewFocusSync.mainWindowActivated();
     // חלון שהוחזר מהסתרה מקבל פוקוס — זה האות שהוא מוצג שוב.
     PluginRuntimeDispatcher.instance.setWindowShown(true);
-    WindowTabsSession.current.resume();
+    if (InProcessTabDrops.instance.isMainShown) return;
     InProcessTabDrops.instance.setMainShown(true);
+    final activation = ViewWindowOpener.instance.mainWindowShown().then((_) {
+      // בכשל כתיבה, הארכיון נשאר כגיבוי והראשי יכול לשמור שינויים חדשים.
+      WindowTabsSession.current.resume();
+      _mainSessionActivation = null;
+    });
+    _mainSessionActivation = activation;
+    unawaited(activation);
   }
 
   @override

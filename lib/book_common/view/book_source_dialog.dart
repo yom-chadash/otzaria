@@ -8,6 +8,7 @@ import 'package:otzaria/core/messages/library_messages.dart';
 import 'package:otzaria/core/ui_snack.dart';
 import 'package:otzaria/external_catalog/repository/external_catalog_repository.dart';
 import 'package:otzaria/theme/app_tokens.dart';
+import 'package:otzaria/widgets/text/app_inline_link.dart';
 import 'package:otzaria/tools/calendar/helpers/calendar_date_helpers.dart'
     show formatHebrewYear;
 import 'package:otzaria/tools/biographies/models/biography.dart';
@@ -127,13 +128,16 @@ bool isTashmaSource(String? sourceFolder) {
 
 /// נקודת הזרקה לבדיקות: ספרי אוצר החכמה הממופים לספר אוצריא.
 @visibleForTesting
-Future<List<OtzarMappedBook>> Function(int otzariaId) otzarBooksForOtzariaId =
-    (id) => ExternalCatalogRepository.instance.getOtzarBooksForOtzariaId(id);
+Future<List<ExternalLibraryBook>> Function(int otzariaId)
+otzarBooksForOtzariaId = (id) =>
+    ExternalCatalogRepository.instance.getOtzarBooksForOtzariaId(id);
 
 /// נקודת הזרקה לבדיקות: פתיחת ספר באוצר החכמה (בתוכנה או באתר).
 @visibleForTesting
-Future<bool> Function(int? bookId, String link) openOtzarBook =
-    (bookId, link) => OtzarUtils.openBook(bookId, link);
+Future<bool> Function(int? bookId, String link) openOtzarBook = (
+  bookId,
+  link,
+) => OtzarUtils.openBook(bookId, link);
 
 /// מציג את כל פרטי הספר הזמינים, גם מחוץ לקורא הטקסט.
 Future<void> showBookDetailsDialog(
@@ -184,7 +188,7 @@ class _BookDetailsDialogContent extends StatefulWidget {
 class _BookDetailsDialogContentState extends State<_BookDetailsDialogContent> {
   late final Future<BookInformation> _informationFuture;
   final _scroll = ScrollController();
-  List<OtzarMappedBook> _otzarBooks = const [];
+  List<ExternalLibraryBook> _otzarBooks = const [];
   List<Biography> _authorBiographies = const [];
 
   @override
@@ -274,7 +278,7 @@ Widget _buildBookDetailsContent(
   BuildContext context,
   Book book,
   BookInformation information,
-  List<OtzarMappedBook> otzarBooks,
+  List<ExternalLibraryBook> otzarBooks,
   List<Biography> authorBiographies,
   ValueChanged<String> openBiography,
 ) {
@@ -358,7 +362,7 @@ Widget _buildBookDetailsContent(
         icon: OtzariaIcons.book_24_regular,
         value: 'פתח באוצר החכמה',
         tapTooltip: 'פתיחה בתוכנת אוצר החכמה כשהספר על הכונן, אחרת באתר',
-        onTap: () => _openInOtzar(mapped.book),
+        onTap: () => _openInOtzar(mapped),
       ),
   ];
 
@@ -420,7 +424,7 @@ Widget _buildBookDetailsContent(
           children: [
             Padding(
               padding: const EdgeInsets.symmetric(
-                vertical: AppTokens.spaceSM + 1,
+                vertical: AppTokens.spaceSMD,
               ),
               child: pluginProviderName != null
                   ? Text('ספר מתוסף: $pluginProviderName')
@@ -437,22 +441,20 @@ Widget _buildBookDetailsContent(
 }
 
 /// גם לאותו כרך יש מהדורות; פרטים נוספים נדרשים רק כשהכותר והשנה חופפים.
-String _otzarBookLabel(OtzarMappedBook mapped, List<OtzarMappedBook> books) {
-  String baseLabel(OtzarMappedBook entry) {
-    final title = [
-      entry.book.title,
-      if (entry.volume != null && entry.volume != entry.book.title)
-        entry.volume!,
-    ].join(' – ');
-    final years = entry.book.pubDate?.trim() ?? '';
-    return years.isEmpty ? title : '$title ($years)';
+String _otzarBookLabel(
+  ExternalLibraryBook mapped,
+  List<ExternalLibraryBook> books,
+) {
+  String baseLabel(ExternalLibraryBook entry) {
+    final years = entry.pubDate?.trim() ?? '';
+    return years.isEmpty ? entry.title : '${entry.title} ($years)';
   }
 
   final label = baseLabel(mapped);
   if (books.where((entry) => baseLabel(entry) == label).length < 2) {
     return label;
   }
-  final details = [mapped.book.author, mapped.book.pubPlace].nonNulls
+  final details = [mapped.author, mapped.pubPlace].nonNulls
       .map((value) => value.trim())
       .where((value) => value.isNotEmpty)
       .join(', ');
@@ -484,10 +486,7 @@ class _SourceCredit extends StatelessWidget {
     final hasUrl = info.url.isNotEmpty;
     final label = Text(
       info.text,
-      style: TextStyle(
-        color: hasUrl ? Theme.of(context).colorScheme.primary : null,
-        decoration: hasUrl ? TextDecoration.underline : null,
-      ),
+      style: hasUrl ? AppInlineLink.styleOf(context) : null,
     );
 
     // הלוגו מוצג בצבעיו המקוריים (ללא colorFilter), ולכן נראה זהה
@@ -600,7 +599,7 @@ class _MergedDescriptionSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: AppTokens.spaceSM + 1),
+      padding: const EdgeInsets.symmetric(vertical: AppTokens.spaceSMD),
       child: Text.rich(
         TextSpan(
           style: TextStyle(
@@ -670,10 +669,7 @@ class _TashmaCopyrightNoticeState extends State<_TashmaCopyrightNotice> {
           const TextSpan(text: 'כל הזכויות שמורות ל'),
           TextSpan(
             text: 'תא שמע',
-            style: TextStyle(
-              color: Theme.of(context).colorScheme.primary,
-              decoration: TextDecoration.underline,
-            ),
+            style: AppInlineLink.styleOf(context),
             recognizer: _recognizer,
           ),
           const TextSpan(

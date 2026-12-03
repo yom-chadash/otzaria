@@ -4,9 +4,17 @@
 
 import 'dart:async';
 import 'dart:math' as math;
+
+import 'package:flutter/gestures.dart' show PointerDeviceKind, PointerDownEvent;
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:otzaria/theme/theme_exports.dart';
+import 'package:otzaria/widgets/navigation/app_top_bar_overflow.dart';
 import 'package:otzaria/widgets/widgets_exports.dart';
+
+export 'package:otzaria/widgets/navigation/app_top_bar_overflow.dart'
+    show AppTopBarFoldedActions, AppTopBarMenuAction, AppTopBarPriority;
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  AppTopBarItem
@@ -17,11 +25,65 @@ class AppTopBarItem {
   final bool dividerBefore;
   final bool flexible;
 
+  /// עד כמה הפריט חיוני. כשפריטי ההתחלה (או הסיום) לא נכנסים ברוחב הסרגל,
+  /// הפריטים ב-[AppTopBarPriority.low] ואז ב-[AppTopBarPriority.normal] עוברים
+  /// לתפריט "עוד ⋮". ברירת המחדל [AppTopBarPriority.critical]: הפריט נשאר
+  /// בסרגל תמיד.
+  final AppTopBarPriority priority;
+
+  /// איך הפריט נראה בתפריט "עוד ⋮". חובה לפריט שאינו critical.
+  final AppTopBarMenuAction? menuAction;
+
   const AppTopBarItem({
     required this.widget,
     this.dividerBefore = false,
     this.flexible = false,
-  });
+    this.priority = AppTopBarPriority.critical,
+    this.menuAction,
+  }) : assert(
+         priority == AppTopBarPriority.critical || menuAction != null,
+         'פריט שיכול לעבור ל"עוד" חייב menuAction',
+       ),
+       assert(
+         priority == AppTopBarPriority.critical || !flexible,
+         'פריט גמיש אינו יכול לעבור ל"עוד"',
+       );
+
+  bool get foldable => priority != AppTopBarPriority.critical;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  AppTopBarTitle
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// כותרת בסרגל העליון. גובה הסרגל קבוע, ולכן הטקסט של הכותרת גדל עם הגדלת
+/// הטקסט של המערכת רק עד [AppTopBar.maxTextScale]. שדות חיפוש עטופים ב-[AppTopBarField]
+/// (תקרה 1.6), וכפתורים גדלים כרגיל.
+class AppTopBarTitle extends StatelessWidget {
+  final Widget child;
+
+  const AppTopBarTitle({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) => MediaQuery.withClampedTextScaling(
+    maxScaleFactor: AppTopBar.maxTextScale,
+    child: child,
+  );
+}
+
+/// שדה בסרגל העליון (חיפוש, מיקום דף ב-PDF). הטקסט בו גדל עם הטקסט של המערכת
+/// עד [AppTopBar.maxFieldTextScale] — תקרה גבוהה מזו של הכותרת, כי זה טקסט
+/// שהמשתמש מקליד וקורא, והשדה גמיש בגובהו.
+class AppTopBarField extends StatelessWidget {
+  final Widget child;
+
+  const AppTopBarField({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) => MediaQuery.withClampedTextScaling(
+    maxScaleFactor: AppTopBar.maxFieldTextScale,
+    child: child,
+  );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -30,8 +92,10 @@ class AppTopBarItem {
 
 /// בונה פריטים ל-[AppTopBar]. נקרא מתוך build של הסרגל עם ה-context שלו,
 /// כך שתלות שנרשמת בו (InheritedWidget, `context.select`) בונה אותו מחדש.
-typedef AppTopBarItemsBuilder =
-    List<AppTopBarItem> Function(BuildContext context, bool compact);
+typedef AppTopBarItemsBuilder = List<AppTopBarItem> Function(
+  BuildContext context,
+  bool compact,
+);
 
 /// פריטים שהסביבה מוסיפה לכל [AppTopBar] שמתחתיה, בלי שהסרגל יכיר את
 /// מקורם — למשל ידית גרירה בחלונית מפוצלת, או יציאה ממסך מלא.
@@ -42,14 +106,47 @@ typedef AppTopBarItemsBuilder =
 class AppTopBarScope extends StatelessWidget {
   final AppTopBarItemsBuilder? leading;
   final AppTopBarItemsBuilder? trailing;
+
+  /// כשמוגדר, הסרגלים שמתחת לא תופסים גובה ומוצגים מעל התוכן רק בריחוף
+  /// בראשם או במיקוד מקלדת. null יורש מה-scope החיצוני.
+  final bool? autoHide;
+
+  /// נקרא כשחלונית פעילה עוברת להסתרה, עם ה-context שלה.
+  final ValueSetter<BuildContext>? onAutoHideEntered;
   final Widget child;
 
   const AppTopBarScope({
     super.key,
     this.leading,
     this.trailing,
+    this.autoHide,
+    this.onAutoHideEntered,
     required this.child,
   });
+
+  static ValueSetter<BuildContext>? _onAutoHideEnteredOf(BuildContext context) {
+    for (
+      _AppTopBarScopeData? s = context
+          .getInheritedWidgetOfExactType<_AppTopBarScopeData>();
+      s != null;
+      s = s.parent
+    ) {
+      if (s.onAutoHideEntered != null) return s.onAutoHideEntered;
+    }
+    return null;
+  }
+
+  static bool _autoHideOf(BuildContext context) {
+    for (
+      _AppTopBarScopeData? s = context
+          .dependOnInheritedWidgetOfExactType<_AppTopBarScopeData>();
+      s != null;
+      s = s.parent
+    ) {
+      if (s.autoHide != null) return s.autoHide!;
+    }
+    return false;
+  }
 
   static List<AppTopBarItem> _collect(
     BuildContext context,
@@ -79,6 +176,8 @@ class AppTopBarScope extends StatelessWidget {
       parent: context.dependOnInheritedWidgetOfExactType<_AppTopBarScopeData>(),
       leading: leading,
       trailing: trailing,
+      autoHide: autoHide,
+      onAutoHideEntered: onAutoHideEntered,
       child: child,
     );
   }
@@ -88,11 +187,15 @@ class _AppTopBarScopeData extends InheritedWidget {
   final _AppTopBarScopeData? parent;
   final AppTopBarItemsBuilder? leading;
   final AppTopBarItemsBuilder? trailing;
+  final bool? autoHide;
+  final ValueSetter<BuildContext>? onAutoHideEntered;
 
   const _AppTopBarScopeData({
     required this.parent,
     required this.leading,
     required this.trailing,
+    required this.autoHide,
+    required this.onAutoHideEntered,
     required super.child,
   });
 
@@ -100,7 +203,8 @@ class _AppTopBarScopeData extends InheritedWidget {
   bool updateShouldNotify(_AppTopBarScopeData oldWidget) =>
       parent != oldWidget.parent ||
       leading != oldWidget.leading ||
-      trailing != oldWidget.trailing;
+      trailing != oldWidget.trailing ||
+      autoHide != oldWidget.autoHide;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -139,6 +243,12 @@ class AppTopBar extends StatefulWidget {
   /// ועלולים לגלוש מתחתיהם. ברירת המחדל: לחצן אחד.
   final double? minTrailingWidth;
 
+  /// true: פריטי ההתחלה שעוברים ל"עוד ⋮" לא מקבלים כפתור ⋮ משלהם אלא נוספים
+  /// בראש תפריט ה-⋮ של פריטי הסיום, כך שבסרגל יש כפתור אחד. מותנה בכך שבין
+  /// [trailingItems] יש `ResponsiveActionBar(absorbTopBarFolds: true)`;
+  /// בלעדיו הפריטים המקופלים לא יופיעו בשום מקום.
+  final bool mergeFoldedIntoTrailingMenu;
+
   const AppTopBar({
     super.key,
     this.leadingItems = const [],
@@ -151,6 +261,7 @@ class AppTopBar extends StatefulWidget {
     this.backgroundColor,
     this.minCenterWidth,
     this.minTrailingWidth,
+    this.mergeFoldedIntoTrailingMenu = false,
   });
 
   /// גובה הסרגל לפי מצב compact
@@ -163,6 +274,15 @@ class AppTopBar extends StatefulWidget {
 
   /// הרווח בין פריטים סמוכים בסרגל.
   static double itemSpacing(bool isCompact) => isCompact ? 4.0 : 8.0;
+
+  /// הגדלת הטקסט המרבית של כותרת הסרגל ([AppTopBarTitle]). גובה הסרגל קבוע,
+  /// ולכן הכותרת גדלה עם הגדלת הטקסט של המערכת רק עד פי 1.3 — כמו תוויות
+  /// הסרגל התחתון. שדות בסרגל מוגבלים בנפרד ([maxFieldTextScale]); כפתורים לא מוגבלים.
+  static const double maxTextScale = 1.3;
+
+  /// הגדלת הטקסט המרבית של שדה בסרגל ([AppTopBarField]): שדות חיפוש ושדה מיקום
+  /// הדף ב-PDF. גבוהה מ-[maxTextScale] של הכותרת.
+  static const double maxFieldTextScale = 1.6;
 
   /// סגנון טקסט אחיד לכותרת הסרגל העליון (titleLarge) — בכל מסכי הקריאה.
   static TextStyle titleStyle(BuildContext context) {
@@ -203,8 +323,6 @@ class _ShadowBelowOnlyClipper extends CustomClipper<Rect> {
   bool shouldReclip(covariant CustomClipper<Rect> oldClipper) => false;
 }
 
-const Duration _kAnimDuration = Duration(milliseconds: 220);
-
 class _AppTopBarState extends State<AppTopBar>
     with SingleTickerProviderStateMixin {
   late final AnimationController _anim;
@@ -214,13 +332,16 @@ class _AppTopBarState extends State<AppTopBar>
   bool _pendingVisible = true;
   bool? _isCompact;
 
+  /// האינדקסים (ב-leadingItems המאוחדים) שהשורה המתקפלת קיפלה, במצב ממוזג.
+  Set<int> _mergedFolded = const {};
+
   @override
   void initState() {
     super.initState();
     final initial = widget.secondaryRowVisible?.value != false ? 1.0 : 0.0;
     _anim = AnimationController(
       vsync: this,
-      duration: _kAnimDuration,
+      duration: AppTokens.animNormal,
       value: initial,
     );
     _progress = CurvedAnimation(parent: _anim, curve: Curves.easeInOut);
@@ -233,7 +354,7 @@ class _AppTopBarState extends State<AppTopBar>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _anim.duration = AppMotion.duration(context, _kAnimDuration);
+    _anim.duration = AppMotion.duration(context, AppTokens.animNormal);
     final isCompact = AppDensity.of(context).isCompact;
     // גובה הסרגל השתנה — מעדכנים את totalHeightNotifier אחרי ה-frame.
     if (_isCompact != null && _isCompact != isCompact) {
@@ -343,6 +464,45 @@ class _AppTopBarState extends State<AppTopBar>
     return result;
   }
 
+  /// שורת פריטים (התחלה או סיום), או null כשאין פריטים. עם פריט שיכול לעבור
+  /// ל"עוד" היא מקפלת לפי עדיפות; בלעדיו היא [Row] רגיל, כמו תמיד.
+  Widget? _buildItemsRow(
+    BuildContext context,
+    List<AppTopBarItem> items, {
+    bool merged = false,
+  }) {
+    if (items.isEmpty) return null;
+    if (!items.any((i) => i.foldable)) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: _itemsToWidgets(context, items),
+      );
+    }
+    final isCompact = AppDensity.of(context).isCompact;
+    return AppTopBarFoldingRow(
+      spacing: AppTopBar.itemSpacing(isCompact),
+      showOverflowButton: !merged,
+      onFoldedChanged: merged ? _onMergedFolded : null,
+      entries: [
+        for (final item in items)
+          AppTopBarFoldEntry(
+            widget: item.widget,
+            divider: item.dividerBefore
+                ? _buildDivider(context, isCompact)
+                : null,
+            flexible: item.flexible,
+            priority: item.priority,
+            menuAction: item.menuAction,
+          ),
+      ],
+    );
+  }
+
+  void _onMergedFolded(Set<int> folded) {
+    if (!mounted || setEquals(folded, _mergedFolded)) return;
+    setState(() => _mergedFolded = folded);
+  }
+
   Widget _buildDivider(BuildContext context, bool isCompact) {
     final cs = Theme.of(context).colorScheme;
     return Padding(
@@ -378,7 +538,13 @@ class _AppTopBarState extends State<AppTopBar>
           );
     final barH = density.topBarHeight;
     final hPad = AppTopBar.horizontalPadding(isCompact);
-    final vPad = isCompact ? 4.0 : 8.0;
+    // במגע הכפתורים תופסים 48 (שאלה פתוחה 1): הריווח האנכי מצטמצם כדי
+    // שייכנסו. בסרגל המצומצם (44) הם בגובה הסרגל.
+    final vPad = BarButton.isTouch(context)
+        ? math.max(0.0, (barH - kMinInteractiveDimension) / 2)
+        : isCompact
+        ? 4.0
+        : 8.0;
 
     final leadingItems = [
       ...AppTopBarScope._collect(context, isCompact, leading: true),
@@ -389,25 +555,17 @@ class _AppTopBarState extends State<AppTopBar>
       ...AppTopBarScope._collect(context, isCompact, leading: false),
     ];
 
-    final leadingWidget = leadingItems.isEmpty
-        ? null
-        : Row(
-            mainAxisSize: MainAxisSize.min,
-            children: _itemsToWidgets(context, leadingItems),
-          );
-
-    final trailingWidget = trailingItems.isEmpty
-        ? null
-        : Row(
-            mainAxisSize: MainAxisSize.min,
-            children: _itemsToWidgets(
-              context,
-              trailingItems,
-            ),
-          );
+    final merged = widget.mergeFoldedIntoTrailingMenu;
+    final leadingWidget = _buildItemsRow(context, leadingItems, merged: merged);
+    final trailingWidget = _buildItemsRow(context, trailingItems);
+    final hasFoldable =
+        leadingItems.any((i) => i.foldable) ||
+        trailingItems.any((i) => i.foldable);
 
     final Widget toolbar =
-        widget.minCenterWidth == null && widget.minTrailingWidth == null
+        widget.minCenterWidth == null &&
+            widget.minTrailingWidth == null &&
+            !hasFoldable
         ? NavigationToolbar(
             middleSpacing: 8.0,
             leading: leadingWidget,
@@ -422,8 +580,25 @@ class _AppTopBarState extends State<AppTopBar>
             minMiddleWidth: widget.minCenterWidth ?? 0.0,
             minTrailingWidth: trailingWidget == null
                 ? 0.0
-                : widget.minTrailingWidth ?? BarButton.toolbarWidth(isCompact),
+                : widget.minTrailingWidth ??
+                      BarButton.toolbarWidth(
+                        isCompact,
+                        touch: BarButton.isTouch(context),
+                      ),
           );
+
+    // במצב ממוזג הפריטים שקופלו נחשפים לתפריט ה-⋮ של פריטי הסיום.
+    final Widget toolbarBody = merged
+        ? AppTopBarFoldedActions(
+            actions: [
+              for (final i in _mergedFolded.toList()..sort())
+                if (i < leadingItems.length &&
+                    leadingItems[i].menuAction != null)
+                  leadingItems[i].menuAction!,
+            ],
+            child: toolbar,
+          )
+        : toolbar;
 
     final mainBar = ClipRect(
       clipper: const _ShadowBelowOnlyClipper(),
@@ -437,7 +612,7 @@ class _AppTopBarState extends State<AppTopBar>
           height: barH,
           child: Padding(
             padding: EdgeInsets.symmetric(horizontal: hPad, vertical: vPad),
-            child: toolbar,
+            child: toolbarBody,
           ),
         ),
       ),
@@ -475,6 +650,262 @@ class _AppTopBarState extends State<AppTopBar>
       ],
     );
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  AppTopBarLayout
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// פס הרגישות בראש החלונית שמציג את הסרגל המוסתר.
+const double _kAutoHideRevealStrip = 8.0;
+const Duration _kAutoHideDelay = Duration(milliseconds: 600);
+const Duration _kAutoHideInitialDelay = Duration(milliseconds: 1500);
+const Duration _kAutoHideTouchDelay = Duration(seconds: 3);
+
+/// חלונית קריאה כמו Column: הילד הראשון הוא הסרגל העליון, והשאר מתחתיו.
+///
+/// כש-[AppTopBarScope.autoHide] פעיל (מסך מלא), הסרגל לא תופס גובה: הוא
+/// מצויר מעל ראש התוכן ומוצג בריחוף בראש החלונית או כשהמיקוד בתוכו.
+class AppTopBarLayout extends StatefulWidget {
+  final List<Widget> children;
+
+  const AppTopBarLayout({super.key, required this.children})
+    : assert(children.length > 1);
+
+  @override
+  State<AppTopBarLayout> createState() => _AppTopBarLayoutState();
+}
+
+enum _TopBarLayoutSlot { body, bar }
+
+class _AppTopBarLayoutState extends State<AppTopBarLayout>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _reveal = AnimationController(
+    vsync: this,
+    duration: AppTokens.animFast,
+    value: 1.0,
+  );
+  final FocusNode _barFocus = FocusNode(
+    canRequestFocus: false,
+    skipTraversal: true,
+  );
+  Timer? _hideTimer;
+  bool _hovering = false;
+  bool? _autoHide;
+  bool _entryPending = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reveal.duration = AppMotion.duration(context, AppTokens.animFast);
+    final autoHide = AppTopBarScope._autoHideOf(context);
+    final visible = TickerMode.valuesOf(context).enabled;
+    if (autoHide != _autoHide) {
+      _autoHide = autoHide;
+      _entryPending = autoHide;
+      _hideTimer?.cancel();
+      _reveal.value = autoHide ? 0.0 : 1.0;
+    }
+    // קורא שנטען ברקע נכנס להסתרה כשהוא מוצג, ולא כשהמסך המלא התחיל.
+    if (_entryPending && visible) {
+      _entryPending = false;
+      // מוצג לרגע בכניסה, כדי שיהיה ברור לאן הסרגל נעלם.
+      _reveal.value = 1.0;
+      _scheduleHide(_kAutoHideInitialDelay);
+      AppTopBarScope._onAutoHideEnteredOf(context)?.call(context);
+    }
+  }
+
+  @override
+  void dispose() {
+    _hideTimer?.cancel();
+    _reveal.dispose();
+    _barFocus.dispose();
+    super.dispose();
+  }
+
+  void _show() {
+    _hideTimer?.cancel();
+    _reveal.forward();
+  }
+
+  void _scheduleHide(Duration delay) {
+    _hideTimer?.cancel();
+    _hideTimer = Timer(delay, _hideIfIdle);
+  }
+
+  void _hideIfIdle() {
+    if (!mounted || _autoHide != true || _hovering || _barFocus.hasFocus) {
+      return;
+    }
+    // תפריט או דיאלוג שנפתחו מהסרגל: מחכים שייסגרו.
+    if (!(ModalRoute.isCurrentOf(context) ?? true)) {
+      _scheduleHide(_kAutoHideDelay);
+      return;
+    }
+    _reveal.reverse();
+  }
+
+  void _onHover(bool hovering) {
+    _hovering = hovering;
+    if (_autoHide != true) return;
+    hovering ? _show() : _scheduleHide(_kAutoHideDelay);
+  }
+
+  void _onFocusChange(bool hasFocus) {
+    if (_autoHide != true) return;
+    hasFocus ? _show() : _scheduleHide(_kAutoHideDelay);
+  }
+
+  void _onRevealStripPointerDown(PointerDownEvent event) {
+    if (_autoHide != true || event.kind != PointerDeviceKind.touch) return;
+    _show();
+    _scheduleHide(_kAutoHideTouchDelay);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final autoHide = _autoHide!;
+    // סדר הילדים קבוע: מעבר למסך מלא משנה רק את המיקומים ואת סדר הציור,
+    // בלי להעביר צמתים בעץ.
+    return _TopBarMultiChildLayout(
+      delegate: _TopBarLayoutDelegate(overlayBar: autoHide),
+      children: [
+        LayoutId(
+          id: _TopBarLayoutSlot.body,
+          // קורא המסך מקריא את הסרגל קודם גם כשהוא מצויר מעל התוכן.
+          child: Semantics(
+            container: true,
+            sortKey: const OrdinalSortKey(1),
+            child: Column(children: widget.children.sublist(1)),
+          ),
+        ),
+        LayoutId(
+          id: _TopBarLayoutSlot.bar,
+          child: Semantics(
+            container: true,
+            sortKey: const OrdinalSortKey(0),
+            child: MouseRegion(
+              hitTestBehavior: HitTestBehavior.translucent,
+              onEnter: (_) => _onHover(true),
+              onExit: (_) => _onHover(false),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  AnimatedBuilder(
+                    animation: _reveal,
+                    builder: (context, child) {
+                      final t = autoHide
+                          ? Curves.easeOut.transform(_reveal.value)
+                          : 1.0;
+                      // מעל התוכן הצל שמתחת לסרגל מפריד ביניהם; הוא נעלם עם הסרגל.
+                      return ClipRect(
+                        clipper: _RevealClipper(_kShadowReach * t),
+                        child: Align(
+                          alignment: Alignment.bottomCenter,
+                          heightFactor: t,
+                          child: child,
+                        ),
+                      );
+                    },
+                    child: Focus(
+                      focusNode: _barFocus,
+                      includeSemantics: false,
+                      onFocusChange: _onFocusChange,
+                      child: widget.children.first,
+                    ),
+                  ),
+                  Listener(
+                    behavior: HitTestBehavior.translucent,
+                    onPointerDown: _onRevealStripPointerDown,
+                    child: SizedBox(
+                      height: autoHide ? _kAutoHideRevealStrip : 0,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// חותך מעל הסרגל ומשאיר מתחתיו [below] לצל.
+class _RevealClipper extends CustomClipper<Rect> {
+  final double below;
+
+  const _RevealClipper(this.below);
+
+  @override
+  Rect getClip(Size size) => Rect.fromLTRB(
+    -_kShadowReach,
+    0,
+    size.width + _kShadowReach,
+    size.height + below,
+  );
+
+  @override
+  bool shouldReclip(_RevealClipper oldClipper) => below != oldClipper.below;
+}
+
+/// בחלון רגיל התוכן מצויר אחרי הסרגל ומכסה את צלו, כמו ב-Column.
+class _TopBarMultiChildLayout extends CustomMultiChildLayout {
+  const _TopBarMultiChildLayout({
+    required _TopBarLayoutDelegate super.delegate,
+    super.children,
+  });
+
+  @override
+  RenderCustomMultiChildLayoutBox createRenderObject(BuildContext context) =>
+      _RenderTopBarLayout(delegate: delegate);
+}
+
+class _RenderTopBarLayout extends RenderCustomMultiChildLayoutBox {
+  _RenderTopBarLayout({required super.delegate});
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if ((delegate as _TopBarLayoutDelegate).overlayBar) {
+      defaultPaint(context, offset);
+      return;
+    }
+    for (var child = lastChild; child != null; child = childBefore(child)) {
+      final data = child.parentData! as MultiChildLayoutParentData;
+      context.paintChild(child, data.offset + offset);
+    }
+  }
+}
+
+class _TopBarLayoutDelegate extends MultiChildLayoutDelegate {
+  final bool overlayBar;
+
+  _TopBarLayoutDelegate({required this.overlayBar});
+
+  @override
+  void performLayout(Size size) {
+    final barSize = layoutChild(
+      _TopBarLayoutSlot.bar,
+      BoxConstraints(
+        minWidth: size.width,
+        maxWidth: size.width,
+        maxHeight: size.height,
+      ),
+    );
+    positionChild(_TopBarLayoutSlot.bar, Offset.zero);
+    final top = overlayBar ? 0.0 : barSize.height;
+    layoutChild(
+      _TopBarLayoutSlot.body,
+      BoxConstraints.tight(Size(size.width, math.max(0, size.height - top))),
+    );
+    positionChild(_TopBarLayoutSlot.body, Offset(0, top));
+  }
+
+  @override
+  bool shouldRelayout(_TopBarLayoutDelegate oldDelegate) =>
+      overlayBar != oldDelegate.overlayBar;
 }
 
 enum _AdaptiveTopBarSlot {
@@ -557,9 +988,10 @@ class _AdaptiveTopBarLayout extends MultiChildLayoutDelegate {
     final trailingReserve = hasTrailing ? minTrailingWidth : 0.0;
 
     if (hasChild(_AdaptiveTopBarSlot.leading)) {
+      // הפקדים הקבועים קודמים לרוחב המרכז המזערי; הכותרת מצטמצמת כשצריך.
       final maxLeadingWidth = math.max(
         0.0,
-        size.width - middleReserve - spacingReserve - trailingReserve,
+        size.width - spacingReserve - trailingReserve,
       );
 
       leadingSize = layoutChild(
@@ -573,7 +1005,7 @@ class _AdaptiveTopBarLayout extends MultiChildLayoutDelegate {
 
     if (hasTrailing) {
       final maxTrailingWidth = math.max(
-        0.0,
+        trailingReserve,
         size.width - leadingSize.width - middleReserve - spacingReserve,
       );
 

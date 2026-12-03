@@ -1,5 +1,9 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart'
+    show RenderAbstractViewport, RenderSliverList;
+import 'package:otzaria/widgets/controls/app_icon_button.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria/widgets/misc/app_popup_menu.dart';
 import 'package:otzaria/theme/theme_exports.dart';
@@ -7,6 +11,7 @@ import 'package:otzaria/widgets/feedback/loading_indicator.dart';
 import 'package:otzaria/widgets/feedback/otzaria_error_state.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:provider/provider.dart';
+import 'package:otzaria/settings/l10n/settings_text.dart';
 import 'package:logging/logging.dart';
 
 import '../models/book_model.dart';
@@ -18,6 +23,7 @@ import '../widgets/hebrew_utils.dart';
 import '../widgets/completion_animation_overlay.dart';
 import '../widgets/mark_range_dialog.dart';
 import '../widgets/error_boundary.dart';
+
 import 'package:otzaria/core/messages/tools_messages.dart';
 import 'package:otzaria/core/ui_snack.dart';
 import 'package:otzaria/widgets/controls/action_buttons.dart';
@@ -26,6 +32,7 @@ import 'package:otzaria/widgets/feedback/otzaria_empty_state.dart';
 import 'package:otzaria/widgets/feedback/app_info_banner.dart';
 import 'package:otzaria/widgets/layout/app_card.dart';
 import 'package:otzaria/widgets/lists/tree_section_header.dart';
+import 'package:otzaria/utils/file/document_format.dart';
 
 /// Screen for displaying and managing progress for a specific book
 class BookDetailScreen extends StatefulWidget {
@@ -83,6 +90,17 @@ class _BookDetailScreenState extends State<BookDetailScreen>
   bool get wantKeepAlive => true;
 
   final Map<String, bool> _expandedSections = {};
+  BookDetails? _displayedBookDetails;
+  bool _mishnahActionRunning = false;
+
+  /// הפריט שסומן אחרון (absoluteIndex); בפתיחה נגללים אליו פעם אחת.
+  int? _restoreIndex;
+  bool _revealPending = true;
+  final GlobalKey _restoreKey = GlobalKey();
+
+  /// בתוך הרשימה, כדי להגיע לגלילה שלה בלי בקר משלה: הרשימה יורשת את
+  /// PrimaryScrollController של המסך הראשי, שעליו פועלים מקשי הגלילה.
+  final GlobalKey _sliverKey = GlobalKey();
   StreamSubscription<CompletionEvent>? _completionSubscription;
 
   /// העמודות המוגדרות לספר זה (נטענות מה-Provider, ברירת מחדל אם אין הגדרה)
@@ -134,9 +152,14 @@ class _BookDetailScreenState extends State<BookDetailScreen>
   PageProgress _getProgress(
     ShamorZachorProgressProvider provider,
     int absoluteIndex,
+    BookDetails bookDetails,
   ) {
     if (widget.bookId != null) {
-      return provider.getProgressForItemById(widget.bookId!, absoluteIndex);
+      return provider.getProgressForItemById(
+        widget.bookId!,
+        absoluteIndex,
+        bookDetails: bookDetails,
+      );
     }
     // אם אין ID, זה אומר שהספר לא מגיע מה-DB
     // במקרה כזה, נחזיר התקדמות ריקה
@@ -157,12 +180,133 @@ class _BookDetailScreenState extends State<BookDetailScreen>
               );
   }
 
-  bool _isCurrentBook(BookDetails bookDetails) =>
-      mounted &&
-      identical(
-        bookDetails,
-        _currentBookDetails(context.read<ShamorZachorDataProvider>()),
-      );
+  bool _isCurrentBook(BookDetails bookDetails) {
+    if (!mounted) return false;
+    final current = _currentBookDetails(
+      context.read<ShamorZachorDataProvider>(),
+    );
+    return identical(bookDetails, current) ||
+        (current != null &&
+            current.canTrackMishnayot &&
+            identical(bookDetails, current.forMishnahTracking));
+  }
+
+  bool _canEditProgress(ShamorZachorProgressProvider provider) =>
+      !_mishnahActionRunning &&
+      (widget.bookId == null ||
+          !provider.hasPendingMishnahWrite(widget.bookId!));
+
+  Future<void> _runMishnahAction(Future<void> Function() action) async {
+    if (_mishnahActionRunning || !mounted) return;
+    setState(() => _mishnahActionRunning = true);
+    try {
+      await action();
+    } finally {
+      if (mounted) setState(() => _mishnahActionRunning = false);
+    }
+  }
+
+  Future<void> _enableMishnahTracking(
+    BookDetails chapters,
+    ShamorZachorProgressProvider provider,
+  ) => _runMishnahAction(() async {
+    final confirmed = await showTwoActionsDialog(
+      context: context,
+      title: context.settingsText('מעבר למעקב לפי משניות'),
+      content: context.settingsText(
+        'סימון של פרק יועתק לכל המשניות שבו, בכל עמודות הלימוד והחזרה. '
+        'סימוני הפרקים והתאריכים המקוריים יישמרו בעותק בתוך הרשומה. '
+        'לאחר האישור המעקב בספר זה יהיה לפי משניות.',
+      ),
+      cancelText: context.settingsText('ביטול'),
+      confirmText: context.settingsText('הפעל מעקב לפי משניות'),
+      scrollable: true,
+    );
+    if (confirmed != true || !_isCurrentBook(chapters)) return;
+    await provider.enableMishnahTracking(
+      chapters,
+      isCurrent: () => _isCurrentBook(chapters),
+    );
+  });
+
+  Widget _buildMishnahTrackingControls(
+    BookDetails book,
+    ShamorZachorProgressProvider provider,
+  ) {
+    final id = book.id;
+    if (id == null) return const SizedBox.shrink();
+    final failed = provider.mishnahWriteError(id) != null;
+    final pending = provider.hasPendingMishnahWrite(id);
+    if (!failed && !book.canTrackMishnayot) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+      padding: const EdgeInsets.all(AppTokens.spaceSM),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          AppInfoBanner(
+            key: ValueKey(failed ? 'mishnah-write-error' : 'mishnah-mode-info'),
+            tone: failed ? AppInfoBannerTone.error : AppInfoBannerTone.info,
+            message: failed
+                ? context.settingsText(
+                    'לא התקבל אישור לשמירת הסימונים. אפשר לנסות שוב את אותה '
+                    'פעולה או לטעון את הרשומה השמורה.',
+                  )
+                : book.tracksMishnayot
+                ? context.settingsText(
+                    'מעקב לפי משניות פעיל. פתחו פרק כדי לסמן משנה בודדת; '
+                    'אפשר גם לסמן פרק שלם.',
+                  )
+                : context.settingsText(
+                    'אפשר לעבור למעקב לפי משניות בספר זה. '
+                    'עד לאישור נשמר המעקב הקיים לפי פרקים.',
+                  ),
+          ),
+          if (failed || !book.tracksMishnayot) ...[
+            const SizedBox(height: AppTokens.spaceSM),
+            Wrap(
+              spacing: AppTokens.spaceSM,
+              runSpacing: AppTokens.spaceSM,
+              children: [
+                if (failed && pending)
+                  ActionButton.recommended(
+                    key: const ValueKey('mishnah-retry'),
+                    text: context.settingsText('נסה שוב את השמירה'),
+                    onPressed: _mishnahActionRunning
+                        ? null
+                        : () => _runMishnahAction(
+                            () => provider.retryMishnahProgress(
+                              book,
+                              isCurrent: () => _isCurrentBook(book),
+                            ),
+                          ),
+                  ),
+                if (failed)
+                  ActionButton.neutral(
+                    key: const ValueKey('mishnah-reload'),
+                    text: context.settingsText('טען את הרשומה השמורה'),
+                    onPressed: _mishnahActionRunning
+                        ? null
+                        : () => _runMishnahAction(
+                            () => provider.reloadMishnahProgress(id),
+                          ),
+                  ),
+                if (!failed && !book.tracksMishnayot)
+                  ActionButton.recommended(
+                    key: const ValueKey('mishnah-enable'),
+                    text: context.settingsText('מעקב לפי משניות'),
+                    onPressed: _mishnahActionRunning
+                        ? null
+                        : () => _enableMishnahTracking(book, provider),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 
   Future<void> _updateProgress(
     ShamorZachorProgressProvider provider,
@@ -183,6 +327,7 @@ class _BookDetailScreenState extends State<BookDetailScreen>
         columnName,
         value,
         bookDetails,
+        isCurrent: () => _isCurrentBook(bookDetails),
       );
     } else {
       // אם אין ID, זה אומר שהספר לא מגיע מה-DB
@@ -234,7 +379,46 @@ class _BookDetailScreenState extends State<BookDetailScreen>
             );
           }
 
-          return _buildBookContent(context, bookDetails, progressProvider);
+          if (progressProvider.trackingUnavailable(bookDetails)) {
+            return OtzariaErrorState(
+              key: const ValueKey('mishnah-tracking-unavailable'),
+              title: context.settingsText(
+                'הסימונים השמורים אינם זמינים לספר זה',
+              ),
+              details: context.settingsText(
+                'הרשומה השמורה אינה תואמת למבנה הספר הזמין כעת. '
+                'היא נשמרה ללא שינוי. אפשר לעדכן את הספרייה או לטעון אותה שוב.',
+              ),
+              actions: [
+                ActionButton.neutral(
+                  key: const ValueKey('mishnah-reload'),
+                  text: context.settingsText('טען את הרשומה השמורה'),
+                  onPressed: _mishnahActionRunning
+                      ? null
+                      : () => _runMishnahAction(
+                          () => progressProvider.reloadMishnahProgress(
+                            bookDetails.id!,
+                          ),
+                        ),
+                ),
+                if (widget.onBack != null)
+                  ActionButton.neutral(
+                    text: context.settingsText('חזרה אחורה'),
+                    onPressed: widget.onBack,
+                  ),
+              ],
+            );
+          }
+          final effective = progressProvider.bookDetailsForTracking(
+            bookDetails,
+          );
+          if (!identical(_displayedBookDetails, effective)) {
+            _displayedBookDetails = effective;
+            _expandedSections.clear();
+            _restoreIndex = null;
+            _revealPending = true;
+          }
+          return _buildBookContent(context, effective, progressProvider);
         },
       ),
     );
@@ -265,6 +449,25 @@ class _BookDetailScreenState extends State<BookDetailScreen>
         icon: OtzariaIcons.book_24_regular,
         title: 'אין פריטים ללימוד בספר זה',
       );
+    }
+
+    if (_revealPending && widget.bookId != null) {
+      final last = progressProvider.lastTouchedIndexById(
+        widget.bookId!,
+        bookDetails: bookDetails,
+      );
+      // פריט שכבר אינו בספר (תוכן העניינים השתנה) — פותחים בראש.
+      if (last != null && last >= 0 && last < learnableItems.length) {
+        _restoreIndex = last;
+        if (bookDetails.tracksMishnayot) {
+          for (final chapter in bookDetails.sections!) {
+            if (bookDetails.sectionLeafIndexMap[chapter.id]?.contains(last) ==
+                true) {
+              _expandedSections[chapter.id] = true;
+            }
+          }
+        }
+      }
     }
 
     final hasNested =
@@ -381,6 +584,12 @@ class _BookDetailScreenState extends State<BookDetailScreen>
                       Expanded(
                         child: CustomScrollView(
                           slivers: [
+                            SliverToBoxAdapter(
+                              child: _buildMishnahTrackingControls(
+                                bookDetails,
+                                progressProvider,
+                              ),
+                            ),
                             SliverPadding(
                               padding: const EdgeInsets.symmetric(
                                 vertical: AppTokens.spaceSM,
@@ -401,6 +610,77 @@ class _BookDetailScreenState extends State<BookDetailScreen>
         ),
       ),
     );
+  }
+
+  /// נגלל פעם אחת אל השורה השמורה, גם אם עוד לא נבנתה.
+  void _revealRestoreRow(int row) {
+    if (!_revealPending) return;
+    _revealPending = false;
+    if (row >= 0) _jumpTowardsRow(row);
+  }
+
+  void _jumpTowardsRow(
+    int row, {
+    double? lower,
+    double? upper,
+    int attempt = 0,
+  }) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final target = _restoreKey.currentContext;
+      if (target != null) {
+        final box = target.findRenderObject()!;
+        final viewport = RenderAbstractViewport.of(box);
+        final position = Scrollable.of(target).position;
+        final atTop = viewport.getOffsetToReveal(box, 0).offset;
+        final atBottom = viewport.getOffsetToReveal(box, 1).offset;
+        if (attempt > 0 ||
+            position.pixels < atBottom ||
+            position.pixels > atTop) {
+          position.jumpTo(
+            atTop.clamp(position.minScrollExtent, position.maxScrollExtent),
+          );
+        }
+        return;
+      }
+      final listContext = _sliverKey.currentContext;
+      final sliver = listContext?.findRenderObject() as RenderSliverList?;
+      final first = sliver?.firstChild;
+      final last = sliver?.lastChild;
+      if (attempt == 16 ||
+          listContext == null ||
+          sliver == null ||
+          first == null ||
+          last == null) {
+        return;
+      }
+      final position = Scrollable.of(listContext).position;
+      final firstIndex = sliver.indexOf(first);
+      final lastIndex = sliver.indexOf(last);
+      final firstOffset = sliver.childScrollOffset(first)!;
+      final lastOffset = sliver.childScrollOffset(last)!;
+      final minOffset = row > lastIndex ? position.pixels : lower;
+      final maxOffset = row < firstIndex ? position.pixels : upper;
+      // שורות בגבהים שונים עלולות לשבש את האומדן, ולכן מצמצמים את הטווח אחרי כל קפיצה.
+      final estimate = minOffset != null && maxOffset != null
+          ? (minOffset + maxOffset) / 2
+          : firstOffset +
+                (row - firstIndex) *
+                    (lastOffset - firstOffset + last.size.height) /
+                    (lastIndex - firstIndex + 1);
+      final next = estimate.clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      if (next == position.pixels) return;
+      position.jumpTo(next);
+      _jumpTowardsRow(
+        row,
+        lower: minOffset,
+        upper: maxOffset,
+        attempt: attempt + 1,
+      );
+    });
   }
 
   /// שורת סיום בתחתית הטבלה: מתי הושלם הלימוד.
@@ -426,7 +706,11 @@ class _BookDetailScreenState extends State<BookDetailScreen>
     int completedChecks = 0;
 
     for (final item in bookDetails.learnableItems) {
-      final progress = _getProgress(progressProvider, item.absoluteIndex);
+      final progress = _getProgress(
+        progressProvider,
+        item.absoluteIndex,
+        bookDetails,
+      );
       for (final column in columns) {
         totalChecks++;
         if (progress.getProperty(column.id)) completedChecks++;
@@ -479,14 +763,14 @@ class _BookDetailScreenState extends State<BookDetailScreen>
             child: Align(
               alignment: AlignmentDirectional.centerStart,
               child: columns.length < ShamorZachorProgressProvider.maxColumns
-                  ? IconButton.filledTonal(
+                  ? AppIconButton(
                       tooltip: 'הוסף עמודה',
-                      visualDensity: VisualDensity.compact,
-                      style: IconButton.styleFrom(
-                        shape: AppTokens.roundedShape,
-                      ),
+                      size: AppIconButtonSize.medium,
+                      fill: AppIconButtonFill.tonal,
                       icon: const Icon(FluentIcons.add_24_regular),
-                      onPressed: () => _addColumn(progressProvider),
+                      onPressed: _canEditProgress(progressProvider)
+                          ? () => _addColumn(progressProvider)
+                          : null,
                     )
                   : const SizedBox.shrink(),
             ),
@@ -515,20 +799,25 @@ class _BookDetailScreenState extends State<BookDetailScreen>
                       Checkbox(
                         visualDensity: VisualDensity.compact,
                         value: checkboxValue,
-                        onChanged: (bool? newValue) async {
-                          final bool selectAction = newValue == true;
-                          final confirmed = await _showWarningDialog();
-                          if (confirmed &&
-                              _isCurrentBook(bookDetails) &&
-                              widget.bookId != null) {
-                            await progressProvider.toggleSelectAllForColumnById(
-                              widget.bookId!,
-                              bookDetails,
-                              columnId,
-                              selectAction,
-                            );
-                          }
-                        },
+                        onChanged: !_canEditProgress(progressProvider)
+                            ? null
+                            : (bool? newValue) async {
+                                final bool selectAction = newValue == true;
+                                final confirmed = await _showWarningDialog();
+                                if (confirmed &&
+                                    _isCurrentBook(bookDetails) &&
+                                    widget.bookId != null) {
+                                  await progressProvider
+                                      .toggleSelectAllForColumnById(
+                                        widget.bookId!,
+                                        bookDetails,
+                                        columnId,
+                                        selectAction,
+                                        isCurrent: () =>
+                                            _isCurrentBook(bookDetails),
+                                      );
+                                }
+                              },
                         tristate: true,
                         activeColor: theme.colorScheme.primary,
                       ),
@@ -693,6 +982,7 @@ class _BookDetailScreenState extends State<BookDetailScreen>
       selection.fromIndex,
       selection.toIndex,
       selection.value,
+      isCurrent: () => _isCurrentBook(bookDetails),
     );
   }
 
@@ -718,7 +1008,7 @@ class _BookDetailScreenState extends State<BookDetailScreen>
     if (widget.bookId == null) return;
     final confirmed = await showWarningDialog(
       context: context,
-      title: 'הסרת עמודה',
+      title: 'להסיר את העמודה?',
       content: 'האם להסיר את העמודה "${column.label}"?',
       subtitle: 'הסימונים שנשמרו בעמודה זו יימחקו',
       cancelText: 'ביטול',
@@ -735,8 +1025,10 @@ class _BookDetailScreenState extends State<BookDetailScreen>
   ) {
     final theme = Theme.of(context);
     final learnableItems = bookDetails.learnableItems;
+    _revealRestoreRow(_restoreIndex ?? -1);
 
     return SliverList(
+      key: _sliverKey,
       delegate: SliverChildBuilderDelegate(
         (ctx, index) {
           final item = learnableItems[index];
@@ -753,8 +1045,14 @@ class _BookDetailScreenState extends State<BookDetailScreen>
             item.amudKey,
             bookDetails.isDafType,
           );
+          // שורה בלי פרק מצביעה על מיקום רק ב-PDF, שבו היא עמוד.
+          final opensAt =
+              widget.onOpenLine != null &&
+              (item.sectionId != null ||
+                  bookDetails.contentType == DocumentFormat.pdf.extension);
 
           return Column(
+            key: absoluteIndex == _restoreIndex ? _restoreKey : null,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               if (showHeader && partName.isNotEmpty)
@@ -789,12 +1087,18 @@ class _BookDetailScreenState extends State<BookDetailScreen>
                   children: [
                     Expanded(
                       flex: _titleFlex,
-                      child: Text(
-                        rowLabel,
+                      child: _SectionTitleLink(
+                        label: rowLabel,
+                        tooltip: ToolsMessages.openTrackedSection(
+                          item.displayLabel ?? 'עמוד $rowLabel',
+                        ),
                         style: TextStyle(
                           fontSize: AppTokens.fontLG,
                           color: theme.colorScheme.onSurface,
                         ),
+                        onOpen: opensAt
+                            ? () => widget.onOpenLine!(item.pageNumber)
+                            : null,
                       ),
                     ),
                     Expanded(
@@ -830,7 +1134,11 @@ class _BookDetailScreenState extends State<BookDetailScreen>
     int absoluteIndex, {
     bool shrinkTapTarget = false,
   }) {
-    final pageProgress = _getProgress(progressProvider, absoluteIndex);
+    final pageProgress = _getProgress(
+      progressProvider,
+      absoluteIndex,
+      bookDetails,
+    );
     return Row(
       children: _columnsOf(progressProvider).map((col) {
         final columnName = col.id;
@@ -843,13 +1151,15 @@ class _BookDetailScreenState extends State<BookDetailScreen>
                   ? MaterialTapTargetSize.shrinkWrap
                   : null,
               value: pageProgress.getProperty(columnName),
-              onChanged: (val) => _updateProgress(
-                progressProvider,
-                absoluteIndex,
-                columnName,
-                val ?? false,
-                bookDetails,
-              ),
+              onChanged: !_canEditProgress(progressProvider)
+                  ? null
+                  : (val) => _updateProgress(
+                      progressProvider,
+                      absoluteIndex,
+                      columnName,
+                      val ?? false,
+                      bookDetails,
+                    ),
             ),
           ),
         );
@@ -866,7 +1176,7 @@ class _BookDetailScreenState extends State<BookDetailScreen>
     final rows = <(BookSection, int)>[];
     void addRow(BookSection section, int level) {
       rows.add((section, level));
-      if (_expandedSections[section.id] ?? true) {
+      if (_expandedSections[section.id] ?? !bookDetails.tracksMishnayot) {
         for (final child in section.children) {
           addRow(child, level + 1);
         }
@@ -882,7 +1192,16 @@ class _BookDetailScreenState extends State<BookDetailScreen>
       }
     }
 
+    if (_revealPending) {
+      final restoreIndex = _restoreIndex;
+      final restoreSection = restoreIndex == null
+          ? null
+          : bookDetails.learnableItems[restoreIndex].sectionId;
+      _revealRestoreRow(rows.indexWhere((row) => row.$1.id == restoreSection));
+    }
+
     return SliverList(
+      key: _sliverKey,
       delegate: SliverChildBuilderDelegate(
         (ctx, index) => _buildSectionExpansionTile(
           context,
@@ -905,7 +1224,7 @@ class _BookDetailScreenState extends State<BookDetailScreen>
   ) {
     final theme = Theme.of(context);
     final isExpanded =
-        _expandedSections[section.id] ?? true; // פתוח כברירת־מחדל
+        _expandedSections[section.id] ?? !bookDetails.tracksMishnayot;
 
     // Leaf
     if (section.children.isEmpty) {
@@ -917,6 +1236,7 @@ class _BookDetailScreenState extends State<BookDetailScreen>
 
       // מציגים leaf בפורמט של שורה רגילה (כמו ב-flat), עם RTL
       return Container(
+        key: learnable.absoluteIndex == _restoreIndex ? _restoreKey : null,
         color: _rowColor(theme, bookDetails, learnable.absoluteIndex),
         padding: EdgeInsets.fromLTRB(_gridHPad, 2, _rightInset, 2),
         child: Row(
@@ -1008,7 +1328,9 @@ class _BookDetailScreenState extends State<BookDetailScreen>
                         value: state,
                         tristate: true,
                         // בלי bookId אין לאן לשמור, ולכן התיבה מושבתת.
-                        onChanged: bookId == null
+                        onChanged:
+                            bookId == null ||
+                                !_canEditProgress(progressProvider)
                             ? null
                             : (value) async {
                                 if (!_isCurrentBook(bookDetails)) return;
@@ -1018,6 +1340,7 @@ class _BookDetailScreenState extends State<BookDetailScreen>
                                   section.id,
                                   col.id,
                                   value == true,
+                                  isCurrent: () => _isCurrentBook(bookDetails),
                                 );
                               },
                       ),

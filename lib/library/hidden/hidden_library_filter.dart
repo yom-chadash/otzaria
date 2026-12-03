@@ -36,12 +36,14 @@ Category? _filterCategory(Category category, HiddenLibrarySelection hidden) {
 
   final copy = Category(
     title: category.title,
+    pathSegment: category.pathSegment,
     description: category.description,
     shortDescription: category.shortDescription,
     order: category.order,
     subCategories: [],
     books: category.books.where((book) => !hidden.isBookHidden(book)).toList(),
     parent: category.parent,
+    isOfficial: category.isOfficial,
   );
 
   for (final sub in category.subCategories) {

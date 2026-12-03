@@ -1,8 +1,10 @@
 import 'package:collection/collection.dart';
+import 'package:otzaria/utils/navigation/book_opening_policy.dart';
 import 'package:otzaria/bookmarks/models/bookmark.dart';
 import 'package:otzaria/history/bloc/history_bloc.dart';
 import 'package:otzaria/history/bloc/history_event.dart';
 import 'package:otzaria/models/books.dart';
+import 'package:otzaria/utils/text/text_highlight_range.dart';
 import 'package:otzaria/navigation/bloc/navigation_bloc.dart';
 import 'package:otzaria/navigation/bloc/navigation_event.dart';
 import 'package:otzaria/navigation/bloc/navigation_state.dart';
@@ -13,12 +15,16 @@ import 'package:otzaria/tabs/models/external_book_matches.dart';
 import 'package:otzaria/tabs/models/reading_tab_history.dart';
 import 'package:otzaria/tabs/models/tab.dart';
 import 'package:otzaria/text_book/view/page_shape/utils/page_shape_settings_manager.dart';
+import 'package:otzaria/widgets/layout/side_pane_specs.dart';
 import 'package:otzaria/utils/ui/reading_left_pane_policy.dart';
 
 class BookOpenCoordinator {
   final TabsBloc tabsBloc;
   final HistoryBloc historyBloc;
   final NavigationBloc navigationBloc;
+
+  /// מקור שהמתקשר מכיר לפני פתרון אסינכרוני של הספר.
+  final bool fromLibrary;
 
   /// רוחב החלון שהטאבים נפתחים בו, נקרא בכל פתיחה (ראה
   /// [readingLayoutWidthResolverOf]); null — ברירת המחדל של המדיניות.
@@ -29,11 +35,13 @@ class BookOpenCoordinator {
     required this.historyBloc,
     required this.navigationBloc,
     this.layoutWidth,
+    this.fromLibrary = false,
   });
 
+  /// מיקום חסר משאיר את הטאב הפתוח במקומו, או פותח עם מיקום ברירת המחדל.
   void openBook(
     Book book,
-    int index,
+    int? index,
     String searchQuery, {
     bool ignoreHistory = false,
     bool explicitIndex = false,
@@ -41,15 +49,20 @@ class BookOpenCoordinator {
     String? pinpointHighlight,
     bool markSection = false,
     String? markText,
+    TextHighlightRange? markRange,
+    bool selectLine = false,
     bool insertAdjacent = false,
     List<String>? initialCommentators,
     bool navigateToPositionIfReused = false,
     bool inSidePane = false,
     ExternalBookMatches? externalMatches,
+    bool navigate = true,
+    bool captureHistory = true,
+    String? markerReference,
   }) {
     final tab = buildTab(
       book,
-      index,
+      index ?? (book is PdfBook ? 1 : 0),
       searchQuery,
       ignoreHistory: ignoreHistory,
       explicitIndex: explicitIndex,
@@ -57,27 +70,42 @@ class BookOpenCoordinator {
       pinpointHighlight: pinpointHighlight,
       markSection: markSection,
       markText: markText,
+      markRange: markRange,
+      selectLine: selectLine,
       initialCommentators: initialCommentators,
       externalMatches: externalMatches,
+      markerReference: markerReference,
     );
     openTab(
       tab,
       insertAdjacent: insertAdjacent,
-      navigateToPositionIfReused: navigateToPositionIfReused,
+      navigateToPositionIfReused: index != null && navigateToPositionIfReused,
+      matchBookOnly: index == null,
       inSidePane: inSidePane,
+      navigate: navigate,
+      captureHistory: captureHistory,
     );
   }
 
   /// פותח טאב מוכן עם סמנטיקת [openBook]: לכידת מצב להיסטוריה, פתיחה/מיקוד
   /// של הטאב וניווט למסך הקריאה — למסלולים שבונים את הטאב בעצמם.
+  ///
+  /// בפתיחת כמה ספרים ברצף כל פתיחה מקבלת [navigate] ו-[captureHistory] כבויים
+  /// (ואחרי הסיום [showReadingScreen]): ההיסטוריה נשמרת פעם אחת, לטאב שהמשתמש
+  /// עוזב ולא לטאבים שנפתחו זה עתה, והמעבר למסך הקריאה קורה פעם אחת.
   void openTab(
     OpenedTab tab, {
     bool insertAdjacent = false,
     bool navigateToPositionIfReused = false,
+    bool matchBookOnly = false,
     bool inSidePane = false,
+    bool navigate = true,
+    bool captureHistory = true,
   }) {
     final tabsState = tabsBloc.state;
-    if (tabsState.hasOpenTabs) {
+    tab.openedFromLibrary =
+        fromLibrary || navigationBloc.state.currentScreen == Screen.library;
+    if (captureHistory && tabsState.hasOpenTabs) {
       historyBloc.add(CaptureStateForHistory(tabsState.currentTab!));
     }
     // בטאב שכבר מפוצל (או כשאין טאב פתוח) אין לאן להוסיף חלונית שלישית,
@@ -86,17 +114,22 @@ class BookOpenCoordinator {
         tabsState.currentTab != null &&
         tabsState.currentTab is! CombinedTab &&
         tab is! CombinedTab;
-    tabsBloc.add(
-      inSidePane && canSplit
-          ? OpenTabInSidePane(tab)
-          : OpenOrFocusTab(
-              tab,
-              insertAdjacent: insertAdjacent,
-              navigateToPositionIfReused: navigateToPositionIfReused,
-            ),
+    final request = OpenOrFocusTab(
+      tab,
+      insertAdjacent: insertAdjacent,
+      navigateToPositionIfReused: navigateToPositionIfReused,
+      matchBookOnly: matchBookOnly,
     );
-    navigationBloc.add(const NavigateToScreen(Screen.reading));
+    tabsBloc.add(
+      inSidePane
+          ? (canSplit ? OpenTabInSidePane(tab) : request)
+          : bookOpeningEvent(request),
+    );
+    if (navigate) showReadingScreen();
   }
+
+  void showReadingScreen() =>
+      navigationBloc.add(const NavigateToScreen(Screen.reading));
 
   /// בונה את הטאב עם אותה סמנטיקת פתיחה של [openBook] (שחזור מיקום ומפרשים
   /// מההיסטוריה, צורת-דף שמורה) — למסלולים שמוסיפים את הטאב בעצמם.
@@ -113,9 +146,12 @@ class BookOpenCoordinator {
     String? pinpointHighlight,
     bool markSection = false,
     String? markText,
+    TextHighlightRange? markRange,
+    bool selectLine = false,
     List<String>? initialCommentators,
     String? dedupeKey,
     ExternalBookMatches? externalMatches,
+    String? markerReference,
   }) {
     // deep link עם הדגשה ממוקדת מציין במפורש סעיף יעד; חייבים לכבד אותו במדויק
     // (גם כש‑index=0) ולא ליפול חזרה להיסטוריית קריאה — אחרת ההדגשה תופיע במקום
@@ -164,12 +200,20 @@ class BookOpenCoordinator {
     //   null   → ברירת מחדל: נופלים להיסטוריה (commentatorsToShow).
     //   []     → bypass מפורש: פתיחה בלי מפרשים, גם אם בעבר נשמרו ב-history.
     //   [...]  → רשימה מפורשת מהקורא (למשל FindRef → "פתח עם רש"י").
+    final historyCommentators = lastOpened?.commentatorsToShow;
     final resolvedCommentators =
-        initialCommentators ?? lastOpened?.commentatorsToShow;
+        initialCommentators ??
+        (historyCommentators?.isNotEmpty == true ||
+                lastOpened?.hasExplicitCommentators == true
+            ? historyCommentators
+            : null);
 
     final shouldOpenLeftPane = shouldAutoOpenReadingLeftPane(
       screenWidth: layoutWidth?.call(),
       hasSearchText: searchQuery.isNotEmpty,
+      minMainContentWidth: book is PdfBook
+          ? SidePaneSpecs.pdfReaderNav.minMainContentWidth
+          : SidePaneSpecs.textReaderNav.minMainContentWidth,
     );
     final savedViewMode = PageShapeSettingsManager.getViewModePreference(
       book.title,
@@ -199,6 +243,7 @@ class BookOpenCoordinator {
           : null,
       searchText: searchQuery,
       highlightText: effectiveHighlightText,
+      highlightRange: hasMarkText ? markRange : null,
       permanentHighlightLine: effectivePermanentHighlightLine,
       commentators: resolvedCommentators,
       openLeftPane: shouldOpenLeftPane,
@@ -210,6 +255,10 @@ class BookOpenCoordinator {
           : null,
       dedupeKey: dedupeKey,
       externalMatches: externalMatches,
+      linkSelectedLine: selectLine ? initialIndex : null,
+      markerReference: useHistoryPosition
+          ? lastOpened?.markerReference
+          : markerReference,
     )..historySlot = latestEntry?.historySlot;
     // ספר שנקרא רק בשולחנות אחרים מקבל slot חדש, כדי שלא ידרוס את רשומתם.
     if (latestEntry == null && bookEntries.isNotEmpty) {

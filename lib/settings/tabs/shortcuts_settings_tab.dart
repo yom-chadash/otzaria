@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'dart:io';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria/settings/dialogs/list_dialog_frame.dart';
 import 'package:otzaria/widgets/dialogs/app_dialog_frame.dart';
@@ -26,6 +25,7 @@ import 'package:otzaria/shortcuts/view/custom_shortcut_dialog.dart';
 import 'package:otzaria/shortcuts/view/shortcut_dropdown_tile.dart';
 import 'package:otzaria/shortcuts/shortcut_validator.dart';
 import 'package:otzaria/theme/theme_exports.dart';
+import 'package:otzaria/widgets/layout/meta_chip.dart';
 import 'package:otzaria/widgets/widgets_exports.dart';
 import 'package:otzaria/core/messages/settings_messages.dart';
 import 'package:otzaria/core/ui_snack.dart';
@@ -103,6 +103,15 @@ class ShortcutsSettingsTab extends StatefulWidget {
       keywords: ['חיפוש', 'מתקדם', 'מקלדת'],
     ),
     SettingsSearchEntry(
+      id: 'shortcuts.nav.app_report',
+      title: 'קיצור לדיווח על תקלה',
+      subtitle: 'פתיחת טופס דיווח על תקלה בתוכנה',
+      tab: SettingsTab.shortcuts,
+      cardId: 'shortcuts.nav',
+      expandSection: ShortcutValidator.openAppReportKey,
+      keywords: ['דיווח', 'תקלה', 'באג', 'מקלדת'],
+    ),
+    SettingsSearchEntry(
       id: 'shortcuts.nav.settings',
       title: 'קיצור להגדרות',
       subtitle: 'פתיחת מסך ההגדרות',
@@ -110,6 +119,15 @@ class ShortcutsSettingsTab extends StatefulWidget {
       cardId: 'shortcuts.nav',
       expandSection: 'key-shortcut-open-settings',
       keywords: ['הגדרות', 'ctrl+comma', 'מקלדת'],
+    ),
+    SettingsSearchEntry(
+      id: 'shortcuts.nav.shortcuts_list',
+      title: 'קיצור לרשימת קיצורי המקשים',
+      subtitle: 'פתיחת רשימת קיצורי המקשים בהגדרות',
+      tab: SettingsTab.shortcuts,
+      cardId: 'shortcuts.nav',
+      expandSection: ShortcutValidator.openShortcutsListKey,
+      keywords: ['קיצורים', 'רשימה', 'מקלדת'],
     ),
     SettingsSearchEntry(
       id: 'shortcuts.nav.tools',
@@ -146,6 +164,15 @@ class ShortcutsSettingsTab extends StatefulWidget {
       cardId: 'shortcuts.nav',
       expandSection: 'key-shortcut-switch-workspace',
       keywords: ['שולחן עבודה', 'workspace', 'ctrl+k', 'מקלדת'],
+    ),
+    // ── קיצורים קבועים ──
+    SettingsSearchEntry(
+      id: 'shortcuts.fixed',
+      title: 'קיצורים קבועים',
+      subtitle: 'מעבר בין כרטיסיות ומסך מלא',
+      tab: SettingsTab.shortcuts,
+      cardId: 'shortcuts.fixed',
+      keywords: ['ctrl+tab', 'ctrl+1', 'ctrl+9', 'f11', 'כרטיסייה', 'מקלדת'],
     ),
     // ── תצוגת ספר ──
     SettingsSearchEntry(
@@ -210,6 +237,15 @@ class ShortcutsSettingsTab extends StatefulWidget {
       cardId: 'shortcuts.book',
       expandSection: 'key-shortcut-close-all-tabs',
       keywords: ['סגור הכל', 'ctrl+shift+w', 'מקלדת'],
+    ),
+    SettingsSearchEntry(
+      id: 'shortcuts.book.last_viewed',
+      title: 'קיצור לחזרה לכרטיסייה האחרונה שנצפתה',
+      subtitle: 'מעבר לכרטיסייה שהייתה פעילה לפני הנוכחית',
+      tab: SettingsTab.shortcuts,
+      cardId: 'shortcuts.book',
+      expandSection: ShortcutValidator.lastViewedTabKey,
+      keywords: ['חזרה', 'כרטיסייה קודמת', 'טאב אחרון', 'מקלדת'],
     ),
     SettingsSearchEntry(
       id: 'shortcuts.book.restore_closed',
@@ -291,6 +327,42 @@ class ShortcutsSettingsTab extends StatefulWidget {
       cardId: 'shortcuts.book',
       expandSection: 'key-shortcut-next-segment',
       keywords: ['קטע', 'ניווט', 'הבא', 'גלילה', 'מקלדת'],
+    ),
+    SettingsSearchEntry(
+      id: 'shortcuts.book.prev_toc_reader',
+      title: 'קיצור לדף/פרק הקודם באזור הקריאה',
+      subtitle: 'מעבר לכותרת הקודמת כשהספר בפוקוס',
+      tab: SettingsTab.shortcuts,
+      cardId: 'shortcuts.book',
+      expandSection: ShortcutValidator.prevTocReaderKey,
+      keywords: ['דף', 'פרק', 'ניווט', 'קודם', 'חץ', 'מקלדת'],
+    ),
+    SettingsSearchEntry(
+      id: 'shortcuts.book.next_toc_reader',
+      title: 'קיצור לדף/פרק הבא באזור הקריאה',
+      subtitle: 'מעבר לכותרת הבאה כשהספר בפוקוס',
+      tab: SettingsTab.shortcuts,
+      cardId: 'shortcuts.book',
+      expandSection: ShortcutValidator.nextTocReaderKey,
+      keywords: ['דף', 'פרק', 'ניווט', 'הבא', 'חץ', 'מקלדת'],
+    ),
+    SettingsSearchEntry(
+      id: 'shortcuts.book.prev_segment_reader',
+      title: 'קיצור לקטע הקודם באזור הקריאה',
+      subtitle: 'מעבר לקטע הקודם כשהספר בפוקוס',
+      tab: SettingsTab.shortcuts,
+      cardId: 'shortcuts.book',
+      expandSection: ShortcutValidator.prevSegmentReaderKey,
+      keywords: ['קטע', 'ניווט', 'קודם', 'חץ', 'מקלדת'],
+    ),
+    SettingsSearchEntry(
+      id: 'shortcuts.book.next_segment_reader',
+      title: 'קיצור לקטע הבא באזור הקריאה',
+      subtitle: 'מעבר לקטע הבא כשהספר בפוקוס',
+      tab: SettingsTab.shortcuts,
+      cardId: 'shortcuts.book',
+      expandSection: ShortcutValidator.nextSegmentReaderKey,
+      keywords: ['קטע', 'ניווט', 'הבא', 'חץ', 'מקלדת'],
     ),
     SettingsSearchEntry(
       id: 'shortcuts.calendar.toggle_times',
@@ -589,12 +661,6 @@ class _ShortcutsSettingsTabState extends State<ShortcutsSettingsTab> {
 
   @override
   Widget build(BuildContext context) {
-    if (Platform.isAndroid || Platform.isIOS) {
-      return Center(
-        child: Text(context.settingsText('קיצורי מקשים זמינים רק בדסקטופ')),
-      );
-    }
-
     return SettingsTabScrollView(
       child: ToolPanelWrapper(
         // עוטף ב-BlocBuilder כדי לרענן את רשימת הטיילים והכרטיס "הוסף קיצור"
@@ -801,9 +867,21 @@ class _ShortcutsSettingsTabState extends State<ShortcutsSettingsTab> {
               allShortcuts: _shortcutsList,
             ),
             _ShortcutTile(
+              settingKey: ShortcutValidator.openAppReportKey,
+              label: context.settingsText('דיווח על תקלה בתוכנה'),
+              icon: FluentIcons.bug_24_regular,
+              allShortcuts: _shortcutsList,
+            ),
+            _ShortcutTile(
               settingKey: 'key-shortcut-open-settings',
               label: context.settingsText('הגדרות'),
               icon: FluentIcons.settings_24_regular,
+              allShortcuts: _shortcutsList,
+            ),
+            _ShortcutTile(
+              settingKey: ShortcutValidator.openShortcutsListKey,
+              label: context.settingsText('רשימת קיצורי המקשים'),
+              icon: FluentIcons.keyboard_24_regular,
               allShortcuts: _shortcutsList,
             ),
             _ShortcutTile(
@@ -838,6 +916,56 @@ class _ShortcutsSettingsTabState extends State<ShortcutsSettingsTab> {
                 allShortcuts: _shortcutsList,
               ),
           ]),
+        ),
+
+        // ── קיצורים קבועים (לקריאה בלבד) ─────────────────────────────
+        // מטופלים ישירות ב-KeyboardShortcuts (keyboard_shortcuts.dart); Ctrl
+        // נשאר פיזי גם ב-Mac, ולכן התוויות קבועות ולא עוברות formatShortcut.
+        SettingsCard(
+          cardId: 'shortcuts.fixed',
+          title: context.settingsText('קיצורים קבועים'),
+          subtitle: context.settingsText(
+            'תלוי במסך, במיקוד ובהגדרות',
+          ),
+          children: [
+            for (final (icon, title, keys) in [
+              (
+                FluentIcons.arrow_next_24_regular,
+                context.settingsText('הכרטיסייה הבאה'),
+                'CTRL + TAB',
+              ),
+              (
+                FluentIcons.arrow_previous_24_regular,
+                context.settingsText('הכרטיסייה הקודמת'),
+                'CTRL + SHIFT + TAB',
+              ),
+              (
+                FluentIcons.number_symbol_24_regular,
+                context.settingsText('מעבר לכרטיסייה לפי מיקומה'),
+                'CTRL + 1–8',
+              ),
+              (
+                FluentIcons.tabs_24_regular,
+                context.settingsText('הכרטיסייה האחרונה'),
+                'CTRL + 9',
+              ),
+              (
+                FluentIcons.full_screen_maximize_24_regular,
+                context.settingsText('מסך מלא'),
+                'F11',
+              ),
+              (
+                FluentIcons.full_screen_minimize_24_regular,
+                context.settingsText('יציאה ממסך מלא'),
+                'ESC',
+              ),
+            ])
+              SettingsActionTile.text(
+                icon: icon,
+                title: title,
+                actions: [MetaChip(label: keys)],
+              ),
+          ],
         ),
 
         // ── תצוגת ספר ─────────────────────────────────────────────────
@@ -888,6 +1016,15 @@ class _ShortcutsSettingsTabState extends State<ShortcutsSettingsTab> {
               allShortcuts: _shortcutsList,
             ),
             _ShortcutTile(
+              settingKey: ShortcutValidator.refreshBookKey,
+              label: context.settingsText('רענון ספר אישי'),
+              subtitle: context.settingsText(
+                'טוען מחדש ספר אישי פתוח אחרי שינוי בקובץ שלו',
+              ),
+              icon: FluentIcons.arrow_sync_24_regular,
+              allShortcuts: _shortcutsList,
+            ),
+            _ShortcutTile(
               settingKey: 'key-shortcut-close-tab',
               label: context.settingsText('סגור ספר נוכחי'),
               icon: FluentIcons.dismiss_circle_24_regular,
@@ -897,6 +1034,15 @@ class _ShortcutsSettingsTabState extends State<ShortcutsSettingsTab> {
               settingKey: 'key-shortcut-close-all-tabs',
               label: context.settingsText('סגור כל הספרים'),
               icon: FluentIcons.dismiss_24_regular,
+              allShortcuts: _shortcutsList,
+            ),
+            _ShortcutTile(
+              settingKey: ShortcutValidator.lastViewedTabKey,
+              label: context.settingsText('חזרה לכרטיסייה האחרונה שנצפתה'),
+              subtitle: context.settingsText(
+                'מעבר לכרטיסייה שהייתה פעילה לפני הנוכחית',
+              ),
+              icon: FluentIcons.arrow_swap_24_regular,
               allShortcuts: _shortcutsList,
             ),
             _ShortcutTile(
@@ -967,13 +1113,13 @@ class _ShortcutsSettingsTabState extends State<ShortcutsSettingsTab> {
             ),
             _ShortcutTile(
               settingKey: ShortcutValidator.findNextKey,
-              label: context.settingsText('תוצאת החיפוש הבאה (PDF)'),
+              label: context.settingsText('תוצאת החיפוש הבאה'),
               icon: FluentIcons.chevron_down_24_regular,
               allShortcuts: _shortcutsList,
             ),
             _ShortcutTile(
               settingKey: ShortcutValidator.findPreviousKey,
-              label: context.settingsText('תוצאת החיפוש הקודמת (PDF)'),
+              label: context.settingsText('תוצאת החיפוש הקודמת'),
               icon: FluentIcons.chevron_up_24_regular,
               allShortcuts: _shortcutsList,
             ),
@@ -1004,6 +1150,30 @@ class _ShortcutsSettingsTabState extends State<ShortcutsSettingsTab> {
             _ShortcutTile(
               settingKey: 'key-shortcut-next-segment',
               label: context.settingsText('הקטע הבא'),
+              icon: FluentIcons.chevron_down_24_regular,
+              allShortcuts: _shortcutsList,
+            ),
+            _ShortcutTile(
+              settingKey: ShortcutValidator.prevTocReaderKey,
+              label: context.settingsText('הדף/פרק הקודם (באזור הקריאה)'),
+              icon: FluentIcons.chevron_double_left_20_regular,
+              allShortcuts: _shortcutsList,
+            ),
+            _ShortcutTile(
+              settingKey: ShortcutValidator.nextTocReaderKey,
+              label: context.settingsText('הדף/פרק הבא (באזור הקריאה)'),
+              icon: FluentIcons.chevron_double_right_20_regular,
+              allShortcuts: _shortcutsList,
+            ),
+            _ShortcutTile(
+              settingKey: ShortcutValidator.prevSegmentReaderKey,
+              label: context.settingsText('הקטע הקודם (באזור הקריאה)'),
+              icon: FluentIcons.chevron_up_24_regular,
+              allShortcuts: _shortcutsList,
+            ),
+            _ShortcutTile(
+              settingKey: ShortcutValidator.nextSegmentReaderKey,
+              label: context.settingsText('הקטע הבא (באזור הקריאה)'),
               icon: FluentIcons.chevron_down_24_regular,
               allShortcuts: _shortcutsList,
             ),
@@ -1227,7 +1397,7 @@ class _ShortcutsSettingsTabState extends State<ShortcutsSettingsTab> {
 
     final selectedKey =
         initialKey ??
-        await showDialog<String>(
+        await showDialogUntilTornDown<String>(
           context: context,
           builder: settingsDialogBuilder(
             context,
@@ -1236,7 +1406,7 @@ class _ShortcutsSettingsTabState extends State<ShortcutsSettingsTab> {
         );
     if (selectedKey == null || !context.mounted) return;
 
-    final shortcut = await showDialog<String>(
+    final shortcut = await showDialogUntilTornDown<String>(
       context: context,
       builder: settingsDialogBuilder(
         context,

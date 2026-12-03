@@ -176,7 +176,7 @@ my-plugin/
 | `contributes.background.entrypoint` | `null` | נתיב יחסי לקובץ HTML קליל (ללא UI) שייטען ברקע במקום ה-`entrypoint` המלא. רלוונטי רק לתוסף עם `app.run_on_startup`. ראה §ריצת רקע. |
 | `contributes.startup` | `null` | פקדים, פריטי תפריט ונתונים שאוצריא טוענת ישירות מהמניפסט בלי להפעיל WebView. |
 | `contributes.startup.programs` | `[]` | תכניות חישוב Host מוולדות, ללא JavaScript; ראו `API_REFERENCE.md` §תכניות Host ללא WebView. |
-| `contributes.startup.searchDialogItems` | `[]` | שורות סטטיות, `checkbox` או `switch` (מגרסה 0.9.98.3); `persist: false` הופך בחירה לחד-פעמית (מגרסה 0.9.98.3); `openPluginOnSubmit` יכול לנתב את אישור החיפוש לתוסף, ו-`resultsAction` (מגרסה 0.9.98.3) מוסיף כפתור בטאב החיפוש שמעביר אליו את החיפוש אחרי שהסתיים. |
+| `contributes.startup.searchDialogItems` | `[]` | שורות סטטיות, `checkbox` או `switch` (מגרסה 0.9.98.3); `persist: false` הופך בחירה לחד-פעמית (מגרסה 0.9.98.3); `openPluginOnSubmit` יכול לנתב את אישור החיפוש לתוסף, ו-`resultsAction` (מגרסה 0.9.98.3) מוסיף כפתור בטאב החיפוש שמעביר אליו את החיפוש אחרי שהסתיים, ו-`resultsActionIcon` (מגרסה 0.9.99) קובע את האייקון שלו. |
 | `contributes.startup.searchFieldActions` | `[]` | כפתורים בתוך שדות החיפוש (מגרסה 0.9.98.1). לחיצה פותחת סשן שבו התוסף כותב לשדה דרך `search.setFieldText`. מגרסה 0.9.98.3: `visibleWhen: "nonEmptyText"` (כפתור רק כשיש טקסט), הקשר חיפוש מלא באירוע (`request`, `pluginSelections`, `categoryPath`), ו-`mode: "providerBooksFilter"` לסינון ספרי התוסף באיתור הספרים. מגרסה 0.9.99: תווית קצרה במצבי הסינון, שהתוסף יכול לקבוע (`pluginOnlyLabel`, `libraryOnlyLabel`). וכן `when` שמציג או מסתיר כפתור לפי הגדרה או אחסון התוסף, בלי להעיר את המנוע. |
 | `contributes.startup.externalEditions` | `[]` | קונפיגורציית מהדורות מקבילות של ספק חיצוני (טבלת מיפוי במקור DB מוכרז); ראו `API_REFERENCE.md` §מהדורות מקבילות חיצוניות. |
 | `contributes.startup.libraryBooks` | `[]` | ספק ספרים שמצטרף לאיתור הספרים במסך הספרייה. לחיצה על ספריו נמסרת לתוסף, או מבצעת `openAction` בלי להעיר את המנוע. מגרסה 0.9.98; ראו `API_REFERENCE.md` §ספרים בחיפוש הספרייה. |
@@ -224,7 +224,7 @@ Otzaria.on('plugin.boot', (payload) => {
 });
 
 Otzaria.on('theme.changed', (theme) => {
-  applyTheme(theme.colorScheme);
+  applyTheme(theme); // ראו DESIGN_GUIDE.md
 });
 
 // ביטול הרשמה:
@@ -249,6 +249,7 @@ Otzaria.off('calendar.date_changed', handler); // חייב להיות אותו r
 | `plugin.suspended` | 🔁 חוזר | (ללא) — ראה §השהיה ברקע |
 | `plugin.resumed` | 🔁 חוזר | (ללא) — ראה §השהיה ברקע |
 | `theme.changed` | 🔁 חוזר | `ThemePayload` |
+| `ui.fullscreenChanged` | 🔁 חוזר | `{ fullscreen: boolean }` (מ-0.9.99) |
 | `navigation.changed` | 🔁 חוזר | `{ screen: string }` |
 | `reader.current_book_changed` | 🔁 חוזר | `{ bookId: string, id: number?, type: string?, source: string?, index: number }` |
 | `calendar.date_changed` | 🔁 חוזר | `{ date: string }` |
@@ -416,6 +417,9 @@ Otzaria.on('plugin.boot', (payload) => {
   (`plugin.suspended`). אחרי `newTab` המיקוד עובר למופע החדש, ולכן המופע
   שקרא מושהה עד שחוזרים אליו (בתצוגה מפוצלת שניהם רצים). אל תסתמכו על
   תשובה או אישור שיגיעו לפני שהמשתמש חוזר.
+- **שם הכרטיסייה.** כל המופעים נושאים בברירת מחדל את שם התוסף, ולכן אי אפשר
+  להבדיל ביניהם. `ui.setTabInfo` (מגרסה 0.9.99) מאפשרת לכל מופע לקבוע
+  כותרת וטולטיפ לכרטיסייה שלו, למשל שם הספר שפתוח בה.
 - **פינוי.** מופע שלא קרא ל-`plugin.setRestoreState` אינו מפונה לעולם, ולכן
   כל מופע כזה מחזיק WebView בזיכרון. שמרו מצב בכל מופע כדי לאפשר פינוי.
 - **פתיחה רגילה.** `plugin.openSelf` בלי `newTab`, ולחצנים ופריטי תפריט
@@ -463,7 +467,7 @@ Otzaria.on('plugin.boot', (payload) => {
 | `library.listBookAltStructures` | `library.content.read` | `{ bookId, rawDivineNames? }` | `AltStructure[]` |
 | `library.getBookAltToc` | `library.content.read` | `{ bookId, structureKey?, rawDivineNames? }` | `TocEntry[]` |
 | `library.getCommentators` | `library.links.read` | `{ bookId, categoryId?, startLine?, endLine?, grouped? }` | `{ commentators }` או `{ groups }` |
-| `library.getLinks` | `library.links.read` | `{ bookId, categoryId?, startLine, endLine, connectionTypes?, targetTitles?, includeAnchors?, rawDivineNames? }` (חלון עד 200 שורות) | `{ links, truncated }` |
+| `library.getLinks` | `library.links.read` | `{ bookId, categoryId?, startLine, endLine, connectionTypes?, targetTitles?, includeAnchors?, rawDivineNames?, direction? }` (חלון עד 200 שורות) | `{ links, truncated }` |
 | `library.getRawLinks` | `library.links.read` | `{ bookId, categoryId?, startLine?, endLine?, connectionTypes?, targetTitles? }` (הטווח חובה יחד; חלון עד 1000 שורות) | `{ links, truncated, startLine, endLine }` — אותם קישורים של `getLinks`, בחמשת המפתחות של `links.json` |
 | `library.getLinkTargetsSummary` | `library.links.read` | `{ bookId, categoryId? }` | `{ targets, maxSourceLine }` |
 | `library.getLinkContent` | `library.content.read` | `{ links, rawDivineNames? }` (עד 25) | `{ items }` |
@@ -483,11 +487,23 @@ Otzaria.on('plugin.boot', (payload) => {
 | Method | הרשאה | פרמטרים | החזרה |
 |--------|-------|----------|-------|
 | `search.fullText` | `search.fulltext.read` | `{ query, limit?, rawDivineNames? }` | `SearchResult[]` |
-| `search.query` | `search.fulltext.read` | `{ query, mode?, distance?, proximityScope?, order?, grouping?, wordMatchMode?, anyOrder?, options?, wordOptions?, alternativeWords?, customSpacing?, negativeQuery?, categories?, books?, authors?, eras?, baseBooksOnly?, limit?, offset?, includeBookCounts? }` | `AsyncIterable<{ sequence, results, total, groupCount, truncated, facets, bookCounts? }>` |
+| `search.query` | `search.fulltext.read` | `{ query, regex?, mode?, distance?, proximityScope?, order?, grouping?, wordMatchMode?, anyOrder?, options?, wordOptions?, alternativeWords?, customSpacing?, negativeQuery?, categories?, books?, authors?, eras?, baseBooksOnly?, limit?, offset?, includeBookCounts? }` | `AsyncIterable<{ sequence, results, total, groupCount, truncated, facets, bookCounts? }>` |
 | `search.getOptions` | `search.fulltext.read` | `{}` | הערכים החוקיים לכל פרמטר של `search.query` |
+| `semantic.getStatus` | `search.semantic.read` | — | `{ phase, modelFamilyId, dim, generation, limits, … }` |
+| `semantic.countTokens` | `search.semantic.read` | `{ texts }` | `{ counts, queryMaxTokens, overheadTokens }` |
+| `semantic.embed` | `search.semantic.read` | `{ texts, as? }` | `{ vectors, as, modelFamilyId, dim, maxTokens, generation, vectorsLibraryVersion }` |
+| `semantic.nearest` | `search.semantic.read` | `{ from, k?, pool?, maxCandidates?, rescore?, minScore?, exclude?, categories?, books?, authors?, eras?, baseBooksOnly? }` | `AsyncIterable` של `progress`, `hits` ו-`done` |
+| `semantic.getCoveredBooks` | `search.semantic.read` | — | `{ books }` |
 
 ב-`search.query`, גודל עמוד מוגבל ל-500 וחלון הדפדוף (`offset + limit`
 לאחר החיתוך) מוגבל ל-10,000 כדי למנוע הקצאת זיכרון לא חסומה במנוע.
+
+`semantic.embed` מקודד 1–64 טקסטים שסיפק התוסף, עד 20,000 יחידות UTF-16
+לכל טקסט, בתפקיד `query` (ברירת מחדל) או `passage`. הוא מחזיר וקטורים
+מנורמלים כ־base64 של float32 little-endian, באותו סדר ובאצווה שלמה בלבד.
+המודל והווקטורים צריכים להיות מותקנים וההסכמה פעילה; הקריאה אינה מתחילה
+הורדה. ראו [החוזה המלא](API_REFERENCE.md#semanticembed) להבדלים בין התפקידים,
+גבולות הקלט, הביטול וההרשאות.
 
 ### reader.*
 
@@ -497,6 +513,7 @@ Otzaria.on('plugin.boot', (payload) => {
 | `reader.openBookAtRef` | `reader.open` | `{ bookId, ref, index?, highlight? }` | `boolean` |
 | `reader.printRange` | `reader.open` | `{ bookUid \| id \| bookId, startIndex, endIndex?, commentators? }` | `{ printed }` |
 | `reader.getCurrentState` | `reader.open` | — | `ReaderState` |
+| `reader.copySelection` | `reader.open` | `{ profile?, headers?, plainTextOnly? }` | `{ copied }` |
 | `reader.beginCorrectionSession` | `reader.local_edit` | `{ tabId }` | `CorrectionSessionSnapshot & { recovery }` |
 | `reader.getCorrectionSession` | `reader.local_edit` | `{ sessionId }` | `CorrectionSessionSnapshot` |
 | `reader.restoreCorrectionDraft` | `reader.local_edit` | `{ sessionId, bookUid, libraryVersion, expectedRevision, changes }` | `CorrectionSessionSnapshot` |
@@ -507,6 +524,13 @@ Otzaria.on('plugin.boot', (payload) => {
 | `reader.getCorrectionDraft` | `reader.local_edit` | `{ draftId }` | `CorrectionDraft` |
 
 אוצריא שומרת כל סשן תיקון בטיוטה עמידה עד שהתוסף מאשר אותה ב־`acknowledgeCorrectionDraft`; ראו [חוזה השמירה וההתאוששות](API_REFERENCE.md#חוזה-שמירה-והתאוששות-של-טיוטות-תיקון).
+
+מ־0.9.99, `reader.copySelection` מעתיקה את הבחירה מהטקסט הראשי בקורא הרגיל או
+בצורת הדף של חלון התוסף, דרך מסלול ההעתקה של אוצריא ובכפוף להגבלת המו״ל.
+יש לקרוא לה ישירות מפעולת משתמש; המארח בודק הפעלת משתמש כמו במסלול ההדפסה.
+השדות החסרים יורשים את העדפות ההעתקה, והאפשרויות שנמסרו חלות על העותק הזה בלבד.
+אין למסור טקסט, מזהה ספר או טווח שורות. ראו
+[האפשרויות, התחומים וקודי השגיאה](API_REFERENCE.md#readercopyselection).
 
 ### navigation.*
 
@@ -661,32 +685,20 @@ await Otzaria.call('publishedData.upsert', {
 
 ## ניהול ערכת נושא
 
-כדי שהתוסף ייראה כמו חלק מאוצריא, יש לאמץ את ה-colorScheme המתקבל ב-boot.
+כדי שהתוסף ייראה כמו חלק מאוצריא, יש לאמץ את ה-theme המתקבל ב-`plugin.boot`, ולעדכן אותו ב-`theme.changed`. **ה-`applyTheme` המלא, טבלת הטוקנים (שדה ב-payload ← משתנה CSS ← שימוש), המצבים, הרכיבים והכללים שהוולידטור אוכף נמצאים ב-[DESIGN_GUIDE.md](DESIGN_GUIDE.md#ערכת-נושא)**; כאן רק השלד:
 
 ```javascript
-function applyTheme(theme) {
-  const cs = theme.colorScheme;
-  const root = document.documentElement;
-  root.style.setProperty('--primary',   cs.primary);
-  root.style.setProperty('--onPrimary', cs.onPrimary);
-  root.style.setProperty('--surface',   cs.surface);
-  root.style.setProperty('--onSurface', cs.onSurface);
-  root.style.setProperty('--outline',   cs.outline);
-  root.style.setProperty('--error',     cs.error);
-  if (theme.typography?.fontFamily) {
-    root.style.setProperty('--font', `'${theme.typography.fontFamily}', serif`);
-  }
-}
-
-Otzaria.on('plugin.boot',    (p) => applyTheme(p.theme));
-Otzaria.on('theme.changed',  applyTheme);   // ← חשוב! מעדכן בזמן אמת
+Otzaria.on('plugin.boot',   (p) => applyTheme(p.theme));
+Otzaria.on('theme.changed', applyTheme);   // מעדכן בזמן אמת; הרשאת בסיס, אין להצהיר עליה
 ```
+
+> **שימו לב:** `applyTheme` מקבלת את ה-theme **כולו** (`payload.theme`), לא את `colorScheme` בלבד. שמות המשתנים הם `--color-*`, `--surface-*`, `--font-*` וכו' כפי שבטבלה: הוולידטור מצפה ל-`var(--color-*)`.
 
 > **גופנים — אין צורך לארוז:** כל הגופנים המובנים, וגם גופן מערכת שהמשתמש בחר בהגדרות, רשומים כ-`@font-face` ב-WebView של התוסף לפני ה-`plugin.boot`. לפני ה-boot אוצריא ממתינה עד 1.5 שניות לטעינת המשפחות שב-`theme.typography` (`fontFamily`, `commentatorsFontFamily`, `uiFontFamily`); ב-macOS, ב-iOS ובמסלול החלופי אין המתנה, ושאר המשפחות נטענות בשימוש הראשון. למדידה ודאית — `await document.fonts.load(...)` לפניה. אם טעינת הגופנים המקומיים נכשלת או מתעכבת, אוצריא מטביעה אותם כ-`data:` לפני ה-boot. לשמירה ולייצוא השתמשו ב-`fonts.resolveFamilies`, שמחזיר תמיד כללים עם בייטים מוטבעים. ניתן להפנות אליהם ישירות מ-CSS. השאירו תמיד `serif` (ועדיף גם `'David'`) בסוף שרשרת ה-`font-family`, למשפחה שאינה קיימת במכונה.
 
 > **כותרת התוסף — בפס עליון, לא בגוף התוכן:** התוסף נפתח כטאב קריאה ואוצריא אינה מציירת כותרת מעל ה-WebView. שם התוסף חייב להופיע בפס עליון קבוע ברקע `colorScheme.surfaceContainerHigh` — אותו צבע וגובה כמו הסרגל העליון של מסכי הספרים. ראה [DESIGN\_GUIDE.md § סרגל כותרת התוסף](DESIGN_GUIDE.md#סרגל-כותרת-התוסף-top-bar) ומתכון מלא ב-[COOKBOOK.md § 4](COOKBOOK.md#4-סרגל-כותרת-התוסף-top-bar).
 
-> מדריך עיצוב מלא — Color Roles, צורות, טיפוגרפיה, כפתורים, כרטיסים ואנימציות — ב-[DESIGN_GUIDE.md](DESIGN_GUIDE.md).
+> מדריך עיצוב מלא — ערכת נושא וטבלת טוקנים, מצבים וניגודיות, טיפוגרפיה, כפתורים, שדות, כרטיסים, תפריטים, התראות, טעינה/ריק/שגיאה, חלוניות, טבלאות, מגע וחלונות קטנים, מסך מלא ותאימות גרסאות — ב-[DESIGN_GUIDE.md](DESIGN_GUIDE.md), עם תוסף דוגמה שאפשר להריץ: [`examples/design-gallery`](examples/design-gallery).
 
 ---
 
@@ -740,6 +752,7 @@ const { data: keys } = await Otzaria.call('storage.list');
 | `library.refresh` | סריקה מחדש של התיקיות האישיות ורענון הקטלוג (`library.refreshUserBooks`) |
 | `library.books.provide` | הוספת ספרים מהתוסף לאיתור הספרים במסך הספרייה (`contributes.startup.libraryBooks`); לחיצה על ספר כזה נמסרת לתוסף |
 | `search.fulltext.read` | חיפוש טקסט מלא |
+| `search.semantic.read` | חיפוש לפי משמעות במודל ובווקטורים של החיפוש החכם (`semantic.*`); מ־0.9.99 |
 | `reader.open` | פתיחת ספרים + קריאת מצב הקורא |
 | `reader.local_edit` | שכבת תיקונים זמנית בקורא הטקסט הרשמי, ללא כתיבה למקור; מ־0.9.98.1 |
 | `navigation.write` | ניווט בין מסכים |
@@ -1560,7 +1573,7 @@ otzaria://open/plugin/<plugin-id>
 | קובץ | תוכן |
 |------|------|
 | [`API_REFERENCE.md`](API_REFERENCE.md) | תיעוד מלא של כל ה-API — כל method עם פרמטרים, ערכי החזרה ודוגמאות |
-| [`DESIGN_GUIDE.md`](DESIGN_GUIDE.md) | מדריך עיצוב מלא — Color Roles, צורות, טיפוגרפיה, כפתורים, כרטיסים ואנימציות |
+| [`DESIGN_GUIDE.md`](DESIGN_GUIDE.md) | מדריך עיצוב מלא: טבלת טוקנים, רכיבים, מצבים, מגע, מסך מלא ותאימות גרסאות, עם תוסף הדוגמה [`design-gallery`](examples/design-gallery) |
 | [`COOKBOOK.md`](COOKBOOK.md) | מתכוני קוד מעשיים — גופן מותאם אישית, אייקונים מאוצריא, וחלונית הגדרות בסגנון "לוח שנה" |
 | [`ICONS.md`](ICONS.md) | ספריות האייקונים הזמינות לתוסף — רשימת אייקוני אוצריא (מגונררת מהספרייה), כלל ההכרעה מול פלואנט, והתחיליות `otzaria:` / `fluent:` |
 | [`otzaria_plugin.d.ts`](otzaria_plugin.d.ts) | הגדרות TypeScript עבור האובייקט הגלובלי `Otzaria`. ניתן לכלול בפרויקטי TypeScript של תוספים לקבלת השלמה אוטומטית (autocomplete) ב-IDE. אינו נטען בריצה — האובייקט עצמו מוזרק על-ידי ה-host. |

@@ -8,9 +8,13 @@ abstract class CommonMessages {
   static const String formattedTextCopied = 'הטקסט המעוצב הועתק ללוח';
   static const String plainTextCopied = 'הטקסט הועתק ללוח ללא עיצוב';
   static const String textCopyError = 'שגיאה בהעתקת הטקסט';
+  static const String shareFailed = 'השיתוף נכשל, נסו שוב';
   static const String clipboardCopyError = 'שגיאה בהעתקה ללוח';
   static const String clipboardUnavailable = 'לא ניתן לגשת ללוח';
   static const String linkCopied = 'הקישור הועתק';
+  static const String longTextMarkLinkCopied =
+      'קישור עם הדגשת הטקסט הועתק. אם כתובת ארוכה מקשה על ההדבקה ב־Word, אפשר להעתיק קישור קצר.';
+  static const String copyShortSectionMarkLink = 'העתק קישור עם הדגשת המקטע';
   static const String pathCopied = 'הנתיב הועתק ללוח';
   static const String locationNotFound = 'המיקום לא נמצא בדיסק';
   static const String cannotOpenLocation = 'לא ניתן לפתוח את המיקום';

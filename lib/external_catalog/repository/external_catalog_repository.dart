@@ -24,9 +24,6 @@ typedef ExternalCatalogExtractor =
       void Function(double)? onProgress,
     });
 
-/// ספר אוצר החכמה הממופה לספר אוצריא, עם שם הכרך כפי שבקטלוג (אם יש).
-typedef OtzarMappedBook = ({ExternalLibraryBook book, String? volume});
-
 /// מנהל את מסד הקטלוגים החיצוניים (אוצר החכמה והיברובוקס).
 class ExternalCatalogRepository {
   static const String releaseApiUrl =
@@ -107,41 +104,46 @@ class ExternalCatalogRepository {
 
   /// מזהי היברובוקס הממופים לספר אוצריא, מסודרים לפי איכות ההתאמה
   /// (`is_best` ואז `confidence`). מחזיר רשימה ריקה כשאין מיפוי או DB.
-  Future<List<int>> getHebrewBookIdsForOtzariaId(int otzariaId) async {
-    return _selectMappingColumn(
-      select: 'hb_id',
-      where: 'otzaria_id = ?',
-      argument: otzariaId,
-    );
-  }
+  Future<List<int>> getHebrewBookIdsForOtzariaId(int otzariaId) =>
+      getHebrewBookIdsForOtzariaIds([otzariaId]);
+
+  /// מזהי היברובוקס בקבוצות לפי סדר מזהי אוצריא, עד 20 התאמות לכל מזהה.
+  /// מזהה ששאילתת המיפוי שלו נכשלת נדלג.
+  Future<List<int>> getHebrewBookIdsForOtzariaIds(List<int> otzariaIds) =>
+      _selectMappingColumn(
+        select: 'hb_id',
+        where: 'otzaria_id = ?',
+        arguments: otzariaIds,
+      );
 
   /// מזהי ספרי אוצריא הממופים לספר היברובוקס — הכיוון ההפוך של
   /// [getHebrewBookIdsForOtzariaId].
-  Future<List<int>> getOtzariaIdsForHebrewBookId(int hbId) async {
-    return _selectMappingColumn(
-      select: 'otzaria_id',
-      where: 'hb_id = ?',
-      argument: hbId,
-    );
-  }
+  Future<List<int>> getOtzariaIdsForHebrewBookId(int hbId) =>
+      _selectMappingColumn(
+        select: 'otzaria_id',
+        where: 'hb_id = ?',
+        arguments: [hbId],
+      );
 
   /// ספרי אוצר החכמה הממופים לספר אוצריא, מסודרים לפי איכות ההתאמה
   /// (`is_best` ואז `confidence`), כל אחד עם שם הכרך כפי שבקטלוג.
   /// מחזיר רשימה ריקה כשאין מיפוי, טבלת מיפוי (קטלוג ישן) או DB.
-  Future<List<OtzarMappedBook>> getOtzarBooksForOtzariaId(int otzariaId) {
+  Future<List<ExternalLibraryBook>> getOtzarBooksForOtzariaId(int otzariaId) {
     return _runMappingQuery(
       (dbPath) => _queryOtzarBooksForOtzariaId(dbPath, otzariaId),
-      const <OtzarMappedBook>[],
+      const <ExternalLibraryBook>[],
     );
   }
 
   Future<List<int>> _selectMappingColumn({
     required String select,
     required String where,
-    required int argument,
+    required List<int> arguments,
   }) {
+    if (arguments.isEmpty) return Future.value(const <int>[]);
+    final ids = List<int>.of(arguments);
     return _runMappingQuery(
-      (dbPath) => _queryMappingColumn(dbPath, select, where, argument),
+      (dbPath) => _queryMappingColumn(dbPath, select, where, ids),
       const <int>[],
     );
   }
@@ -170,7 +172,7 @@ class ExternalCatalogRepository {
     }
   }
 
-  static List<OtzarMappedBook> _queryOtzarBooksForOtzariaId(
+  static List<ExternalLibraryBook> _queryOtzarBooksForOtzariaId(
     String dbPath,
     int otzariaId,
   ) {
@@ -186,8 +188,7 @@ class ExternalCatalogRepository {
         [otzariaId],
       );
       return [
-        for (final row in rows)
-          _mapOtzarBookWithVolume(row as Map<String, Object?>),
+        for (final row in rows) _mapOtzarBook(row as Map<String, Object?>),
       ];
     } catch (e) {
       debugPrint('ExternalCatalogRepository: Otzar mapping query failed: $e');
@@ -201,20 +202,32 @@ class ExternalCatalogRepository {
     String dbPath,
     String select,
     String where,
-    int argument,
+    List<int> arguments,
   ) {
     sqlite3.Database? db;
     try {
       db = sqlite3.sqlite3.open(dbPath, mode: sqlite3.OpenMode.readOnly);
-      final rows = db.select(
+      final statement = db.prepare(
         'SELECT $select FROM otzaria_hebrew_books WHERE $where '
         'ORDER BY is_best DESC, confidence DESC LIMIT 20',
-        [argument],
       );
-      return [
-        for (final row in rows)
-          if (row.values.first case final int id) id,
-      ];
+      try {
+        final ids = <int>[];
+        for (final argument in arguments) {
+          try {
+            for (final row in statement.select([argument])) {
+              if (row[select] case final int id) ids.add(id);
+            }
+          } on sqlite3.SqliteException catch (e) {
+            debugPrint(
+              'ExternalCatalogRepository: mapping $argument failed: $e',
+            );
+          }
+        }
+        return ids;
+      } finally {
+        statement.close();
+      }
     } catch (e) {
       debugPrint('ExternalCatalogRepository: mapping query failed: $e');
       return const [];
@@ -225,13 +238,14 @@ class ExternalCatalogRepository {
 
   /// מחזיר את גרסת מסד הקטלוגים המקומי, אם קיימת.
   Future<int?> getCurrentDatabaseVersion() async {
-    if (!await databaseExists()) {
-      return null;
-    }
+    // פתיחה בדיסק עמוס בעלייה חוסמת את ה-UI לשניות (#5509).
+    return _runMappingQuery(_readDatabaseVersion, null);
+  }
 
+  static int? _readDatabaseVersion(String dbPath) {
     sqlite3.Database? db;
     try {
-      db = sqlite3.sqlite3.open(databasePath, mode: sqlite3.OpenMode.readOnly);
+      db = sqlite3.sqlite3.open(dbPath, mode: sqlite3.OpenMode.readOnly);
 
       final result = db.select(
         'SELECT value FROM db_meta WHERE key = ? LIMIT 1',
@@ -1045,6 +1059,8 @@ class ExternalCatalogRepository {
 
     return ExternalLibraryBook(
       title: row['title']?.toString() ?? '',
+      // קטלוג ישן בלי עמודת volume: row['volume'] הוא null.
+      volume: _normalizeNullableString(row['volume']),
       id: bookId,
       author: authors.isEmpty ? null : authors.join(', '),
       pubPlace: places,
@@ -1054,11 +1070,6 @@ class ExternalCatalogRepository {
       externalLibraryId: 'oh:$bookId',
     );
   }
-
-  static OtzarMappedBook _mapOtzarBookWithVolume(Map<String, Object?> row) => (
-    book: _mapOtzarBook(row),
-    volume: _normalizeNullableString(row['volume']),
-  );
 
   static ExternalLibraryBook _mapHebrewBook(Map<String, Object?> row) {
     final bookId = (row['id_book'] as num).toInt();

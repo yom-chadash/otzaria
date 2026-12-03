@@ -1,8 +1,11 @@
 // בחירה שמורה שאינה בין המפרשים, כשאין מפרש-על אפשרי (#3979), לא נתקעת בטעינה.
+import 'dart:async';
 import 'dart:io';
+
 import 'package:otzaria/migration/database/daos/database.dart';
 import 'package:otzaria/migration/database/repository/seforim_repository.dart';
 import 'package:otzaria/data/data_providers/database_library_provider.dart';
+import 'package:otzaria/data/data_providers/db_read_worker.dart';
 import 'package:otzaria/data/data_providers/sqlite_data_provider.dart';
 import 'package:otzaria/settings/engine/settings_repository.dart';
 import 'package:otzaria/text_book/view/page_shape/page_shape_settings_panel.dart';
@@ -128,6 +131,7 @@ void main() {
       await tabs.close();
       await navigation.close();
       tab.dispose();
+      await _finishDbReads(tester);
     });
 
     await tester.pumpWidget(const SizedBox.shrink());
@@ -170,6 +174,37 @@ void main() {
     await tester.pump();
     return bloc;
   }
+
+  testWidgets('מסיים אתחול DB גם בלי קריאת worker לפני סיום שעון הבדיקה', (
+    tester,
+  ) async {
+    final provider = SqliteDataProvider.instance;
+    await tester.runAsync(provider.dispose);
+    final exists = Completer<bool>();
+    var initialized = false;
+    final initialization = IOOverrides.runZoned(
+      provider.initialize,
+      createFile: (_) => _PendingFile(exists.future),
+    );
+    unawaited(initialization.then((_) => initialized = true));
+    expect(provider.debugIsInitializing, isTrue);
+    expect(DbReadWorker.hasPendingReads, isFalse);
+    // כמו תשובת מערכת הקבצים, ההשלמה מגיעה מחוץ לשעון המיקרוטסקים המזויף.
+    final release = Zone.root.createTimer(Duration.zero, () {
+      exists.complete(false);
+    });
+    addTearDown(() async {
+      release.cancel();
+      if (!exists.isCompleted) exists.complete(false);
+      await tester.pump();
+      await tester.runAsync(provider.dispose);
+    });
+
+    await _finishDbReads(tester);
+
+    expect(initialized, isTrue);
+    expect(provider.debugIsInitializing, isFalse);
+  });
 
   testWidgets(
     'מפרש שמור שאינו ברשימה, בלי מפרש-על אפשרי, אינו נתקע בטעינה אינסופית',
@@ -241,6 +276,7 @@ void main() {
       find.byType(PageShapeSettingsPanel),
     );
     expect(panel.superCommentatorParents, isEmpty);
+    await _finishDbReads(tester);
   });
 
   for (final column in ['left', 'bottom', 'bottomRight']) {
@@ -335,8 +371,7 @@ void main() {
               (w) => w is SimpleTextViewer && !w.isMainText,
             ),
             findsOneWidget,
-            reason:
-                'the offered super-commentary must not disappear when replacing its parent',
+            reason: 'the offered super-commentary must not disappear when replacing its parent',
           );
           final viewer = tester.widget<SimpleTextViewer>(
             find.byWidgetPredicate(
@@ -345,6 +380,7 @@ void main() {
           );
           expect(viewer.bookTitle, 'שער הציון');
           expect(viewer.highlightedIndices, contains(1));
+          await _finishDbReads(tester);
         },
       );
     }
@@ -359,6 +395,22 @@ Future<void> _pumpUntil(WidgetTester tester, bool Function() done) async {
     );
     await tester.pump(const Duration(milliseconds: 50));
   }
+}
+
+/// אתחול ה-DB וקריאות ה-worker משלבים I/O אמיתי עם המשכים בשעון הבדיקה;
+/// מסיימים אותם לפני שהבדיקה הבאה ממתינה לאותו Future מתוך runAsync.
+Future<void> _finishDbReads(WidgetTester tester) async {
+  final deadline = Stopwatch()..start();
+  while ((DbReadWorker.hasPendingReads ||
+          SqliteDataProvider.instance.debugIsInitializing) &&
+      deadline.elapsed < const Duration(seconds: 10)) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 20)),
+    );
+    await tester.pump();
+  }
+  expect(DbReadWorker.hasPendingReads, isFalse);
+  expect(SqliteDataProvider.instance.debugIsInitializing, isFalse);
 }
 
 Link _link(String title, int line) => Link(
@@ -399,9 +451,17 @@ TextBookLoaded _state(
   tableOfContents: const [],
   visibleIndices: const [0],
   selectedIndex: 0,
-  pinLeftPane: false,
   searchText: '',
 );
+
+class _PendingFile extends Fake implements File {
+  _PendingFile(this.pending);
+
+  final Future<bool> pending;
+
+  @override
+  Future<bool> exists() => pending;
+}
 
 class _TestTextBookBloc extends Bloc<TextBookEvent, TextBookState>
     implements TextBookBloc {

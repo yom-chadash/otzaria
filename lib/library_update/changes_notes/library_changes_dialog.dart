@@ -12,6 +12,7 @@ import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:positioned_sliver_list/positioned_sliver_list.dart';
 
 import 'library_changes_store.dart';
+
 import 'package:otzaria/widgets/feedback/app_scrollbar.dart';
 
 enum LibraryChangesLineKind { title, subtitle, section, item, text }
@@ -142,13 +143,32 @@ List<LibraryChangesLine> filterLibraryChanges(
 Future<void> showLibraryChangesDialog(
   BuildContext context,
   List<LibraryChangesNote> notes,
-) => showDialog<void>(
-  context: context,
-  builder: settingsDialogBuilder(
-    context,
-    (_) => LibraryChangesDialog(notes: notes),
-  ),
-);
+) {
+  if (notes.isNotEmpty) {
+    return showDialogUntilTornDown<void>(
+      context: context,
+      builder: settingsDialogBuilder(
+        context,
+        (_) => LibraryChangesDialog(notes: notes),
+      ),
+    );
+  }
+  // סגירת החלון צריכה לשחרר את נעילת ההיסטוריה הריקה.
+  return showDialogUntilTornDown<void>(
+    context: context,
+    builder: settingsDialogBuilder(
+      context,
+      (context) => AppDialog.singleAction(
+        title: context.settingsText('מה חדש בספרים'),
+        icon: FluentIcons.sparkle_24_regular,
+        content: context.settingsText(
+          'טרם נשמרו במחשב זה הערות עדכון לספרייה.',
+        ),
+        confirmText: context.settingsText('סגור'),
+      ),
+    ),
+  );
+}
 
 class LibraryChangesDialog extends StatefulWidget {
   const LibraryChangesDialog({super.key, required this.notes});
@@ -327,7 +347,7 @@ class _LineView extends StatelessWidget {
         child: Text(
           line.text,
           style: TextStyle(
-            fontSize: AppTokens.fontMD + 1,
+            fontSize: AppTokens.fontMD,
             fontWeight: FontWeight.bold,
             color: cs.primary,
           ),
@@ -356,8 +376,7 @@ class _LineView extends StatelessWidget {
             Expanded(
               child: Text(
                 line.text,
-                style: TextStyle(
-                  fontSize: AppTokens.fontMD + 1,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                   height: 1.35,
                   color: cs.onSurface,
                 ),
@@ -368,7 +387,9 @@ class _LineView extends StatelessWidget {
       ),
       LibraryChangesLineKind.text => Text(
         line.text,
-        style: TextStyle(fontSize: AppTokens.fontMD, color: cs.onSurface),
+        style: Theme.of(
+          context,
+        ).textTheme.bodyMedium?.copyWith(color: cs.onSurface),
       ),
     };
   }

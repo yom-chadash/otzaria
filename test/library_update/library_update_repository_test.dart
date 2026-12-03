@@ -10,14 +10,18 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:otzaria/book_aliases/book_aliases.dart';
 import 'package:otzaria/core/app_paths.dart';
 import 'package:otzaria/core/error_log_file.dart';
+import 'package:otzaria/data/cache/acronyms_cache.dart';
 import 'package:otzaria/data/constants/database_constants.dart';
 import 'package:otzaria/data/data_providers/database_library_provider.dart';
 import 'package:otzaria/data/data_providers/db_read_worker.dart';
+import 'package:otzaria/data/data_providers/library_provider_manager.dart';
 import 'package:otzaria/data/data_providers/sqlite_data_provider.dart';
 import 'package:otzaria/library_update/repository/library_update_repository.dart';
 import 'package:otzaria/library_update/services/library_access_gate.dart';
+import 'package:otzaria/library_update/services/library_db_locks.dart';
 import 'package:otzaria/library_update/services/library_runtime_refresh_service.dart';
 import 'package:otzaria/library_update/services/streaming_patch_downloader.dart';
 import 'package:otzaria/library_update/services/update_sqlite_setup.dart';
@@ -57,6 +61,7 @@ void main() {
 
   test('ה-planner של האפליקציה מצהיר על הסכמה שהיא קוראת', () {
     final repository = LibraryUpdateRepository(
+      fullDbSizeProbe: (_) async => null,
       discovery: _unusedDiscovery(),
       downloader: StreamingPatchDownloader(),
     );
@@ -97,6 +102,7 @@ void main() {
         decompress: (bytes) async => bytes,
       );
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: downloader,
         refreshService: refresh,
@@ -136,6 +142,7 @@ void main() {
         plan,
         onDbReplaced: () {
           expect(DbReadWorker.corruptDatabaseDetected.value, isFalse);
+          expect(File('$dbPath.applying').existsSync(), isFalse);
           DbReadWorker.corruptDatabaseDetected.value = true;
         },
       );
@@ -204,6 +211,7 @@ void main() {
         decompress: (bytes) async => bytes,
       );
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: downloader,
         refreshService: _NoopRefreshService(),
@@ -269,6 +277,7 @@ void main() {
       }
 
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: PatchDownloader(
           httpClient: MockClient.streaming(
@@ -287,14 +296,13 @@ void main() {
         dataRootProvider: () async => tmp.path,
         nowTimestamp: () => '2026-07-19T00:00:00Z',
         diskSpaceProvider: (_) async => DiskSpaceInfo.unknown,
-        fullDbExtractor:
-            (
-              a,
-              o, {
-              required maxOutputBytes,
-              isCancelled,
-              onProgress,
-            }) async => fail('כשל רשת — אסור להגיע לחילוץ'),
+        fullDbExtractor: (
+          a,
+          o, {
+          required maxOutputBytes,
+          isCancelled,
+          onProgress,
+        }) async => fail('כשל רשת — אסור להגיע לחילוץ'),
       );
       LibraryUpdatePlan planFor(String updatedAt) =>
           LibraryUpdatePlan.fullDownload(
@@ -515,6 +523,7 @@ void main() {
         decompress: (b) async => b,
       );
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: downloader,
         refreshService: _NoopRefreshService(),
@@ -522,14 +531,13 @@ void main() {
         dataRootProvider: () async => tmp.path,
         nowTimestamp: () => '2026-07-19T00:00:00Z',
         diskSpaceProvider: (_) async => DiskSpaceInfo.unknown,
-        fullDbExtractor:
-            (
-              a,
-              o, {
-              required maxOutputBytes,
-              isCancelled,
-              onProgress,
-            }) async => fail('ביטול בהורדה — אסור להגיע לחילוץ'),
+        fullDbExtractor: (
+          a,
+          o, {
+          required maxOutputBytes,
+          isCancelled,
+          onProgress,
+        }) async => fail('ביטול בהורדה — אסור להגיע לחילוץ'),
       );
       final plan = LibraryUpdatePlan.fullDownload(
         localVersion: 1,
@@ -641,6 +649,74 @@ void main() {
     },
   );
 
+  test('המסד נפתח מחדש לפני סיום ניקוי הגיבוי', () async {
+    final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
+    _writeDb(dbPath, version: 1, marker: 'old');
+    final recovery = _GatedBackupCleanupRecovery();
+    final gate = LibraryAccessGate(
+      renameProbe: false,
+      selfAccess: LibraryAccessRoutine(
+        suspend: () async {},
+        resume: (dbReplaced) async {
+          expect(dbReplaced, isTrue);
+          expect(_readMarker(dbPath), 'new');
+        },
+      ),
+    );
+    final repository = _localFullDownloadRepository(
+      tmp: tmp,
+      dbPath: dbPath,
+      recovery: recovery,
+      accessGate: gate,
+    );
+    var replacementReported = false;
+    final update = repository.applyFullDownload(
+      _localFullDownloadPlan(),
+      onDbReplaced: () {
+        replacementReported = true;
+        throw StateError('replacement listener failed');
+      },
+    );
+    try {
+      await recovery.cleanupStarted.future;
+      await _waitUntil(() => !gate.isSuspending);
+      expect(replacementReported, isTrue);
+      expect(File('$dbPath.applying').existsSync(), isFalse);
+      expect(File('$dbPath.backup').existsSync(), isTrue);
+      expect(DatabaseLibraryProvider.operationQueue.busyCount.value, 1);
+    } finally {
+      recovery.releaseCleanup.complete();
+      await update;
+    }
+    expect(File('$dbPath.backup').existsSync(), isFalse);
+  });
+
+  test('כשל בניקוי הגיבוי אחרי commit משאיר את המסד החדש', () async {
+    final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
+    _writeDb(dbPath, version: 1, marker: 'old');
+    final recovery = _GatedBackupCleanupRecovery();
+    final repository = _localFullDownloadRepository(
+      tmp: tmp,
+      dbPath: dbPath,
+      recovery: recovery,
+    );
+    var replacementReported = false;
+    final update = repository.applyFullDownload(
+      _localFullDownloadPlan(),
+      onDbReplaced: () => replacementReported = true,
+    );
+    final result = expectLater(update, throwsStateError);
+
+    await recovery.cleanupStarted.future;
+    recovery.releaseCleanup.completeError(StateError('cleanup failed'));
+    await result;
+
+    expect(replacementReported, isTrue);
+    expect(_readMarker(dbPath), 'new');
+    expect(File('$dbPath.applying').existsSync(), isFalse);
+    expect(File('$dbPath.backup').existsSync(), isTrue);
+  });
+
   test('rollback אחרי החלפה משמר את סימון הפגימה של המסד הישן', () async {
     final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
     _writeDb(dbPath, version: 1, marker: 'old');
@@ -712,6 +788,7 @@ void main() {
         decompress: (b) async => b,
       );
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: downloader,
         refreshService: _NoopRefreshService(),
@@ -719,14 +796,13 @@ void main() {
         dataRootProvider: () async => tmp.path,
         nowTimestamp: () => '2026-07-19T00:00:00Z',
         diskSpaceProvider: (_) async => DiskSpaceInfo.unknown,
-        fullDbExtractor:
-            (
-              a,
-              o, {
-              required maxOutputBytes,
-              isCancelled,
-              onProgress,
-            }) async => throw const FormatException('ארכיון פגום'),
+        fullDbExtractor: (
+          a,
+          o, {
+          required maxOutputBytes,
+          isCancelled,
+          onProgress,
+        }) async => throw const FormatException('ארכיון פגום'),
       );
       final plan = LibraryUpdatePlan.fullDownload(
         localVersion: 1,
@@ -762,9 +838,11 @@ void main() {
 
     LibraryUpdateRepository repo(
       Future<DiskSpaceInfo> Function(String dirPath) diskSpaceProvider,
-      String dbPath,
-    ) {
+      String dbPath, {
+      int? frameSize,
+    }) {
       return LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => frameSize,
         discovery: _unusedDiscovery(),
         downloader: PatchDownloader(
           // כל הגעה לרשת מסומנת בחריגה ייחודית — הבדיקות מבחינות בינה לבין
@@ -779,14 +857,13 @@ void main() {
         dataRootProvider: () async => tmp.path,
         nowTimestamp: () => '2026-08-19T00:00:00Z',
         diskSpaceProvider: diskSpaceProvider,
-        fullDbExtractor:
-            (
-              a,
-              o, {
-              required maxOutputBytes,
-              isCancelled,
-              onProgress,
-            }) async => fail('אסור להגיע לחילוץ'),
+        fullDbExtractor: (
+          a,
+          o, {
+          required maxOutputBytes,
+          isCancelled,
+          onProgress,
+        }) async => fail('אסור להגיע לחילוץ'),
       );
     }
 
@@ -829,7 +906,7 @@ void main() {
       ).writeAsStringSync('https://x/manifest|2000|||part-0|$hash');
       final repository = repo(
         (_) async =>
-            const DiskSpaceInfo(volumeId: 'same', freeBytes: 6979321856 + 3000),
+            const DiskSpaceInfo(volumeId: 'same', freeBytes: 8 * oneGb),
         dbPath,
       );
       final downloadPlan = LibraryUpdatePlan.fullDownload(
@@ -896,6 +973,90 @@ void main() {
       },
     );
 
+    test('גודל מחולץ מכותרת הארכיון משמש בבדיקת המקום', () async {
+      final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
+      _writeDb(dbPath, version: 1, marker: 'old');
+      final repository = repo(
+        (_) async => const DiskSpaceInfo(
+          volumeId: 'same',
+          freeBytes: 6 * oneGb,
+        ),
+        dbPath,
+        frameSize: 4418928640,
+      );
+
+      // 1GiB הורדה + כ-4.4GB חילוץ + מרווח ביטחון נכנסים ב-6GiB.
+      await expectLater(
+        repository.applyFullDownload(plan()),
+        throwsA(isNot(isA<LibraryUpdateDiskSpaceException>())),
+      );
+    });
+
+    test('שיא חיבור חלקי v38 אינו נספר לתוך שיא החילוץ', () async {
+      final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
+      _writeDb(dbPath, version: 1, marker: 'old');
+      const partSizes = [1992294400, 254447448];
+      final asset = ReleaseAsset.fromSplit(
+        const ReleaseAsset(
+          name: 'seforim-schema7.db.zst.manifest.json',
+          downloadUrl: 'https://x/manifest',
+          size: 589,
+        ),
+        SplitAsset(
+          archive: 'seforim-schema7.db.zst',
+          manifestName: 'seforim-schema7.db.zst.manifest.json',
+          size: 2246741848,
+          sha256: 'a' * 64,
+          parts: [
+            for (final (index, size) in partSizes.indexed)
+              SplitAssetPart(
+                name: 'part-$index',
+                size: size,
+                sha256: 'b' * 64,
+                downloadUrl: 'https://x/part-$index',
+              ),
+          ],
+        ),
+      );
+      final splitPlan = LibraryUpdatePlan.fullDownload(
+        localVersion: 1,
+        targetVersion: 2,
+        asset: asset,
+        releaseTag: 'v2',
+      );
+      LibraryUpdateRepository withFreeBytes(int freeBytes) => repo(
+        (_) async => DiskSpaceInfo(volumeId: 'same', freeBytes: freeBytes),
+        dbPath,
+        frameSize: 4418928640,
+      );
+
+      await expectLater(
+        withFreeBytes(7000000000).applyFullDownload(splitPlan),
+        throwsA(isNot(isA<LibraryUpdateDiskSpaceException>())),
+      );
+      await expectLater(
+        withFreeBytes(6900000000).applyFullDownload(splitPlan),
+        throwsA(isA<LibraryUpdateDiskSpaceException>()),
+      );
+    });
+
+    test('גודל frame גדול מהשטח הפנוי נחסם לפני הורדה', () async {
+      final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
+      _writeDb(dbPath, version: 1, marker: 'old');
+      final repository = repo(
+        (_) async => const DiskSpaceInfo(
+          volumeId: 'same',
+          freeBytes: 6 * oneGb,
+        ),
+        dbPath,
+        frameSize: 8 * oneGb,
+      );
+      await expectLater(
+        repository.applyFullDownload(plan()),
+        throwsA(isA<LibraryUpdateDiskSpaceException>()),
+      );
+    });
+
     test('מקום פנוי מספיק — הבדיקה עוברת וההורדה מתחילה', () async {
       final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
       _writeDb(dbPath, version: 1, marker: 'old');
@@ -946,6 +1107,7 @@ void main() {
         required int dbFree,
       }) =>
           LibraryUpdateRepository(
+            fullDbSizeProbe: (_) async => null,
             discovery: _unusedDiscovery(),
             downloader: PatchDownloader(decompress: (b) async => b),
             isAndroid: true,
@@ -957,17 +1119,18 @@ void main() {
                 : DiskSpaceInfo(volumeId: '/dev/fuse', freeBytes: dbFree),
           ).ensureDiskSpaceForFullDownload(
             archivePath: archivePath,
-            archiveNeeded: 2 * oneGb,
+            archiveSpace: (peak: 2 * oneGb, retained: 2 * oneGb),
             dbDir: dbDir,
+            extractedDbSize: 4418928640,
           );
 
       test('אחסון משותף ו-/data נבדקים מול סכום הארכיון והחילוץ', () async {
-        // 8GB מספיקים לארכיון לבד ולחילוץ לבד, אבל לא לשניהם יחד.
+        // 6GiB מספיקים לכל אחד בנפרד, אבל לא לסכומם.
         await expectLater(
           check(
             dbDir: '/storage/emulated/0/ספרים',
-            dataFree: 8 * oneGb,
-            dbFree: 8 * oneGb,
+            dataFree: 6 * oneGb,
+            dbFree: 6 * oneGb,
           ),
           throwsA(
             isA<LibraryUpdateDiskSpaceException>().having(
@@ -1015,6 +1178,7 @@ void main() {
       PatchDownloader? downloader,
     }) {
       return LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader:
             downloader ??
@@ -1094,14 +1258,13 @@ void main() {
           httpClient: MockClient.streaming(
             (request, bodyStream) async => throw Exception('אסור להוריד'),
           ),
-          extractor:
-              (
-                archive,
-                output, {
-                required maxOutputBytes,
-                isCancelled,
-                onProgress,
-              }) async => fail('אסור לחלץ'),
+          extractor: (
+            archive,
+            output, {
+            required maxOutputBytes,
+            isCancelled,
+            onProgress,
+          }) async => fail('אסור לחלץ'),
         ),
       );
 
@@ -1296,6 +1459,7 @@ void main() {
       // אך מחזיר patch מקומי בלי רשת.
       final downloader = _LocalPatchDownloader(p.join(tmp.path, 'patch.db'));
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: downloader,
         refreshService: _NoopRefreshService(),
@@ -1327,6 +1491,7 @@ void main() {
     final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
     _writeDb(dbPath, version: 1, marker: 'old');
     final repository = LibraryUpdateRepository(
+      fullDbSizeProbe: (_) async => null,
       discovery: _unusedDiscovery(),
       downloader: _LocalPatchDownloader(
         p.join(tmp.path, 'patch.db'),
@@ -1363,6 +1528,7 @@ void main() {
       _writeDb(dbPath, version: 1, marker: 'old');
 
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: _LocalPatchDownloader(p.join(tmp.path, 'patch.db')),
         refreshService: _NoopRefreshService(),
@@ -1404,6 +1570,7 @@ void main() {
         final before = File(dbPath).readAsBytesSync();
         final modified = File(dbPath).lastModifiedSync();
         final repository = LibraryUpdateRepository(
+          fullDbSizeProbe: (_) async => null,
           discovery: _unusedDiscovery(),
           downloader: _LocalPatchDownloader(
             patchPath,
@@ -1448,6 +1615,67 @@ void main() {
     );
   }
 
+  test('עדכון דלתא טוען מחדש כללי כינויים גם בלי ספרים שהשתנו', () async {
+    final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
+    final expectedPath = p.join(tmp.path, 'expected.db');
+    final patchPath = p.join(tmp.path, 'patch-1-2.db');
+    _writeSchema4SourceDb(dbPath, version: 1, sourceName: 'library');
+    _writeSchema4SourceDb(expectedPath, version: 2, sourceName: 'library');
+    _writeSourcePatch(
+      patchPath,
+      fromVersion: 1,
+      toVersion: 2,
+      sourceName: 'library',
+    );
+    final patch = sqlite3.sqlite3.open(patchPath);
+    try {
+      patch.execute('INSERT INTO migrations VALUES (1, ?), (2, ?)', [
+        'CREATE TABLE book_alias_rule (id INTEGER PRIMARY KEY, kind TEXT, '
+            'pattern TEXT, replacement TEXT)',
+        "INSERT INTO book_alias_rule VALUES (1, 'phrase', 'תוספות', 'תוס')",
+      ]);
+    } finally {
+      patch.close();
+    }
+    final cache = AcronymsCache.instance;
+    cache.clear();
+    addTearDown(cache.clear);
+    await Settings.setValue<String>(
+      SettingsRepository.keyDbEffectivePath,
+      dbPath,
+    );
+    await SqliteDataProvider.instance.initialize();
+    await LibraryProviderManager.instance.initialize();
+    await cache.warmUp();
+    expect(cache.isLoaded, isTrue);
+    expect(derivedBookAliases('תוספות על ברכות', cache.aliasRules), isEmpty);
+    final repository = LibraryUpdateRepository(
+      fullDbSizeProbe: (_) async => null,
+      discovery: _unusedDiscovery(),
+      downloader: _LocalPatchDownloader(patchPath),
+      dbPathProvider: () => dbPath,
+      dataRootProvider: () async => tmp.path,
+    );
+
+    final result = await repository.applyDeltaPlan(
+      _schema4DeltaPlan([
+        _schema4Edge(
+          fromVersion: 1,
+          toVersion: 2,
+          patchName: 'patch-1-2.db',
+          toHash: _logicalHash(expectedPath),
+        ),
+      ]),
+    );
+
+    expect(result.appliedSteps, 1);
+    expect(result.changedBookIds, isEmpty);
+    await cache.warmUp();
+    expect(derivedBookAliases('תוספות על ברכות', cache.aliasRules), [
+      'תוס על ברכות',
+    ]);
+  });
+
   test('הורדה מלאה מחליפה קובץ קריאה בלבד בתיקייה ניתנת לכתיבה', () async {
     final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
     _writeDb(dbPath, version: 1, marker: 'old');
@@ -1478,6 +1706,7 @@ void main() {
       final dbPath = p.join(tmp.path, 'missing.db');
       final stopped = StateError('permissions passed');
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: _LocalPatchDownloader(p.join(tmp.path, 'patch.db')),
         dbPathProvider: () => dbPath,
@@ -1502,6 +1731,7 @@ void main() {
       expect(result.exitCode, 0);
       try {
         final repository = LibraryUpdateRepository(
+          fullDbSizeProbe: (_) async => null,
           discovery: _unusedDiscovery(),
           downloader: _LocalPatchDownloader(p.join(tmp.path, 'patch.db')),
           dbPathProvider: () => dbPath,
@@ -1555,6 +1785,7 @@ void main() {
       const OSError('I/O failure', 5),
     );
     final repository = LibraryUpdateRepository(
+      fullDbSizeProbe: (_) async => null,
       discovery: _unusedDiscovery(),
       downloader: _LocalPatchDownloader(
         patchPath,
@@ -1587,6 +1818,7 @@ void main() {
         if (beforeDownload) await _setReadOnly(dbPath, true);
         var downloaded = false;
         final repository = LibraryUpdateRepository(
+          fullDbSizeProbe: (_) async => null,
           discovery: _unusedDiscovery(),
           downloader: _LocalPatchDownloader(
             patchPath,
@@ -1651,6 +1883,7 @@ void main() {
         ..select('SELECT value FROM marker');
 
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: _LocalPatchDownloader(p.join(tmp.path, 'patch.db')),
         refreshService: _NoopRefreshService(),
@@ -1689,6 +1922,7 @@ void main() {
       final modesAtApply = <String>[];
 
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         // הניסיון הראשון ממתין 5 שניות לנעילה; הקורא משתחרר בזמן הניסיון השני.
         downloader: _LocalPatchDownloader(
@@ -1731,6 +1965,350 @@ void main() {
     timeout: const Timeout(Duration(seconds: 30)),
   );
 
+  group('נעילת מסד בהחלת דלתא (issue #5955)', () {
+    const fastLocks = LibraryUpdateLockPolicy(
+      journalModeBusyTimeout: Duration(milliseconds: 200),
+      writeLockBusyTimeout: Duration(milliseconds: 100),
+      writeLockAttempts: 2,
+      writeLockRetryDelay: Duration(milliseconds: 50),
+    );
+
+    late String dbPath;
+    late String patchPath;
+    late String expectedPath;
+    late LibraryUpdatePlan plan;
+
+    setUp(() {
+      dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
+      expectedPath = p.join(tmp.path, 'expected.db');
+      patchPath = p.join(tmp.path, 'patch-1-2.db');
+      _writeSchema4SourceDb(dbPath, version: 1, sourceName: 'old');
+      _writeSchema4SourceDb(expectedPath, version: 2, sourceName: 'new');
+      _writeSourcePatch(
+        patchPath,
+        fromVersion: 1,
+        toVersion: 2,
+        sourceName: 'new',
+      );
+      plan = _schema4DeltaPlan([
+        _schema4Edge(
+          fromVersion: 1,
+          toVersion: 2,
+          patchName: 'patch-1-2.db',
+          toHash: _logicalHash(expectedPath),
+        ),
+      ]);
+      AppPaths.debugOverrideDataRootPath(tmp.path);
+    });
+
+    tearDown(() => AppPaths.debugOverrideDataRootPath(null));
+
+    LibraryUpdateRepository buildRepository({
+      PatchApplier? applier,
+      LibraryDbRecoveryService recovery = const LibraryDbRecoveryService(),
+      Map<String, String>? patches,
+      LibraryRuntimeRefreshService? refreshService,
+      LibraryUpdateLockPolicy lockPolicy = fastLocks,
+      Future<void> Function()? sqliteTempDirectoryInitializer,
+    }) => LibraryUpdateRepository(
+      fullDbSizeProbe: (_) async => null,
+      discovery: _unusedDiscovery(),
+      downloader: _PatchMapDownloader(
+        patches ?? {'patch-1-2.db': patchPath},
+      ),
+      refreshService: refreshService ?? _NoopRefreshService(),
+      recovery: recovery,
+      dbPathProvider: () => dbPath,
+      dataRootProvider: () async => tmp.path,
+      nowTimestamp: () => '2026-11-28T00:00:00Z',
+      lockPolicy: lockPolicy,
+      applierProvider: applier == null ? null : () async => applier,
+      sqliteTempDirectoryInitializer: sqliteTempDirectoryInitializer,
+    );
+
+    Future<String> readLog() async {
+      await ErrorLogFile.flushPending(timeout: const Duration(seconds: 30));
+      final file = ErrorLogFile.resolveFile();
+      return file.existsSync() ? file.readAsStringSync() : '';
+    }
+
+    TypeMatcher<LibraryUpdateDatabaseBusyException> busyException(
+      String stage,
+    ) => isA<LibraryUpdateDatabaseBusyException>()
+        .having((e) => e.stage, 'stage', stage)
+        .having((e) => e.primaryCode, 'primaryCode', 5)
+        .having((e) => e.cause, 'cause', isA<sqlite3.SqliteException>());
+
+    test('ביטול אחרי תחילת ההכנות עוצר עדכון גם כשה-WAL זמין', () async {
+      var cancelled = false;
+      final repository = buildRepository(
+        sqliteTempDirectoryInitializer: () async => cancelled = true,
+      );
+
+      await expectLater(
+        repository.applyDeltaPlan(plan, isCancelled: () => cancelled),
+        throwsA(isA<PatchDownloadCancelled>()),
+      );
+
+      expect(const LocalDbVersionReader().read(dbPath).dbVersion, 1);
+      expect(SqliteDataProvider.instance.isClosedForExternalWrite, isFalse);
+      expect(_journalMode(dbPath), 'delete');
+    });
+
+    test('נעילה במסד הדלתא שומרת את קוד SQLite בלי לרשום נתיב', () async {
+      final writer = sqlite3.sqlite3.open(patchPath)
+        ..execute('BEGIN EXCLUSIVE');
+      try {
+        await expectLater(
+          buildRepository().applyDeltaPlan(plan),
+          throwsA(
+            busyException('apply').having(
+              (error) => error.extendedCode,
+              'extendedCode',
+              sqliteBusyCode,
+            ),
+          ),
+        );
+        expect(const LocalDbVersionReader().read(dbPath).dbVersion, 1);
+        expect(File(patchPath).existsSync(), isTrue);
+        final log = await readLog();
+        expect(log, contains('Library Update: database busy'));
+        expect(log, isNot(contains(patchPath)));
+      } finally {
+        writer.close();
+      }
+    });
+
+    test(
+      'חיבור לא מנוהל נועל: שגיאה ייעודית לפני כל שינוי, ה-patch נשמר '
+      'והניסיון הבא מצליח',
+      () async {
+        final reader = sqlite3.sqlite3.open(dbPath)
+          ..execute('BEGIN')
+          ..select('SELECT name FROM source');
+        try {
+          await expectLater(
+            buildRepository().applyDeltaPlan(plan),
+            throwsA(busyException('write-lock')),
+          );
+          expect(const LocalDbVersionReader().read(dbPath).dbVersion, 1);
+          expect(_readSourceName(dbPath), 'old');
+          expect(File(patchPath).existsSync(), isTrue);
+          expect(SqliteDataProvider.instance.isClosedForExternalWrite, isFalse);
+          expect(_journalMode(dbPath), 'delete');
+          final log = await readLog();
+          expect(log, contains('Run id:'));
+          expect(log, contains('WAL attempt 1:'));
+          expect(log, contains('WAL attempt 2:'));
+          expect(log, contains('Write-lock attempt 2:'));
+          expect(log, contains('database is locked'));
+        } finally {
+          reader.close();
+        }
+
+        final result = await buildRepository().applyDeltaPlan(plan);
+
+        expect(result.appliedSteps, 1);
+        expect(const LocalDbVersionReader().read(dbPath).dbVersion, 2);
+        expect(_readSourceName(dbPath), 'new');
+      },
+      timeout: const Timeout(Duration(seconds: 30)),
+    );
+
+    test(
+      'נעילה שמשתחררת בין ניסיונות תפיסת הנעילה לא מכשילה את העדכון',
+      () async {
+        final reader = sqlite3.sqlite3.open(dbPath)
+          ..execute('BEGIN')
+          ..select('SELECT name FROM source');
+        final release = Timer(const Duration(milliseconds: 900), reader.close);
+        try {
+          final result = await buildRepository(
+            lockPolicy: const LibraryUpdateLockPolicy(
+              journalModeBusyTimeout: Duration(milliseconds: 200),
+              writeLockBusyTimeout: Duration(milliseconds: 100),
+              writeLockAttempts: 6,
+              writeLockRetryDelay: Duration(milliseconds: 400),
+            ),
+          ).applyDeltaPlan(plan);
+
+          expect(result.appliedSteps, 1);
+          expect(const LocalDbVersionReader().read(dbPath).dbVersion, 2);
+        } finally {
+          if (release.isActive) {
+            release.cancel();
+            reader.close();
+          }
+        }
+      },
+      timeout: const Timeout(Duration(seconds: 30)),
+    );
+
+    test(
+      'BUSY אמיתי בתוך ה-apply ממופה לשגיאה ייעודית, נרשם עם שלב הכשל '
+      'וה-patch נשמר',
+      () async {
+        await expectLater(
+          buildRepository(
+            applier: const _BusyApplier(),
+          ).applyDeltaPlan(plan),
+          throwsA(busyException('apply')),
+        );
+
+        expect(const LocalDbVersionReader().read(dbPath).dbVersion, 1);
+        expect(File(patchPath).existsSync(), isTrue);
+        expect(SqliteDataProvider.instance.isClosedForExternalWrite, isFalse);
+        expect(_journalMode(dbPath), 'delete');
+        final log = await readLog();
+        expect(log, contains('Failure stage: apply'));
+        expect(log, contains('Last apply stage: upserts'));
+        expect(log, contains('Transaction started: true'));
+        expect(log, contains('db_version after failure: 1'));
+        expect(log, contains('Reopen after failure: ok'));
+      },
+      timeout: const Timeout(Duration(seconds: 30)),
+    );
+
+    test(
+      'ביטול בין ניסיונות תפיסת הנעילה עוצר לפני כל שינוי במסד',
+      () async {
+        final reader = sqlite3.sqlite3.open(dbPath)
+          ..execute('BEGIN')
+          ..select('SELECT name FROM source');
+        var cancelled = false;
+        final flip = Timer(
+          const Duration(milliseconds: 800),
+          () => cancelled = true,
+        );
+        try {
+          await expectLater(
+            buildRepository(
+              lockPolicy: const LibraryUpdateLockPolicy(
+                journalModeBusyTimeout: Duration(milliseconds: 200),
+                writeLockBusyTimeout: Duration(milliseconds: 100),
+                writeLockAttempts: 20,
+                writeLockRetryDelay: Duration(milliseconds: 200),
+              ),
+            ).applyDeltaPlan(plan, isCancelled: () => cancelled),
+            throwsA(isA<PatchDownloadCancelled>()),
+          );
+          expect(const LocalDbVersionReader().read(dbPath).dbVersion, 1);
+          expect(SqliteDataProvider.instance.isClosedForExternalWrite, isFalse);
+          expect(_journalMode(dbPath), 'delete');
+        } finally {
+          flip.cancel();
+          reader.close();
+        }
+        await readLog();
+      },
+      timeout: const Timeout(Duration(seconds: 30)),
+    );
+
+    test(
+      'רשומת journal_mode=WAL failed מציגה רק שדות שרלוונטיים לפני ההחלה',
+      () async {
+        final reader = sqlite3.sqlite3.open(dbPath)
+          ..execute('BEGIN')
+          ..select('SELECT name FROM source');
+        try {
+          await expectLater(
+            buildRepository().applyDeltaPlan(plan),
+            throwsA(busyException('write-lock')),
+          );
+        } finally {
+          reader.close();
+        }
+        final entry = (await readLog())
+            .split('=== ')
+            .firstWhere(
+              (e) => e.startsWith('Library Update: journal_mode=WAL failed'),
+            );
+        expect(entry, contains('Run id:'));
+        expect(entry, contains('WAL attempt 2:'));
+        expect(entry, contains('Apply: n/a - not started'));
+        for (final misleading in [
+          'Transaction started',
+          'Rollback:',
+          'db_version after failure',
+          'Attached',
+          'Apply elapsed',
+          'Failure stage',
+          'Last apply stage',
+          'Reopen after failure',
+        ]) {
+          expect(entry, isNot(contains(misleading)));
+        }
+      },
+      timeout: const Timeout(Duration(seconds: 30)),
+    );
+
+    test('כשל ב-rollback לא מסתיר את שגיאת הנעילה המקורית', () async {
+      await expectLater(
+        buildRepository(
+          applier: const _BusyApplier(),
+          recovery: _FailingRollbackRecovery(),
+        ).applyDeltaPlan(plan),
+        throwsA(busyException('apply')),
+      );
+      expect(SqliteDataProvider.instance.isClosedForExternalWrite, isFalse);
+      // הרישום לוג רץ ברקע; בלי להמתין לו ה-tearDown מוחק את התיקייה באמצע כתיבה.
+      final log = await readLog();
+      expect(log, contains('Library Update: database busy'));
+      expect(log, contains('Library Update: cleanup after failed apply'));
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test(
+      'שני צעדים והשני נעול: הראשון נשמר, ה-patch של השני נשמר והחזרה '
+      'ממשיכה ממנו',
+      () async {
+        final expected3 = p.join(tmp.path, 'expected3.db');
+        final patch23 = p.join(tmp.path, 'patch-2-3.db');
+        _writeSchema4SourceDb(expected3, version: 3, sourceName: 'newer');
+        _writeSourcePatch(
+          patch23,
+          fromVersion: 2,
+          toVersion: 3,
+          sourceName: 'newer',
+        );
+        final edge23 = _schema4Edge(
+          fromVersion: 2,
+          toVersion: 3,
+          patchName: 'patch-2-3.db',
+          toHash: _logicalHash(expected3),
+        );
+        final twoSteps = _schema4DeltaPlan([plan.deltaSteps.single, edge23]);
+        final refresh = _NoopRefreshService();
+
+        await expectLater(
+          buildRepository(
+            applier: const _BusyApplier(busyToVersion: 3),
+            patches: {'patch-1-2.db': patchPath, 'patch-2-3.db': patch23},
+            refreshService: refresh,
+          ).applyDeltaPlan(twoSteps),
+          throwsA(
+            isA<PartiallyAppliedLibraryDeltaException>()
+                .having((e) => e.appliedResult.appliedSteps, 'applied', 1)
+                .having((e) => e.cause, 'cause', busyException('apply')),
+          ),
+        );
+        expect(const LocalDbVersionReader().read(dbPath).dbVersion, 2);
+        expect(_readSourceName(dbPath), 'new');
+        expect(refresh.called, isTrue);
+        expect(File(patchPath).existsSync(), isFalse);
+        expect(File(patch23).existsSync(), isTrue);
+
+        final resumed = await buildRepository(
+          patches: {'patch-2-3.db': patch23},
+        ).applyDeltaPlan(_schema4DeltaPlan([edge23]));
+
+        expect(resumed.appliedSteps, 1);
+        expect(const LocalDbVersionReader().read(dbPath).dbVersion, 3);
+        expect(_readSourceName(dbPath), 'newer');
+      },
+      timeout: const Timeout(Duration(seconds: 30)),
+    );
+  });
+
   test(
     'applyDeltaPlan מסמן reconcile מלא כשמשתנה תוכן שאינו ניתן למיפוי לספר',
     () async {
@@ -1751,6 +2329,7 @@ void main() {
       )..createSync(recursive: true);
       final refresh = _NoopRefreshService();
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: _PatchMapDownloader({'patch-1-2.db': patchPath}),
         refreshService: refresh,
@@ -1780,6 +2359,58 @@ void main() {
     timeout: const Timeout(Duration(seconds: 30)),
   );
 
+  test('כשל ברענון אחרי commit שומר את תוצאת הדלתא להמשך האינדוקס', () async {
+    final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
+    _writeSchema4SourceDb(dbPath, version: 1, sourceName: 'old');
+    final expectedPath = p.join(tmp.path, 'expected.db');
+    _writeSchema4SourceDb(expectedPath, version: 2, sourceName: 'new');
+    final patchPath = p.join(tmp.path, 'patch-1-2.db');
+    _writeSourcePatch(
+      patchPath,
+      fromVersion: 1,
+      toVersion: 2,
+      sourceName: 'new',
+    );
+    final refresh = _ThrowingRefreshService();
+    final repository = LibraryUpdateRepository(
+      fullDbSizeProbe: (_) async => null,
+      discovery: _unusedDiscovery(),
+      downloader: _PatchMapDownloader({'patch-1-2.db': patchPath}),
+      refreshService: refresh,
+      dbPathProvider: () => dbPath,
+      dataRootProvider: () async => tmp.path,
+    );
+
+    await expectLater(
+      repository.applyDeltaPlan(
+        _schema4DeltaPlan([
+          _schema4Edge(
+            fromVersion: 1,
+            toVersion: 2,
+            patchName: 'patch-1-2.db',
+            toHash: _logicalHash(expectedPath),
+          ),
+        ]),
+      ),
+      throwsA(
+        isA<PartiallyAppliedLibraryDeltaException>()
+            .having((error) => error.cause, 'cause', isA<StateError>())
+            .having(
+              (error) => error.appliedResult.appliedSteps,
+              'applied steps',
+              1,
+            )
+            .having(
+              (error) => error.appliedResult.requiresFullIndexRefresh,
+              'requires full index refresh',
+              isTrue,
+            ),
+      ),
+    );
+    expect(refresh.called, isTrue);
+    expect(const LocalDbVersionReader().read(dbPath).dbVersion, 2);
+  });
+
   test(
     'a read worker that does not release after a committed WAL patch does not fail the update',
     () async {
@@ -1795,6 +2426,7 @@ void main() {
         sourceName: 'new',
       );
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: _PatchMapDownloader({'patch-1-2.db': patchPath}),
         refreshService: _NoopRefreshService(),
@@ -1845,6 +2477,7 @@ void main() {
         sourceName: 'new',
       );
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: _PatchMapDownloader({'patch-1-2.db': patchPath}),
         refreshService: _NoopRefreshService(),
@@ -1890,6 +2523,7 @@ void main() {
     _writeDb(dbPath, version: 1, marker: 'old');
     final planner = _RecordingPlanner();
     final repository = LibraryUpdateRepository(
+      fullDbSizeProbe: (_) async => null,
       discovery: _unusedDiscovery(),
       planner: planner,
       downloader: _PatchMapDownloader(const {}),
@@ -1909,6 +2543,7 @@ void main() {
     _writeDb(dbPath, version: 1, marker: 'old');
     final planner = _RecordingPlanner();
     final repository = LibraryUpdateRepository(
+      fullDbSizeProbe: (_) async => null,
       discovery: _unusedDiscovery(),
       planner: planner,
       versionReader: _IsolateRecordingReader(Isolate.current.debugName),
@@ -1927,6 +2562,7 @@ void main() {
     final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
     _writeDb(dbPath, version: 2, marker: 'current');
     final repository = LibraryUpdateRepository(
+      fullDbSizeProbe: (_) async => null,
       discovery: LibraryUpdateDiscovery(
         supportedDbSchemaVersion: schema,
         client: GithubLibraryReleaseClient(
@@ -1983,6 +2619,7 @@ void main() {
     final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
     _writeDb(dbPath, version: 1, marker: 'old');
     final repository = LibraryUpdateRepository(
+      fullDbSizeProbe: (_) async => null,
       discovery: LibraryUpdateDiscovery(
         supportedDbSchemaVersion: DatabaseConstants.readableDbSchemaVersion,
         client: GithubLibraryReleaseClient(
@@ -2044,6 +2681,7 @@ void main() {
       );
       final refresh = _NoopRefreshService();
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: _PatchMapDownloader({
           'patch-1-2.db': firstPatch,
@@ -2105,6 +2743,7 @@ void main() {
       Future<PatchApplier> Function() applierProvider, {
       Future<void> Function()? sqliteTempDirectoryInitializer,
     }) => LibraryUpdateRepository(
+      fullDbSizeProbe: (_) async => null,
       discovery: _unusedDiscovery(),
       downloader: _PatchMapDownloader({'patch-1-2.db': patchPath}),
       refreshService: _NoopRefreshService(),
@@ -2197,6 +2836,7 @@ void main() {
         sourceName: 'new',
       );
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: _PatchMapDownloader({'patch-1-2.db': patchPath}),
         refreshService: _NoopRefreshService(),
@@ -2280,6 +2920,7 @@ void main() {
       AppPaths.debugOverrideDataRootPath(tmp.path);
       final refresh = _NoopRefreshService();
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: _PatchMapDownloader({'patch-1-2.db': patchPath}),
         refreshService: refresh,
@@ -2352,6 +2993,7 @@ void main() {
         sourceName: 'newer',
       );
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: _PatchMapDownloader({
           'patch-1-2.db': firstPatch,
@@ -2435,6 +3077,7 @@ void main() {
         patchFormatVersion: 99,
       );
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: _PatchMapDownloader({
           'patch-1-2.db': firstPatch,
@@ -2496,6 +3139,7 @@ void main() {
         sourceName: 'new',
       );
       final repository = LibraryUpdateRepository(
+        fullDbSizeProbe: (_) async => null,
         discovery: _unusedDiscovery(),
         downloader: _PatchMapDownloader({'patch-1-2.db': patchPath}),
         refreshService: _NoopRefreshService(),
@@ -2529,6 +3173,10 @@ void main() {
         ).existsSync(),
         isFalse,
       );
+      final totalHint = File(
+        p.join(tmp.path, 'library_update_cache', 'verify_total_bytes.txt'),
+      ).readAsStringSync();
+      expect(int.parse(totalHint), greaterThan(0));
     },
     timeout: const Timeout(Duration(seconds: 60)),
   );
@@ -2737,9 +3385,11 @@ LibraryUpdateRepository _localFullDownloadRepository({
   LibraryDbRecoveryService recovery = const LibraryDbRecoveryService(),
   LibraryRuntimeRefreshService refreshService =
       const LibraryRuntimeRefreshService(),
+  LibraryAccessGate? accessGate,
   FullDbExtractor? fullDbExtractor,
   int maxFullDbBytes = kDefaultMaxExtractedBytes,
 }) => LibraryUpdateRepository(
+  fullDbSizeProbe: (_) async => null,
   discovery: _unusedDiscovery(),
   downloader: PatchDownloader(
     httpClient: MockClient.streaming(
@@ -2752,6 +3402,7 @@ LibraryUpdateRepository _localFullDownloadRepository({
     decompress: (bytes) async => bytes,
   ),
   recovery: recovery,
+  accessGate: accessGate,
   refreshService: refreshService,
   dbPathProvider: () => dbPath,
   dataRootProvider: () async => tmp.path,
@@ -2805,9 +3456,84 @@ class _GatedAfterBeginRecovery extends LibraryDbRecoveryService {
   }
 }
 
+class _GatedBackupCleanupRecovery extends LibraryDbRecoveryService {
+  final cleanupStarted = Completer<void>();
+  final releaseCleanup = Completer<void>();
+
+  @override
+  Future<void> finishSuccessAsync(String dbPath) {
+    File(markerPathFor(dbPath)).deleteSync();
+    cleanupStarted.complete();
+    return releaseCleanup.future.then((_) => super.finishSuccessAsync(dbPath));
+  }
+}
+
 class _FailingFinishRecovery extends LibraryDbRecoveryService {
   @override
-  void finishSuccess(String dbPath) => throw StateError('commit failed');
+  Future<void> finishSuccessAsync(String dbPath) =>
+      throw StateError('commit failed');
+}
+
+class _FailingRollbackRecovery extends LibraryDbRecoveryService {
+  @override
+  Future<void> rollback(String dbPath) => throw StateError('rollback failed');
+}
+
+/// applier שנכשל ב-SQLITE_BUSY אמיתי מחיבור מתחרה, בצעד היעד [busyToVersion]
+/// (או בכל צעד); שאר הצעדים מוחלים כרגיל.
+class _BusyApplier extends PatchApplier {
+  const _BusyApplier({this.busyToVersion});
+
+  final int? busyToVersion;
+
+  @override
+  PatchApplyResult apply({
+    required String dbPath,
+    required String patchPath,
+    required DeltaManifest manifest,
+    bool verifyFromHash = true,
+    bool checkForeignKeys = true,
+    bool verifyToHash = true,
+    void Function(String stage)? onStage,
+    void Function(int hashedBytes, int totalBytes)? onVerifyProgress,
+    void Function(int rowsDone, int rowsTotal)? onApplyProgress,
+    int? verifyTotalBytesHint,
+    Map<String, int>? verifyTableBytesHint,
+    bool enablePartialTableVerification = false,
+  }) {
+    if (busyToVersion != null && manifest.toVersion != busyToVersion) {
+      return super.apply(
+        dbPath: dbPath,
+        patchPath: patchPath,
+        manifest: manifest,
+        verifyFromHash: verifyFromHash,
+        checkForeignKeys: checkForeignKeys,
+        verifyToHash: verifyToHash,
+        onStage: onStage,
+        onVerifyProgress: onVerifyProgress,
+        onApplyProgress: onApplyProgress,
+        verifyTotalBytesHint: verifyTotalBytesHint,
+        verifyTableBytesHint: verifyTableBytesHint,
+        enablePartialTableVerification: enablePartialTableVerification,
+      );
+    }
+    onStage?.call('upserts');
+    final holder = sqlite3.sqlite3.open(dbPath)..execute('BEGIN EXCLUSIVE');
+    try {
+      final competitor = sqlite3.sqlite3.open(dbPath)
+        ..execute('PRAGMA busy_timeout = 0');
+      try {
+        competitor.execute('BEGIN IMMEDIATE');
+      } finally {
+        competitor.close();
+      }
+    } finally {
+      holder
+        ..execute('ROLLBACK')
+        ..close();
+    }
+    throw StateError('המתחרה היה אמור להיכשל ב-SQLITE_BUSY');
+  }
 }
 
 class _ThrowingRefreshService extends LibraryRuntimeRefreshService {

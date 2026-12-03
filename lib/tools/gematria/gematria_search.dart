@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'dart:convert';
 import 'dart:isolate';
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:otzaria/data/data_providers/book_database_resolver.dart';
 import 'package:otzaria/data/data_providers/sqlite_data_provider.dart';
@@ -117,10 +119,6 @@ class GimatriaSearch {
   static final RegExp _namedEntityRe = RegExp(r'&[a-zA-Z]+;');
   static final RegExp _decimalEntityRe = RegExp(r'&#\d+;');
   static final RegExp _hexEntityRe = RegExp(r'&#x[0-9a-fA-F]+;');
-  static final RegExp _headingCaptureRe = RegExp(
-    r'<h([1-6])[^>]*>(.*?)</h\1>',
-    dotAll: true,
-  );
 
   static const int _alef = 0x05D0;
 
@@ -340,21 +338,18 @@ class GimatriaSearch {
           final book = await searchRepository.getBook(bookId);
           if (book == null) continue;
 
-          // Get all lines for this book
-          final lines = await searchRepository.getLines(
-            bookId,
-            0,
-            book.totalLines - 1,
-          );
+          final lines = await database.lineDao
+              .selectIndexedContentByBookIdRange(
+                bookId,
+                0,
+                book.totalLines - 1,
+              );
 
           // Get TOC entries for path extraction
           final tocEntries = await searchRepository.getBookTocs(bookId);
 
-          String pathAt(int lineIndex) => extractPathFromTocEntries(
-            currentLineIndex: lineIndex,
-            bookTitle: book.title,
-            tocEntries: tocEntries,
-          );
+          late final tocPaths = _TocPaths(book.title, tocEntries);
+          String pathAt(int lineIndex) => tocPaths.pathAt(lineIndex);
 
           for (final line in lines) {
             final reachedLimit = _scanLine(
@@ -430,6 +425,7 @@ class GimatriaSearch {
       return false;
     }
 
+    late final path = pathAt(lineIndex);
     final wordValues = words
         .map((w) => gimatria(w, method: gematriaMethod))
         .toList();
@@ -464,7 +460,7 @@ class GimatriaSearch {
               file: file,
               line: lineIndex + 1,
               text: _cleanHtml(words.sublist(start, end).join(' ')),
-              path: pathAt(lineIndex),
+              path: path,
               verseNumber: verseNumber,
               contextBefore: contextStart < start
                   ? words.sublist(contextStart, start).join(' ')
@@ -493,50 +489,7 @@ class GimatriaSearch {
     required String bookTitle,
     required List<TocEntry> tocEntries,
   }) {
-    if (tocEntries.isEmpty) {
-      return '';
-    }
-
-    TocEntry? bestEntry;
-    for (final entry in tocEntries) {
-      final lineIndex = entry.lineIndex;
-      if (lineIndex == null || lineIndex > currentLineIndex) {
-        continue;
-      }
-
-      if (bestEntry == null ||
-          lineIndex > bestEntry.lineIndex! ||
-          (lineIndex == bestEntry.lineIndex! &&
-              entry.level > bestEntry.level)) {
-        bestEntry = entry;
-      }
-    }
-
-    if (bestEntry == null) {
-      return '';
-    }
-
-    final tocEntriesById = {
-      for (final entry in tocEntries) entry.id: entry,
-    };
-
-    final pathParts = <String>[];
-    TocEntry? current = bestEntry;
-    while (current != null) {
-      final text = _cleanHtml(current.text);
-      if (text.isNotEmpty && text != bookTitle) {
-        pathParts.insert(0, text);
-      }
-
-      final parentId = current.parentId;
-      current = parentId == null ? null : tocEntriesById[parentId];
-    }
-
-    if (pathParts.isEmpty) {
-      return bookTitle;
-    }
-
-    return <String>[bookTitle, ...pathParts].join(', ');
+    return _TocPaths(bookTitle, tocEntries).pathAt(currentLineIndex);
   }
 
   /// Legacy file-based search (fallback)
@@ -574,7 +527,8 @@ class GimatriaSearch {
           debugPrint('Scanning file: ${file.path} (lines: ${lines.length})');
         }
 
-        String pathAt(int lineIndex) => _extractPathFromLines(lines, lineIndex);
+        late final headingPaths = _LegacyHeadingPaths(lines);
+        String pathAt(int lineIndex) => headingPaths.pathAt(lineIndex);
 
         for (int i = 0; i < lines.length; i++) {
           final reachedLimit = _scanLine(
@@ -601,47 +555,6 @@ class GimatriaSearch {
       if (found.length >= fileLimit) break;
     }
     return found;
-  }
-
-  /// מחלץ את הנתיב ההיררכי (כותרות) מהשורות שלפני המיקום הנוכחי
-  static String _extractPathFromLines(List<String> lines, int currentIndex) {
-    final Map<int, String> lastHeaderByLevel = {};
-
-    // סריקה אחורה מהמיקום הנוכחי
-    for (int i = currentIndex; i >= 0; i--) {
-      // אם מצאנו כותרות מספיק, אפשר לעצור
-      if (lastHeaderByLevel.containsKey(1) &&
-          lastHeaderByLevel.containsKey(2) &&
-          lastHeaderByLevel.containsKey(3)) {
-        break;
-      }
-
-      final line = lines[i];
-      for (final match in _headingCaptureRe.allMatches(line)) {
-        try {
-          final level = int.parse(match.group(1)!);
-          final text = _cleanHtml(match.group(2)!);
-
-          // שומרים רק את הכותרת הראשונה שנמצאה עבור כל רמה
-          if (!lastHeaderByLevel.containsKey(level) && text.isNotEmpty) {
-            lastHeaderByLevel[level] = text;
-          }
-        } catch (_) {
-          // התעלם אם תגית ה-h אינה תקינה
-        }
-      }
-    }
-
-    if (lastHeaderByLevel.isEmpty) return '';
-
-    // הרכבת הנתיב לפי סדר הרמות
-    final sortedLevels = lastHeaderByLevel.keys.toList()..sort();
-    final parts = <String>[];
-    for (final level in sortedLevels) {
-      parts.add(lastHeaderByLevel[level]!);
-    }
-
-    return parts.join(', ');
   }
 
   /// מילות השורה לסריקה, אחרי הסרת HTML. הפיצול מדלג על רווחים כפולים, ולכן
@@ -696,5 +609,121 @@ class GimatriaSearch {
     cleaned = cleaned.replaceAll(_namedEntityRe, '');
     cleaned = cleaned.replaceAll(_decimalEntityRe, '');
     return cleaned.replaceAll(_hexEntityRe, '');
+  }
+}
+
+class _LegacyHeadingPaths {
+  static final _headingCaptureRe = RegExp(
+    r'<h([1-6])[^>]*>(.*?)</h\1>',
+    dotAll: true,
+  );
+
+  final List<String> _lines;
+  final _headingLines = List<int>.filled(6, -1);
+  final _headingTitles = List<String>.filled(6, '');
+  int _previousLine = -1;
+  String _path = '';
+
+  _LegacyHeadingPaths(this._lines);
+
+  int get _oldestPrimaryHeadingLine =>
+      math.min(_headingLines[0], math.min(_headingLines[1], _headingLines[2]));
+
+  String pathAt(int lineIndex) {
+    assert(lineIndex >= _previousLine);
+    var headingsChanged = false;
+    // הכותרות עד ההתאמה הקודמת כבר ידועות. בודקים רק שורות חדשות.
+    for (var i = lineIndex; i > _previousLine; i--) {
+      final line = _lines[i];
+      if (!line.contains('<h')) continue;
+      for (final match in _headingCaptureRe.allMatches(line)) {
+        final level = int.parse(match.group(1)!) - 1;
+        if (_headingLines[level] > _previousLine) continue;
+        final title = GimatriaSearch._cleanHtml(match.group(2)!);
+        if (title.isEmpty) continue;
+        _headingLines[level] = i;
+        _headingTitles[level] = title;
+        headingsChanged = true;
+      }
+      if (_oldestPrimaryHeadingLine > _previousLine) break;
+    }
+    _previousLine = lineIndex;
+
+    if (headingsChanged) {
+      // הסריקה לאחור נעצרת אחרי שנמצאו רמות 1–3. כותרת ישנה יותר לא מוצגת.
+      final cutoff = math.max(0, _oldestPrimaryHeadingLine);
+      _path = [
+        for (var level = 0; level < _headingLines.length; level++)
+          if (_headingLines[level] >= cutoff) _headingTitles[level],
+      ].join(', ');
+    }
+    return _path;
+  }
+}
+
+class _TocPaths {
+  final String _bookTitle;
+  final _entriesById = <int, TocEntry>{};
+  final _pathsByHeading = <int, String>{};
+  late final List<TocEntry> _headings;
+
+  _TocPaths(this._bookTitle, List<TocEntry> entries) {
+    final bestByLine = <int, TocEntry>{};
+    var isOrdered = true;
+    int? previousLine;
+    for (final entry in entries) {
+      _entriesById[entry.id] = entry;
+      final lineIndex = entry.lineIndex;
+      if (lineIndex == null) continue;
+      if (previousLine != null && lineIndex < previousLine) isOrdered = false;
+      previousLine = lineIndex;
+
+      final previous = bestByLine[lineIndex];
+      // ברמות שוות נשמרת הכותרת הראשונה כמו בסריקה של ה-TOC.
+      if (previous == null || entry.level > previous.level) {
+        bestByLine[lineIndex] = entry;
+      }
+    }
+    _headings = bestByLine.values.toList();
+    if (!isOrdered) {
+      _headings.sort((a, b) => a.lineIndex!.compareTo(b.lineIndex!));
+    }
+  }
+
+  String pathAt(int lineIndex) {
+    var low = 0;
+    var high = _headings.length;
+    while (low < high) {
+      final middle = low + ((high - low) >> 1);
+      if (_headings[middle].lineIndex! <= lineIndex) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    if (low == 0) return '';
+
+    final headingIndex = low - 1;
+    return _pathsByHeading.putIfAbsent(
+      headingIndex,
+      () => _formatPath(_headings[headingIndex]),
+    );
+  }
+
+  String _formatPath(TocEntry heading) {
+    final parts = <String>[];
+    TocEntry? current = heading;
+    while (current != null) {
+      final text = GimatriaSearch._cleanHtml(current.text);
+      if (text.isNotEmpty && text != _bookTitle) {
+        parts.add(text);
+      }
+
+      final parentId = current.parentId;
+      current = parentId == null ? null : _entriesById[parentId];
+    }
+
+    parts.add(_bookTitle);
+    return parts.reversed.join(', ');
   }
 }

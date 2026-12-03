@@ -8,9 +8,7 @@ import 'package:otzaria/theme/app_focus_ring.dart';
 import 'package:otzaria/theme/app_seed_colors.dart';
 import 'package:otzaria/theme/app_shadows.dart';
 import 'package:otzaria/theme/app_surface_colors.dart';
-import 'package:otzaria/theme/app_surfaces.dart';
 import 'package:otzaria/theme/app_tokens.dart';
-import 'package:otzaria/theme/layout_tokens.dart';
 
 export 'package:otzaria_context_menu/otzaria_context_menu.dart'
     show AppMenuMetrics;
@@ -62,9 +60,11 @@ class AppThemeData {
         surfaceContainer: surfaces[3],
         surfaceContainerHigh: surfaces[4],
         surfaceContainerHighest: surfaces[5],
-        secondaryContainer: variant == AppThemeVariant.white
-            ? whiteSelectedFill
-            : null,
+        secondaryContainer: switch (variant) {
+          AppThemeVariant.white => whiteSelectedFill,
+          AppThemeVariant.parchment => parchmentSelectedFill,
+          AppThemeVariant.standard => null,
+        },
       );
     }
     return scheme;
@@ -75,6 +75,22 @@ class AppThemeData {
   /// ‏8% מעל לבן, ED), כדי ש"נבחר" ו"בריחוף" לא יתמזגו, ובכל מקום שבו
   /// "נבחר" נשען רק על הצבע הוא מסומן גם בקו ([AppSurfaceColors.selectedBorder]).
   static const Color whiteSelectedFill = Color(0xFFE0E0E0);
+
+  /// צבע הבחירה (secondaryContainer) של "פרגמנט" בבהיר. מה ש-tonalSpot הפיק
+  /// מהזרע היה ורדרד (FFDBCC) ובאותה בהירות כמו הלוח, 1.01:1 ממנו, והשורה
+  /// הנבחרת כמעט לא נבדלה מהרקע. חול כהה יותר, בגוון הערכה: 1.31:1 מהלוח
+  /// ו-1.44:1 מהקריאה והכרטיס (בדומה ל-1.32:1 של [whiteSelectedFill] מהלבן),
+  /// וטקסט הבחירה (onSecondaryContainer) 5.60:1, מעל סף 4.5:1.
+  static const Color parchmentSelectedFill = Color(0xFFD8C6A3);
+
+  /// צבע בחירת הטקסט (`TextSelectionThemeData.selectionColor`): הצבע הראשי
+  /// בשקיפות לפי בהירות. ברירת המחדל של Flutter, primary ב-40%, בכהה של סכמה
+  /// נייטרלית ("לבן", "אפור") כמעט לבנה, והטקסט מעליה ירד ל-3.24:1. ב-28% בכהה
+  /// הניגודיות הנמוכה ביותר על 14 הזרעים היא 4.76:1 (ב"לבן"); בבהיר 38%, כמו
+  /// שהיה בקירוב (הנמוכה ביותר 6.15:1).
+  static Color textSelection(ColorScheme cs) => cs.primary.withValues(
+    alpha: cs.brightness == Brightness.dark ? 0.28 : 0.38,
+  );
 
   static const Map<AppThemeVariant, List<Color>> _lightSurfaces = {
     // "לבן" בסגנון Windows הקלאסי (#2850): הקריאה לבנה, והסרגלים, החלוניות
@@ -164,8 +180,11 @@ class AppThemeData {
       colorScheme: cs,
       textTheme: textTheme,
       // סרגל הניווט התחתון בטלפון: 64 ולא 80, ותווית לכל יעד (q12 Q8, ss6).
-      navigationBarTheme: const NavigationBarThemeData(
-        height: LayoutConstraints.bottomNavigationBarHeight,
+      // במצומצם 48 בלי תוויות (#4787).
+      navigationBarTheme: NavigationBarThemeData(
+        height: AppDensity(
+          isCompact: compactMenuMode,
+        ).bottomNavigationBarHeight,
       ),
       // כרטיס: מסגרת ולא צל (DD-12).
       cardTheme: CardThemeData(
@@ -175,14 +194,12 @@ class AppThemeData {
           side: BorderSide(color: cs.outlineVariant),
         ),
       ),
-      // כפתור אייקון בלבד עגול (DD-04, q9 שאלה 3). כפתור אייקון עם רקע גלוי
-      // משלו (filled, filledTonal או backgroundColor) קובע roundedShape בעצמו
-      // ונשאר 8 (q10 שאלה 22). components_contract_test בודק את שניהם.
+      // גם כפתור אייקון בלבד בפינות 8, כמו שאר הכפתורים (DD-04).
       iconButtonTheme: IconButtonThemeData(
         style: _hoverButtonStyle(
           cs,
           cs.primary,
-        ).copyWith(shape: const WidgetStatePropertyAll(CircleBorder())),
+        ).copyWith(shape: const WidgetStatePropertyAll(AppTokens.roundedShape)),
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: _hoverButtonStyle(cs, cs.onPrimary),
@@ -194,8 +211,12 @@ class AppThemeData {
         style: _hoverButtonStyle(cs, cs.primary),
       ),
       tabBarTheme: _tabBarTheme(cs),
+      textSelectionTheme: TextSelectionThemeData(
+        selectionColor: textSelection(cs),
+      ),
       segmentedButtonTheme: _segmentedButtonTheme(cs, surfaces.selectedBorder),
       tooltipTheme: _tooltipTheme(cs, regionBorder: regionBorder),
+      switchTheme: _switchTheme(cs),
       // פס גלילה: עובי קבוע גם בריחוף, כדי שהרצועה של AppScrollbar תכיל
       // אותו תמיד, ופינות בחצי העובי (q10 Q10).
       scrollbarTheme: const ScrollbarThemeData(
@@ -230,7 +251,7 @@ class AppThemeData {
     );
     return theme.copyWith(
       dialogTheme: DialogThemeData(
-        barrierColor: AppSurfaces.scrim(cs),
+        barrierColor: scrim(cs),
         backgroundColor: cs.surfaceContainerHigh,
         // "לבן": מסגרת דקה סביב הדיאלוג (#2850).
         shape: raisedShape(regionBorder),
@@ -272,6 +293,9 @@ class AppThemeData {
     required bool compactMenuMode,
     AppThemeVariant variant = AppThemeVariant.standard,
   }) => light(cs, compactMenuMode: compactMenuMode, variant: variant);
+
+  /// ההחשכה מאחורי דיאלוג וחלונית צפה (DD-12). קוראים דרך `AppSurfaces.scrim`.
+  static Color scrim(ColorScheme cs) => cs.scrim.withAlpha(0x22);
 
   /// צורת משטח מוגבה (דיאלוג, תפריט): פינות 8, וב"לבן" בבהיר מסגרת בקו
   /// האזורים ([AppSurfaceColors.regionBorder], ‏#2850). [regionBorder] null —
@@ -329,11 +353,46 @@ class AppThemeData {
     );
   }
 
+  /// מתג M3 (https://m3.material.io/components/switch/specs): אגודל
+  /// `onPrimary` על `primary` כשדלוק, `outline` על `surfaceContainerHighest`
+  /// עם מסגרת כשכבוי.
+  static SwitchThemeData _switchTheme(ColorScheme cs) => SwitchThemeData(
+    thumbColor: WidgetStateProperty.resolveWith((s) {
+      if (s.contains(WidgetState.disabled)) {
+        return cs.onSurface.withValues(alpha: 0.38);
+      }
+      if (s.contains(WidgetState.selected)) return cs.onPrimary;
+      return cs.outline;
+    }),
+    trackColor: WidgetStateProperty.resolveWith((s) {
+      if (s.contains(WidgetState.disabled)) {
+        return cs.surfaceContainerHighest.withValues(alpha: 0.12);
+      }
+      if (s.contains(WidgetState.selected)) return cs.primary;
+      return cs.surfaceContainerHighest;
+    }),
+    trackOutlineColor: WidgetStateProperty.resolveWith((s) {
+      if (s.contains(WidgetState.selected)) return Colors.transparent;
+      return cs.outline;
+    }),
+  );
+
+  /// רוחב מרבי של tooltip: טקסט ארוך עובר שורה בעמודת קריאה, ולא נפרס בשורה
+  /// אחת על כל החלון (#5250). קצר מזה נשאר ברוחב התוכן.
+  static const double _tooltipMaxWidth = 420;
+
   static TooltipThemeData _tooltipTheme(
     ColorScheme cs, {
     required Color? regionBorder,
   }) {
     return TooltipThemeData(
+      // minHeight כמו ברירת המחדל של Flutter, שה-theme מחליף כשיש לו constraints.
+      constraints: BoxConstraints(
+        minHeight: _isDesktopPlatform(defaultTargetPlatform) ? 24 : 32,
+        maxWidth: _tooltipMaxWidth,
+      ),
+      textAlign: TextAlign.center,
+      margin: const EdgeInsets.symmetric(horizontal: AppTokens.spaceSM),
       decoration: BoxDecoration(
         color: cs.surfaceContainerHigh,
         borderRadius: AppTokens.borderRadiusAll,
@@ -344,7 +403,11 @@ class AppThemeData {
         ),
         boxShadow: AppShadows.floating(cs),
       ),
-      textStyle: TextStyle(color: cs.onSurface),
+      textStyle: TextStyle(
+        fontFamily: uiFontFamily,
+        fontFamilyFallback: uiFontFamilyFallback,
+        color: cs.onSurface,
+      ),
     );
   }
 

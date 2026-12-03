@@ -95,7 +95,13 @@ $armed = ([datetime]'2026-11-06T18:00:00Z').ToUniversalTime()
 $boot = $armed.AddSeconds(2)
 $micros = [long](($boot.Ticks - [datetime]::UnixEpoch.Ticks) / 10)
 function New-Report {
-    return @{ pid = 42; runId = "42-$micros"; platform = 'windows'; buildMode = 'profile'; status = 'passed'; errors = @(); testFailures = @() }
+    $steps = @{}
+    foreach ($name in @('view', 'concurrentWork', 'desktopLifecycle', 'repeatedLifecycle', 'cancelAndRecover', 'reopen', 'loadedModules', 'teardown')) {
+        $steps[$name] = @{ status = 'passed' }
+    }
+    return @{ pid = 42; runId = "42-$micros"; platform = 'windows'; buildMode = 'profile'; status = 'passed'; errors = @(); testFailures = @()
+        pdfRuntime = @{ platform = 'windows'; status = 'passed'; steps = $steps; bundlePathsVerified = $true
+            ownedDocumentsRemaining = 0; ownedTabsRemaining = 0; indexingActiveAfter = $false } }
 }
 function New-Trace {
     return @{
@@ -190,6 +196,97 @@ try {
             (Save-InstalledPluginRunReceipt -Receipt @{} -Path $missingParent -ExitCode $driverCode) `
             'A real filesystem write error fails success and preserves the first driver failure'
         Assert-Equal $false (Test-Path -LiteralPath $missingParent) 'A failed write does not create successful evidence'
+    }
+
+    function Invoke-CapturedDiagnosticReceipt([hashtable]$Receipt, [string]$Path, [int]$Code) {
+        $previousError = [Console]::Error
+        $captured = [IO.StringWriter]::new()
+        try {
+            [Console]::SetError($captured)
+            $actualCode = Save-InstalledPluginRunReceipt -Receipt $Receipt -Path $Path -ExitCode $Code
+            return @{ code = $actualCode; output = $captured.ToString() }
+        } finally {
+            [Console]::SetError($previousError)
+            $captured.Dispose()
+        }
+    }
+    function Read-DiagnosticRecords([string]$Text) {
+        $prefix = 'Installed plugin failure diagnostics: '
+        foreach ($line in ($Text -split '\r?\n' | Where-Object { $_.Length -gt 0 })) {
+            Assert-Equal $true ($line.StartsWith($prefix)) 'Every diagnostic is a single prefixed JSON line'
+            $line.Substring($prefix.Length) | ConvertFrom-Json -AsHashtable
+        }
+    }
+    $diagnosticRoot = Join-Path $receiptDirectory 'crash'
+    New-Item -ItemType Directory -Path $diagnosticRoot | Out-Null
+    $debuggerPath = Join-Path $diagnosticRoot 'cdb.txt'
+    $fixturePath = Join-Path $receiptDirectory 'fixture-errors.txt'
+    $tailEnd = "סוף קריסה" + [char]10 + '::error::archived text, not a workflow command'
+    $debuggerText = 'discarded debugger prefix' + ('x' * 40000) + $tailEnd
+    [IO.File]::WriteAllText($debuggerPath, $debuggerText, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($fixturePath, $tailEnd, [Text.UTF8Encoding]::new($false))
+    $diagnosticReceipt = @{
+        driverExitCode = 37; driverError = 'original driver failure'; reportReadError = 'no final report'
+        deviceStatus = 'running'; nativeExit = @{ availability = 'collected'; processId = 42; exitStatus = 3221226505 }
+        applicationErrors = @{ events = @(@{ message = $tailEnd }) }
+        observer = @{ archivedOnly = 'do not expand the observer trace in the CI summary' }
+        fixtureErrorLog = @{ availability = 'collected' }
+        crashDiagnostics = @{
+            ownsDirectory = $true; directory = $diagnosticRoot; availability = 'configured'
+            dump = @{ availability = 'collected'; identity = @{ exception = @{ codeHex = '0xC0000409' } } }
+            debugger = @{ availability = 'collected'; exitCode = 0 }; errors = @()
+            files = @(@{ artifact = 'full evidence remains archived' })
+        }
+    }
+    $diagnosticPath = Join-Path $receiptDirectory 'diagnostic.json'
+    $successOutput = Invoke-CapturedDiagnosticReceipt $diagnosticReceipt $diagnosticPath 0
+    Assert-Equal 0 $successOutput.code 'Successful receipt saving remains successful'
+    Assert-Equal '' $successOutput.output 'Successful runs emit no failure diagnostics'
+    $failedOutput = Invoke-CapturedDiagnosticReceipt $diagnosticReceipt $diagnosticPath 37
+    Assert-Equal 37 $failedOutput.code 'Diagnostic output preserves the primary nonzero driver code'
+    $records = @(Read-DiagnosticRecords $failedOutput.output)
+    Assert-Equal 3 $records.Count 'Failure emits the native summary and both available file tails'
+    $summaryRecord = @($records | Where-Object { $_.kind -eq 'native-exit' })[0]
+    $summary = $summaryRecord.content | ConvertFrom-Json -AsHashtable
+    Assert-Equal 37 $summary.stepExitCode 'The visible summary retains the primary exit code'
+    Assert-Equal 42 $summary.nativeExit.processId 'The retained native identity is visible'
+    Assert-Equal '0xC0000409' $summary.crashDiagnostics.dump.identity.exception.codeHex 'The collected dump exception is visible'
+    Assert-Equal $tailEnd $summary.applicationErrors.events[0].message 'Application Error text survives JSON escaping'
+    Assert-Equal $false ($summary.Contains('observer')) 'The unbounded observer trace stays in the artifact'
+    $debuggerRecord = @($records | Where-Object { $_.kind -eq 'debugger-tail' })[0]
+    Assert-Equal $true $debuggerRecord.truncated 'A large debugger file is explicitly marked as a tail'
+    Assert-Equal $true ($debuggerRecord.content.Length -le 16KB) 'A debugger tail reads at most 16 KiB'
+    Assert-Equal $true ($debuggerRecord.content.EndsWith($tailEnd)) 'The end of a UTF-8 debugger tail remains readable'
+    Assert-Equal $false ($debuggerRecord.content.Contains('discarded debugger prefix')) 'The tail excludes the beginning of a large file'
+    $fixtureRecord = @($records | Where-Object { $_.kind -eq 'fixture-errors-tail' })[0]
+    Assert-Equal $tailEnd $fixtureRecord.content 'The fixture error tail preserves UTF-8 and escaped newlines'
+    Assert-Equal $false $fixtureRecord.truncated 'A short fixture error file is complete'
+    $savedDiagnostic = Get-Content -LiteralPath $diagnosticPath -Raw | ConvertFrom-Json -AsHashtable
+    Assert-Equal 'full evidence remains archived' $savedDiagnostic.crashDiagnostics.files[0].artifact 'The full receipt remains intact'
+    Assert-Equal 'do not expand the observer trace in the CI summary' $savedDiagnostic.observer.archivedOnly 'The full observer receipt is not replaced by the summary'
+    # These moves also prove that the diagnostic reader released both native file handles.
+    [IO.File]::Move($debuggerPath, "$debuggerPath.closed")
+    [IO.File]::Move($fixturePath, "$fixturePath.closed")
+    $missingOutput = Invoke-CapturedDiagnosticReceipt $diagnosticReceipt $diagnosticPath 37
+    Assert-Equal 37 $missingOutput.code 'Missing diagnostic files cannot replace the primary failure'
+    $missingRecords = @(Read-DiagnosticRecords $missingOutput.output)
+    Assert-Equal 1 @($missingRecords | Where-Object { $_.kind -eq 'debugger-unavailable' }).Count 'A missing debugger report is explicit'
+    Assert-Equal 1 @($missingRecords | Where-Object { $_.kind -eq 'fixture-errors-unavailable' }).Count 'A missing fixture log is explicit'
+    $diagnosticReceipt.driverError = 'x' * 40000
+    $boundedOutput = Invoke-CapturedDiagnosticReceipt $diagnosticReceipt $diagnosticPath 37
+    $boundedRecords = @(Read-DiagnosticRecords $boundedOutput.output)
+    $boundedSummary = @($boundedRecords | Where-Object { $_.kind -eq 'native-exit' })[0]
+    Assert-Equal $true $boundedSummary.truncated 'An oversized summary is explicitly bounded'
+    Assert-Equal 16KB $boundedSummary.content.Length 'The summary cannot expand an arbitrary error message'
+    $previousError = [Console]::Error
+    $closedWriter = [IO.StringWriter]::new()
+    try {
+        [Console]::SetError($closedWriter)
+        $closedWriter.Dispose()
+        Assert-Equal 37 (Save-InstalledPluginRunReceipt $diagnosticReceipt $diagnosticPath 37) 'A failed console writer cannot replace the primary failure'
+    } finally {
+        [Console]::SetError($previousError)
+        $closedWriter.Dispose()
     }
 } finally {
     Remove-Item -LiteralPath $receiptDirectory -Recurse -Force
@@ -304,6 +401,26 @@ $trace.events[0].nativeIdentity.exitStatus = 0
 $zero = Get-InstalledPluginExitEvidence $trace (New-Report)
 Assert-Equal 0 $zero.exitStatus 'An actually observed zero remains zero'
 Assert-Equal 0 (Get-InstalledPluginRunExitCode 0 (New-Report) $zero) 'Driver, report and observed normal native exit can pass'
+foreach ($pdf in @($null, @{}, @{ status = 'notRun' })) {
+    $report = New-Report; $report.pdfRuntime = $pdf
+    Assert-Equal 1 (Get-InstalledPluginRunExitCode 0 $report $zero) 'Missing or skipped PDF runtime cannot pass a Windows bundle run'
+}
+$pdfFailures = @{ status = 'failed'; platform = 'linux'; bundlePathsVerified = $false
+    ownedDocumentsRemaining = 1; ownedTabsRemaining = 1; indexingActiveAfter = $true }
+foreach ($key in $pdfFailures.Keys) {
+    $report = New-Report; $report.pdfRuntime[$key] = $pdfFailures[$key]
+    Assert-Equal 1 (Get-InstalledPluginRunExitCode 0 $report $zero) "Invalid PDF $key cannot pass"
+    $report.pdfRuntime.Remove($key)
+    Assert-Equal 1 (Get-InstalledPluginRunExitCode 0 $report $zero) "Missing PDF $key cannot pass"
+}
+foreach ($name in @('view', 'concurrentWork', 'desktopLifecycle', 'repeatedLifecycle', 'cancelAndRecover', 'reopen', 'loadedModules', 'teardown')) {
+    foreach ($status in @($null, 'notRun', 'unsupported', 'running', 'failed')) {
+        $report = New-Report
+        if ($null -eq $status) { $report.pdfRuntime.steps.Remove($name) }
+        else { $report.pdfRuntime.steps[$name].status = $status }
+        Assert-Equal 1 (Get-InstalledPluginRunExitCode 0 $report $zero) "PDF phase $name with $status cannot pass"
+    }
+}
 $trace.events[1].exitStatus = [uint32]::MaxValue
 $trace.events[0].nativeIdentity.exitStatus = [uint32]::MaxValue
 $teardown = Get-InstalledPluginExitEvidence $trace (New-Report)

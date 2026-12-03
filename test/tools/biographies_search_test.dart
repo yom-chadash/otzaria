@@ -2,8 +2,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/tools/biographies/models/biography.dart';
 import 'package:otzaria/tools/biographies/repository/biographies_repository.dart';
 
-Biography _bio(String name, {List<String> appelations = const []}) =>
-    Biography(id: name, name: name, knownAs: appelations);
+Biography _bio(
+  String name, {
+  List<String> appelations = const [],
+  List<String> works = const [],
+}) => Biography(
+  id: name,
+  name: name,
+  knownAs: appelations,
+  works: [for (final title in works) BiographyWork(title: title)],
+);
 
 void main() {
   group('BiographiesRepository.filter', () {
@@ -70,12 +78,262 @@ void main() {
       expect(BiographiesRepository.filter(hebrew, 'הרמב"ם'), hebrew);
     });
 
+    test('מוצא תואר עם או בלי ה״א הידיעה (issue #5550)', () {
+      final entries = [
+        _bio('רבי שבתי הכהן', appelations: ['הש"ך']),
+        _bio('רבי שבתי סופר'),
+        _bio('שבתי כהן מוורשה'),
+      ];
+
+      // הכתיב המקורי מקבל קדימות.
+      expect(
+        BiographiesRepository.filter(entries, 'שבתי כהן').map((b) => b.name),
+        ['שבתי כהן מוורשה', 'רבי שבתי הכהן'],
+      );
+      // כשה״א הידיעה מופיעה בשאילתה, אין הרחבה לכתיב בלעדיה.
+      expect(
+        BiographiesRepository.filter(entries, 'שבתי הכהן').map((b) => b.name),
+        ['רבי שבתי הכהן'],
+      );
+    });
+
+    test('תואר מקביל נתמך גם בכינוי ובין מילים המחוברות במקף', () {
+      final entries = [
+        _bio('שם אחר', appelations: ['ברוך־הכהן']),
+        _bio('הכהן ברוך'),
+        _bio('ברוך הכהן־גדול'),
+        _bio('ברוך הכהןד'),
+        _bio('ברוך יהודה הכהן'),
+      ];
+
+      expect(
+        BiographiesRepository.filter(entries, 'ברוך כהן').map((b) => b.name),
+        ['ברוך הכהן־גדול', 'שם אחר'],
+      );
+    });
+
+    test('ההתאמה המורחבת דורשת מילים נפרדות בסדר השאילתה', () {
+      final entries = [
+        _bio('רבי שבתי הכהן'),
+        _bio('משה אבן עזרא'),
+        _bio('רבינו משה בן מימון'),
+        _bio('רבי יהודה לל'),
+        _bio('רבי יחיאל הלל'),
+        _bio("רבי לוי יצחק מברדיצ'ב"),
+      ];
+
+      for (final query in ['כהן כהן', 'בן משה', 'יהודה הלל', 'רבי הלוי']) {
+        expect(BiographiesRepository.filter(entries, query), isEmpty);
+      }
+    });
+
     test('בדירוג שווה ממוין לפי שם', () {
       final entries = [_bio('אב יוסף'), _bio('אב דוד')];
       expect(BiographiesRepository.filter(entries, 'אב').map((b) => b.name), [
         'אב דוד',
         'אב יוסף',
       ]);
+    });
+  });
+
+  group('כתיב חלופי בחיפוש ביוגרפיות (issue #6432)', () {
+    test('שם עם גרשיים נמצא גם בלעדיהם בשני הכיוונים', () {
+      for (final spelling in ['רמב"ם', 'רמב״ם', "רמב'ם", 'רמב׳ם']) {
+        final quoted = [_bio(spelling)];
+        final unquoted = [_bio('רמבם')];
+        expect(BiographiesRepository.filter(quoted, 'רמבם'), quoted);
+        expect(BiographiesRepository.filter(unquoted, spelling), unquoted);
+      }
+    });
+
+    test('השאילתה המצולמת רמבם מוצאת את הכינוי הרמב״ם', () {
+      final entries = [
+        _bio('רבינו משה בן מימון', appelations: ['הרמב"ם', 'הנשר הגדול']),
+        _bio('רבי משה בן נחמן', appelations: ['הרמב"ן']),
+      ];
+      expect(BiographiesRepository.filter(entries, 'רמבם'), [entries.first]);
+    });
+
+    test('משה רבנו ומשה רבינו תואמים בשני הכיוונים', () {
+      final full = [_bio('משה רבינו')];
+      final missing = [_bio('משה רבנו')];
+      expect(BiographiesRepository.filter(full, 'משה רבנו'), full);
+      expect(BiographiesRepository.filter(missing, 'משה רבינו'), missing);
+    });
+
+    test('כתיב מלא וחסר נתמך בכינוי בתוך רצף מילים', () {
+      final entries = [
+        _bio('שם אחר', appelations: ['רבי יצחק הורביץ']),
+      ];
+      expect(
+        BiographiesRepository.filter(entries, 'יצחק הורוביץ'),
+        entries,
+      );
+    });
+
+    test('גרשיים וכתיב חלופי נתמכים גם בשם חיבור', () {
+      final entries = [
+        _bio('מחבר אחד', works: ['שו"ת קיצור הלכות']),
+      ];
+      expect(BiographiesRepository.filter(entries, 'שות קצור הלכות'), entries);
+    });
+
+    test('כל התוצאות הקיימות שומרות על הסדר לפני התוספות', () {
+      final entries = [
+        _bio('חדש', works: ['רמב"ם']),
+        _bio('רמב"ם'),
+        _bio('רבינו משה בן מימון', appelations: ['הרמב"ם']),
+        _bio('מחבר', works: ['רמבם']),
+        _bio('אב הרמבםא'),
+        _bio('אב רמבם'),
+        _bio('רמבם הקדוש'),
+        _bio('שם כינוי', appelations: ['רמבם']),
+        _bio('רמבם'),
+      ];
+      expect(
+        BiographiesRepository.filter(entries, 'רמבם').map((b) => b.name),
+        [
+          'רמבם',
+          'שם כינוי',
+          'רמבם הקדוש',
+          'אב רמבם',
+          'אב הרמבםא',
+          'מחבר',
+          'רמב"ם',
+          'רבינו משה בן מימון',
+          'חדש',
+        ],
+      );
+    });
+
+    test('ראשי תיבות של חכמים שונים אינם וריאנט כתיב', () {
+      for (final pair in [
+        ('מהר"ל', 'מהרי"ל'),
+        ('רדב״ז', 'רידב״ז'),
+        ('רמ"א', 'רא"ם'),
+      ]) {
+        expect(BiographiesRepository.filter([_bio(pair.$1)], pair.$2), isEmpty);
+        expect(BiographiesRepository.filter([_bio(pair.$2)], pair.$1), isEmpty);
+      }
+    });
+
+    test('גרשיים בטוקן מונעים הרחבת כתיב לראשי תיבות של חכם אחר', () {
+      final entries = [
+        _bio('הרב"ש'),
+        _bio('הריב"ש'),
+        _bio('מהר"ח אור זרוע'),
+        _bio('מהרי"ח'),
+      ];
+      for (final query in ['הרב״ש', 'הרבש']) {
+        expect(BiographiesRepository.filter(entries, query), [entries[0]]);
+      }
+      for (final query in ['מהרי״ח', 'מהריח']) {
+        expect(BiographiesRepository.filter(entries, query), [entries[3]]);
+      }
+    });
+
+    test('כתיב חלופי אינו משנה סדר או מדלג על מילים', () {
+      final entries = [_bio('רבי משה רבינו')];
+      for (final query in ['רבנו משה', 'משה משה רבנו', 'רבי רבנו']) {
+        expect(BiographiesRepository.filter(entries, query), isEmpty);
+      }
+      expect(
+        BiographiesRepository.filter([_bio('משה בן רבינו')], 'משה רבנו'),
+        isEmpty,
+      );
+    });
+
+    test('אין הרחבה לשגיאת אות, ה״א הידיעה או מילים קצרות שונות', () {
+      for (final pair in [
+        ('משה רבני', 'משה רבנו'),
+        ('רבי יוסי הלוי', 'רבי יוסי לוי'),
+        ('רבי שבות', 'רבי שבת'),
+        ('רבי חיות', 'רבי חות'),
+        ('רבי דיינים', 'רבי דיינין'),
+      ]) {
+        expect(BiographiesRepository.filter([_bio(pair.$1)], pair.$2), isEmpty);
+      }
+    });
+
+    test('מקפים מפרידים טוקנים גם בשאילתות קצרות', () {
+      final entries = [_bio('אב')];
+      for (final query in ['-אב', 'אב־']) {
+        expect(BiographiesRepository.filter(entries, query), entries);
+      }
+    });
+
+    test('סימני regex נשארים טקסט מילולי', () {
+      final entries = [_bio('משה רבינו'), _bio('שם [מיוחד]')];
+      for (final query in ['.*', '^', '[', '(משה רבנו)', 'משה.*רבנו']) {
+        expect(
+          BiographiesRepository.filter(entries.take(1).toList(), query),
+          isEmpty,
+        );
+      }
+      expect(BiographiesRepository.filter(entries, '[מיוחד]'), [entries.last]);
+    });
+
+    test('ריבוי כינויים אינו מכפיל תוצאה ושאילתת גרשיים אינה ריקה', () {
+      final entries = [
+        _bio('רמב"ם', appelations: ['הרמב״ם', 'רמבם']),
+        _bio('אביי'),
+      ];
+      expect(BiographiesRepository.filter(entries, 'רמבם'), [entries.first]);
+      expect(BiographiesRepository.filter(entries, '"'), [entries.first]);
+      expect(BiographiesRepository.filter(entries, '   '), same(entries));
+    });
+  });
+
+  group('חיפוש ביוגרפיות לפי שם חיבור (issue #4274)', () {
+    test('שם ספר מוצא את מחברו', () {
+      final entries = [
+        _bio('רבי אליהו מווילנא'),
+        _bio('רבינו בחיי אבן פקודה', works: ['חובות הלבבות']),
+      ];
+
+      expect(
+        BiographiesRepository.filter(entries, 'חובות הלבבות').single.name,
+        'רבינו בחיי אבן פקודה',
+      );
+    });
+
+    test('התאמה בשם או בכינוי קודמת להתאמה בשם חיבור', () {
+      final entries = [
+        _bio('רבינו בחיי אבן פקודה', works: ['חובות']),
+        _bio('פלוני', appelations: ['בעל החובות']),
+        _bio('רבי חובות הגדול'),
+      ];
+
+      expect(
+        BiographiesRepository.filter(entries, 'חובות').map((b) => b.name),
+        ['רבי חובות הגדול', 'פלוני', 'רבינו בחיי אבן פקודה'],
+      );
+    });
+
+    test('בין החיבורים: מדויק < מתחיל ב- < מילה שלמה < מכיל', () {
+      final entries = [
+        _bio('ד', works: ['ספר הלבבותיו']),
+        _bio('ג', works: ['חובות הלבבות']),
+        _bio('ב', works: ['הלבבות והנפש']),
+        _bio('א', works: ['שיר', 'הלבבות']),
+      ];
+
+      expect(
+        BiographiesRepository.filter(entries, 'הלבבות').map((b) => b.name),
+        ['א', 'ב', 'ג', 'ד'],
+      );
+    });
+
+    test('גרשיים עבריים בשם החיבור תואמים מירכאות רגילות', () {
+      final entries = [
+        _bio('רבי יעקב בן אשר', works: ['ארבעה טורים', 'פירוש בעל הטורים']),
+        _bio('רבי חיים בן עטר', works: ['אוה״ח']),
+      ];
+
+      expect(
+        BiographiesRepository.filter(entries, 'אוה"ח').single.name,
+        'רבי חיים בן עטר',
+      );
     });
   });
 

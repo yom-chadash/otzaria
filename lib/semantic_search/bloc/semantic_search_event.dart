@@ -1,6 +1,7 @@
 import 'package:equatable/equatable.dart';
 import 'package:otzaria/semantic_search/models/semantic_availability.dart';
 import 'package:otzaria/semantic_search/models/semantic_model_identity.dart';
+import 'package:otzaria/semantic_search/models/semantic_update_frequency.dart';
 
 sealed class SemanticSearchEvent extends Equatable {
   const SemanticSearchEvent();
@@ -39,6 +40,16 @@ class SemanticDataRemovalRequested extends SemanticSearchEvent {
   const SemanticDataRemovalRequested();
 }
 
+/// המשתמש בחר מתי הנתונים מתעדכנים ברקע.
+class SemanticUpdateFrequencyChanged extends SemanticSearchEvent {
+  final SemanticUpdateFrequency frequency;
+
+  const SemanticUpdateFrequencyChanged(this.frequency);
+
+  @override
+  List<Object?> get props => [frequency];
+}
+
 /// המאגר דיווח על מצב זמינות חדש.
 class SemanticAvailabilityUpdated extends SemanticSearchEvent {
   final SemanticAvailability availability;
@@ -49,11 +60,7 @@ class SemanticAvailabilityUpdated extends SemanticSearchEvent {
   List<Object?> get props => [availability];
 }
 
-/// המשתמש בחר משפחת מודל אחרת; ההחלפה בפועל ממתינה לוקטורים תואמים.
-class SemanticModelChoiceChanged extends SemanticSearchEvent {
-  final SemanticModelChoice modelChoice;
-  const SemanticModelChoiceChanged(this.modelChoice);
-
-  @override
-  List<Object?> get props => [modelChoice];
+/// הממשק צריך את הספרים שיש להם וקטורים; נטענים כשהחיפוש החכם שמיש.
+class SemanticCoveredBooksRequested extends SemanticSearchEvent {
+  const SemanticCoveredBooksRequested();
 }

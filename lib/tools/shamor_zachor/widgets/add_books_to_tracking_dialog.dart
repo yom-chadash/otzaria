@@ -1,4 +1,7 @@
+import 'package:collection/collection.dart';
 import 'package:flutter/material.dart';
+import 'package:positioned_sliver_list/positioned_sliver_list.dart'
+    show SuperListView;
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria/theme/theme_exports.dart';
 import 'package:otzaria/widgets/feedback/loading_indicator.dart';
@@ -16,11 +19,14 @@ import 'package:otzaria/settings/dialogs/list_dialog_frame.dart';
 import 'package:otzaria/models/books.dart';
 import 'package:otzaria/utils/navigation/talmud_bavli_open_format.dart';
 import 'package:otzaria/widgets/controls/action_buttons.dart';
-import 'package:otzaria/widgets/dialogs/app_dialog_header.dart';
+import 'package:otzaria/widgets/dialogs/app_dialog_frame.dart';
 import 'package:otzaria/widgets/misc/rtl_icon.dart';
 import 'package:otzaria/widgets/text/otzaria_search_field.dart';
+
 import '../providers/shamor_zachor_data_provider.dart';
+
 import 'package:otzaria/widgets/layout/app_card.dart';
+import 'package:otzaria/widgets/dialogs/dialog_teardown.dart';
 
 /// פותח דיאלוג לבחירת ספרים מעץ הספרייה והוספתם למעקב בשמור וזכור.
 ///
@@ -29,7 +35,7 @@ Future<void> showAddBooksToTrackingDialog({
   required BuildContext context,
   required ShamorZachorDataProvider dataProvider,
 }) {
-  return showDialog<void>(
+  return showDialogUntilTornDown<void>(
     context: context,
     builder: (_) => AddBooksToTrackingDialog(dataProvider: dataProvider),
   );
@@ -51,7 +57,7 @@ class _AddBooksToTrackingDialogState extends State<AddBooksToTrackingDialog> {
 
   final TextEditingController _searchController = TextEditingController();
   final Map<String, bool> _expansionState = {};
-  final Map<int, Book> _selectedBooks = {};
+  final Map<Object, Book> _selectedBooks = {};
   bool _isAdding = false;
 
   String get _query => _searchController.text.trim();
@@ -71,8 +77,22 @@ class _AddBooksToTrackingDialogState extends State<AddBooksToTrackingDialog> {
     if (!identical(library, _talmudTextTitlesLibrary)) {
       _talmudTextTitlesLibrary = library;
       _talmudTextTitlesCache = talmudBavliTextTitles(library);
+      _loadTrackedPdfs(library);
     }
     return _talmudTextTitlesCache!;
+  }
+
+  /// ספרי ה-PDF בספרייה שכבר במעקב. זהותם נגזרת מתוכן הקובץ, ולכן נטענת
+  /// ברקע ומסמנת אותם כשהיא מוכנה.
+  Set<PdfBook> _trackedPdfs = const {};
+
+  Future<void> _loadTrackedPdfs(Library library) async {
+    final tracked = await widget.dataProvider.trackedPdfBooksAmong(
+      library.getAllBooks().whereType<PdfBook>(),
+    );
+    if (mounted && identical(library, _talmudTextTitlesLibrary)) {
+      setState(() => _trackedPdfs = tracked);
+    }
   }
 
   /// מסתיר מהרשימה מהדורת PDF מצורפת של מסכת בבלי — היא שואלת את מזהה ספר
@@ -82,8 +102,9 @@ class _AddBooksToTrackingDialogState extends State<AddBooksToTrackingDialog> {
           .where((b) => !isTalmudBavliPdfLibraryDuplicate(b, talmudTextTitles))
           .toList();
 
-  bool _isTracked(Book book) =>
-      book.id != null && widget.dataProvider.isBookTrackedById(book.id!);
+  bool _isTracked(Book book) => _isOfficialSeforimBook(book)
+      ? widget.dataProvider.isBookTrackedById(book.id!)
+      : _trackedPdfs.contains(book);
 
   /// שמור וזכור נשען על מזהי seforim.db בלבד; ספר אישי/חיצוני מחזיק מזהה
   /// ממרחב אחר שעלול להתנגש עם ספר רשמי אקראי, ולכן אינו נתמך.
@@ -94,13 +115,24 @@ class _AddBooksToTrackingDialogState extends State<AddBooksToTrackingDialog> {
         book.externalLibraryId,
       );
 
+  /// ספר PDF שאינו ב-seforim.db נשמר במעקב לפי זהות משלו.
+  bool _isSelectable(Book book) =>
+      _isOfficialSeforimBook(book) ||
+      (book is PdfBook &&
+          !DatabaseConstants.isTalmudBavliPdfExternalLibraryId(
+            book.externalLibraryId,
+          ));
+
+  Object _selectionKey(Book book) =>
+      _isOfficialSeforimBook(book) ? book.id! : (book as PdfBook).path;
+
   void _toggleBook(Book book, bool selected) {
-    if (!_isOfficialSeforimBook(book)) return;
+    if (!_isSelectable(book)) return;
     setState(() {
       if (selected) {
-        _selectedBooks[book.id!] = book;
+        _selectedBooks[_selectionKey(book)] = book;
       } else {
-        _selectedBooks.remove(book.id);
+        _selectedBooks.remove(_selectionKey(book));
       }
     });
   }
@@ -114,10 +146,26 @@ class _AddBooksToTrackingDialogState extends State<AddBooksToTrackingDialog> {
     setState(() => _isAdding = true);
 
     try {
-      final result = await widget.dataProvider.addCustomBooks(
-        _selectedBooks.values
-            .map((b) => (id: b.id, bookName: b.title, categoryId: b.categoryId))
-            .toList(),
+      final official = _selectedBooks.values.where(_isOfficialSeforimBook);
+      final pdfs = _selectedBooks.values
+          .whereNot(_isOfficialSeforimBook)
+          .cast<PdfBook>();
+      final officialResult = official.isEmpty
+          ? (added: 0, failed: 0)
+          : await widget.dataProvider.addCustomBooks(
+              official
+                  .map(
+                    (b) =>
+                        (id: b.id, bookName: b.title, categoryId: b.categoryId),
+                  )
+                  .toList(),
+            );
+      final pdfResult = pdfs.isEmpty
+          ? (added: 0, failed: 0)
+          : await widget.dataProvider.addPdfBooks(pdfs.toList());
+      final result = (
+        added: officialResult.added + pdfResult.added,
+        failed: officialResult.failed + pdfResult.failed,
       );
 
       if (!mounted) return;
@@ -140,81 +188,49 @@ class _AddBooksToTrackingDialogState extends State<AddBooksToTrackingDialog> {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
 
-    return Dialog(
-      clipBehavior: Clip.antiAlias,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 600, maxHeight: 680),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            AppDialogHeader(
-              icon: FluentIcons.library_24_regular,
-              title: 'הוספת ספרים למעקב',
-              subtitle:
-                  'בחר ספרים מעץ הספרייה. הספרים שייבחרו יתווספו לרשימת "בתהליך".',
-              closeEnabled: !_isAdding,
+    final selectedCount = _selectedBooks.length;
+    return AppDialogFrame(
+      size: AppDialogSize.large,
+      // רשימה עם שורת חיפוש: גובה קבוע, כדי שהשדה לא יזוז בזמן ההקלדה.
+      height: MediaQuery.sizeOf(context).height * AppDialogSize.maxHeightFactor,
+      icon: FluentIcons.library_24_regular,
+      title: 'הוספת ספרים למעקב',
+      subtitle:
+          'בחר ספרים מעץ הספרייה. הספרים שייבחרו יתווספו לרשימת "בתהליך".',
+      closeEnabled: !_isAdding,
+      // ברוחב טלפון המספר מופיע בכפתור ההוספה עצמו.
+      trailing: selectedCount == 0 || WindowClass.of(context).isCompact
+          ? null
+          : MetaChip(
+              tone: MetaChipTone.success,
+              icon: FluentIcons.checkmark_circle_24_regular,
+              label: 'נבחרו $selectedCount',
             ),
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(
-                  AppTokens.spaceLG,
-                  AppTokens.spaceMD,
-                  AppTokens.spaceLG,
-                  0,
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _buildSearchField(),
-                    const SizedBox(height: AppTokens.spaceMD),
-                    Expanded(child: _buildBody(colorScheme)),
-                  ],
-                ),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.all(AppTokens.spaceMD),
-              child: Row(
-                children: [
-                  // ברוחב טלפון המספר מופיע בכפתור ההוספה עצמו.
-                  Expanded(
-                    child: Align(
-                      alignment: AlignmentDirectional.centerStart,
-                      child:
-                          _selectedBooks.isEmpty ||
-                              WindowClass.of(context).isCompact
-                          ? null
-                          : Padding(
-                              padding: const EdgeInsetsDirectional.only(
-                                start: AppTokens.spaceSM,
-                              ),
-                              child: MetaChip(
-                                tone: MetaChipTone.success,
-                                icon: FluentIcons.checkmark_circle_24_regular,
-                                label: 'נבחרו ${_selectedBooks.length}',
-                              ),
-                            ),
-                    ),
-                  ),
-                  ActionButton.neutral(
-                    text: 'ביטול',
-                    onPressed: () => Navigator.of(context).pop(),
-                  ),
-                  const SizedBox(width: AppTokens.spaceSM),
-                  ActionButton.recommended(
-                    text: _selectedBooks.isEmpty
-                        ? 'הוסף'
-                        : 'הוסף (${_selectedBooks.length})',
-                    icon: FluentIcons.add_24_regular,
-                    isLoading: _isAdding,
-                    onPressed: _addSelected,
-                  ),
-                ],
-              ),
-            ),
-          ],
+      padding: const EdgeInsets.fromLTRB(
+        AppTokens.spaceLG,
+        AppTokens.spaceMD,
+        AppTokens.spaceLG,
+        AppTokens.spaceMD,
+      ),
+      actions: [
+        ActionButton.neutral(
+          text: 'ביטול',
+          onPressed: () => Navigator.of(context).maybePop(),
         ),
+        ActionButton.recommended(
+          text: selectedCount == 0 ? 'הוסף' : 'הוסף ($selectedCount)',
+          icon: FluentIcons.add_24_regular,
+          isLoading: _isAdding,
+          onPressed: _addSelected,
+        ),
+      ],
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _buildSearchField(),
+          const SizedBox(height: AppTokens.spaceMD),
+          Expanded(child: _buildBody(colorScheme)),
+        ],
       ),
     );
   }
@@ -296,8 +312,8 @@ class _AddBooksToTrackingDialogState extends State<AddBooksToTrackingDialog> {
             padding: EdgeInsetsDirectional.only(
               start: AppTokens.spaceMD + (level * AppTokens.spaceLG),
               end: AppTokens.spaceMD,
-              top: AppTokens.spaceSM + 2,
-              bottom: AppTokens.spaceSM + 2,
+              top: AppTokens.spaceSMD,
+              bottom: AppTokens.spaceSMD,
             ),
             child: Row(
               children: [
@@ -316,12 +332,11 @@ class _AddBooksToTrackingDialogState extends State<AddBooksToTrackingDialog> {
                   size: 20,
                   color: colorScheme.primary,
                 ),
-                const SizedBox(width: AppTokens.spaceSM + 2),
+                const SizedBox(width: AppTokens.spaceSMD),
                 Expanded(
                   child: Text(
                     category.title,
-                    style: TextStyle(
-                      fontSize: AppTokens.fontMD + 1,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                       fontWeight: level == 0
                           ? FontWeight.w700
                           : FontWeight.w500,
@@ -351,9 +366,10 @@ class _AddBooksToTrackingDialogState extends State<AddBooksToTrackingDialog> {
   }
 
   Widget _buildBookTile(Book book, ColorScheme colorScheme, int level) {
-    final isSelectable = _isOfficialSeforimBook(book);
+    final isSelectable = _isSelectable(book);
     final alreadyTracked = isSelectable && _isTracked(book);
-    final isSelected = isSelectable && _selectedBooks.containsKey(book.id);
+    final isSelected =
+        isSelectable && _selectedBooks.containsKey(_selectionKey(book));
     final external = book.externalLibraryId;
     final isExternalCatalog =
         external != null &&
@@ -383,7 +399,9 @@ class _AddBooksToTrackingDialogState extends State<AddBooksToTrackingDialog> {
       title: Row(
         children: [
           Icon(
-            OtzariaIcons.book_24_regular,
+            book is PdfBook
+                ? OtzariaIcons.book_pdf_24_regular
+                : OtzariaIcons.book_24_regular,
             size: AppTokens.iconSM,
             color: colorScheme.onSurfaceVariant,
           ),
@@ -393,8 +411,7 @@ class _AddBooksToTrackingDialogState extends State<AddBooksToTrackingDialog> {
               book.title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: AppTokens.fontMD + 1,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                 color: colorScheme.onSurface,
               ),
             ),
@@ -404,7 +421,7 @@ class _AddBooksToTrackingDialogState extends State<AddBooksToTrackingDialog> {
       subtitle: alreadyTracked || disabledReason != null
           ? Padding(
               padding: const EdgeInsetsDirectional.only(
-                start: 18 + AppTokens.spaceSM,
+                start: AppTokens.iconSM + AppTokens.spaceSM,
               ),
               child: Text(
                 alreadyTracked ? 'כבר במעקב' : disabledReason!,
@@ -432,7 +449,7 @@ class _AddBooksToTrackingDialogState extends State<AddBooksToTrackingDialog> {
       );
     }
 
-    return ListView.builder(
+    return SuperListView.builder(
       padding: EdgeInsets.zero,
       itemCount: matches.length,
       itemBuilder: (context, index) =>

@@ -65,6 +65,9 @@ class _DefaultPluginSource implements CalendarPluginSource {
 class CalendarCubit extends Cubit<CalendarState> {
   final SettingsRepository _settingsRepository;
 
+  // שומר על סדר השמירה לכל מקור גם מול פענוח בחלון אחר.
+  static final _pendingIcsUpdates = Expando<Map<String?, Future<void>>>();
+
   /// כל שינוי במצב ההתראות עובר דרך הבעלים; ה-cubit מציג את מה שאישר.
   final CalendarAlertsClient _alerts;
   StreamSubscription<CalendarAlertsUpdate>? _alertsUpdates;
@@ -974,8 +977,8 @@ class CalendarCubit extends Cubit<CalendarState> {
     emit(state.copyWith(searchInDescriptions: value));
   }
 
-  void toggleShowAllEvents(bool value) {
-    emit(state.copyWith(showAllEvents: value));
+  void setEventsView(CalendarEventsView view) {
+    emit(state.copyWith(eventsView: view));
   }
 
   Map<String, String> shortTimesFor(DateTime date) =>
@@ -1184,19 +1187,40 @@ class CalendarCubit extends Cubit<CalendarState> {
   ///
   /// המזהים נגזרים מה-UID שבקובץ, כך שייבוא חוזר של אותו קובץ מעדכן
   /// אירועים קיימים במקום לשכפל אותם.
-  Future<int> importIcsContent(String content) async {
-    final parsed = IcsCalendarService.parseIcs(content);
-    if (parsed.isEmpty) return 0;
-    emit(
-      state.copyWith(
-        events: [..._upsertedUserEvents(parsed), ..._pluginEvents],
-      ),
-    );
-    final ack = await _send('replaceSourceEvents', {
-      'kind': 'file',
-      'events': [for (final e in parsed) _eventJson(e)],
-    });
-    return ack.ok ? parsed.length : 0;
+  Future<int> importIcsContent(String content) =>
+      _runIcsUpdateInOrder(null, () async {
+        if (isClosed) return 0;
+        final parsed = await IcsCalendarService.parseIcsAsync(content);
+        if (isClosed || parsed.isEmpty) return 0;
+        emit(
+          state.copyWith(
+            events: [..._upsertedUserEvents(parsed), ..._pluginEvents],
+          ),
+        );
+        final ack = await _send('replaceSourceEvents', {
+          'kind': 'file',
+          'events': [for (final e in parsed) _eventJson(e)],
+        });
+        return ack.ok ? parsed.length : 0;
+      });
+
+  Future<T> _runIcsUpdateInOrder<T>(
+    String? sourceId,
+    Future<T> Function() update,
+  ) async {
+    final pending = _pendingIcsUpdates[_alerts] ??= {};
+    final previous = pending[sourceId];
+    final completed = Completer<void>();
+    pending[sourceId] = completed.future;
+    try {
+      if (previous != null) await previous;
+      return await update();
+    } finally {
+      if (identical(pending[sourceId], completed.future)) {
+        pending.remove(sourceId);
+      }
+      completed.complete();
+    }
   }
 
   /// מוסיף מנוי ליומן מקישור ICS ומייבא את האירועים ממנו.
@@ -1208,13 +1232,14 @@ class CalendarCubit extends Cubit<CalendarState> {
     emit(state.copyWith(icsRefreshInProgress: true, clearIcsSyncError: true));
     try {
       final body = await _icsCalendarService.fetchIcs(url);
+      if (isClosed) return null;
       final subscription = IcsSubscription(
-        id: 'icssub_${DateTime.now().millisecondsSinceEpoch}',
+        id: 'icssub_${generateCalendarEventId()}',
         name: name,
         url: url,
         lastRefresh: DateTime.now(),
       );
-      final parsed = IcsCalendarService.parseIcs(
+      final parsed = await IcsCalendarService.parseIcsAsync(
         body,
         sourceId: subscription.id,
       );
@@ -1279,30 +1304,11 @@ class CalendarCubit extends Cubit<CalendarState> {
     for (final subscription in toRefresh) {
       try {
         final body = await _icsCalendarService.fetchIcs(subscription.url);
-        final parsed = IcsCalendarService.parseIcs(
-          body,
-          sourceId: subscription.id,
-        );
         if (isClosed) return;
-        final events = [
-          ...state.events.where((e) => e.icsSourceId != subscription.id),
-          ...parsed,
-        ];
-        final refreshedAt = DateTime.now();
-        final subscriptions = state.icsSubscriptions
-            .map(
-              (s) => s.id == subscription.id
-                  ? s.copyWith(lastRefresh: refreshedAt)
-                  : s,
-            )
-            .toList();
-        emit(state.copyWith(events: events, icsSubscriptions: subscriptions));
-        await _send('replaceSourceEvents', {
-          'kind': 'ics',
-          'sourceId': subscription.id,
-          'events': [for (final e in parsed) _eventJson(e)],
-          'lastRefresh': refreshedAt.millisecondsSinceEpoch,
-        });
+        await _runIcsUpdateInOrder(
+          subscription.id,
+          () => _applyIcsRefresh(subscription.id, body),
+        );
       } catch (e) {
         error =
             'רענון "${subscription.name}" נכשל: '
@@ -1312,6 +1318,33 @@ class CalendarCubit extends Cubit<CalendarState> {
     }
 
     emit(state.copyWith(icsRefreshInProgress: false, icsSyncError: error));
+  }
+
+  Future<void> _applyIcsRefresh(String sourceId, String body) async {
+    if (isClosed) return;
+    final parsed = await IcsCalendarService.parseIcsAsync(
+      body,
+      sourceId: sourceId,
+    );
+    if (isClosed || !state.icsSubscriptions.any((s) => s.id == sourceId)) {
+      return;
+    }
+
+    final events = [
+      ...state.events.where((e) => e.icsSourceId != sourceId),
+      ...parsed,
+    ];
+    final refreshedAt = DateTime.now();
+    final subscriptions = state.icsSubscriptions
+        .map((s) => s.id == sourceId ? s.copyWith(lastRefresh: refreshedAt) : s)
+        .toList();
+    emit(state.copyWith(events: events, icsSubscriptions: subscriptions));
+    await _send('replaceSourceEvents', {
+      'kind': 'ics',
+      'sourceId': sourceId,
+      'events': [for (final e in parsed) _eventJson(e)],
+      'lastRefresh': refreshedAt.millisecondsSinceEpoch,
+    });
   }
 
   /// אירועי המשתמש אחרי החלפת [updates] לפי מזהה.
@@ -1375,6 +1408,7 @@ class CalendarCubit extends Cubit<CalendarState> {
     TimeOfDay? endTime,
     int? colorIndex,
     int? notificationMinutes,
+    int? leapAdarMonth,
   }) async {
     final baseJewish = JewishDate.fromDateTime(baseGregorianDate);
     final newEvent = CustomEvent(
@@ -1412,6 +1446,7 @@ class CalendarCubit extends Cubit<CalendarState> {
       colorIndex: colorIndex,
       googleColorId: CalendarEventColors.googleColorIdForIndex(colorIndex),
       notificationMinutes: notificationMinutes,
+      leapAdarMonth: leapAdarMonth,
     );
     final updated = List<CustomEvent>.from(state.events)..add(newEvent);
     emit(state.copyWith(events: updated));
@@ -1483,6 +1518,22 @@ class CalendarCubit extends Cubit<CalendarState> {
       _eventsByDate[day] = matches;
     }
     return List<CustomEvent>.of(matches);
+  }
+
+  /// אירועים שמופעם הקרוב היום או אחריו, כל אחד פעם אחת במועד המופע.
+  List<({CustomEvent event, DateTime date})> upcomingEvents() {
+    final today = state.todayGregorianDate;
+    return [
+      for (final event in state.events)
+        if (event.nextOccurrenceFrom(today) case final date
+            when !date.isBefore(today) && event.occursOn(date))
+          (event: event, date: date),
+    ]..sort((a, b) {
+      final dateDiff = a.date.compareTo(b.date);
+      return dateDiff != 0
+          ? dateDiff
+          : compareCalendarEventsByTime(a.event, b.event);
+    });
   }
 
   List<CustomEvent> getFilteredEvents(String query) {

@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:equatable/equatable.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:path/path.dart' as p;
 import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:otzaria/core/messages/settings_messages.dart';
 import 'package:otzaria/data/cache/generation_cache.dart';
@@ -41,6 +42,8 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
   final SaveCustomFoldersFn? _saveFoldersOverride;
   final SyncCustomFoldersFn? _syncFoldersOverride;
   final DeleteCustomFolderFromDbFn? _deleteFolderFromDbOverride;
+  final Object _userContentChangeSource = Object();
+  StreamSubscription<Object?>? _userImportChangesSubscription;
 
   CustomFoldersBloc({
     required this._addLibraryEvent,
@@ -65,6 +68,15 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
     on<LoadUserImportFiles>(_onLoadUserImportFiles);
     on<SetUserImportFileEnabled>(_onSetUserImportFileEnabled);
     on<RemoveUserImportFile>(_onRemoveUserImportFile);
+  }
+
+  @override
+  Future<void> close() {
+    final closing = super.close();
+    final subscription = _userImportChangesSubscription;
+    _userImportChangesSubscription = null;
+    if (subscription == null) return closing;
+    return Future.wait<void>([closing, subscription.cancel()]);
   }
 
   void _onLoad(LoadCustomFolders event, Emitter<CustomFoldersState> emit) {
@@ -131,12 +143,15 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
                   for (final (title, reason) in result.failedDetails)
                     '"$title": $reason',
                 ])
-              : 'כשל: ${result.failedBooks}';
+              : SettingsMessages.customFolderFailedCount(result.failedBooks);
           emit(
             state.copyWith(
               isSyncing: false,
               error: [
-                '${result.addedBooks} ספרים נוספו, ${result.updatedBooks} עודכנו',
+                SettingsMessages.customFolderBooksChanged(
+                  result.addedBooks,
+                  result.updatedBooks,
+                ),
                 if (failedMsg.isNotEmpty) failedMsg,
               ].join('\n'),
             ),
@@ -146,8 +161,11 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
             state.copyWith(
               isSyncing: false,
               message: result.hasChanges
-                  ? '${result.addedBooks} ספרים נוספו, ${result.updatedBooks} עודכנו'
-                  : 'התיקייה נוספה. לא נמצאו ספרים חדשים.',
+                  ? SettingsMessages.customFolderBooksChanged(
+                      result.addedBooks,
+                      result.updatedBooks,
+                    )
+                  : SettingsMessages.customFolderAddedNoNewBooks,
             ),
           );
         }
@@ -183,13 +201,13 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
         emit(
           state.copyWith(
             isSyncing: false,
-            message: 'התיקייה והספרים הוסרו מהתוכנה.',
+            message: SettingsMessages.customFolderRemovedWithBooks,
           ),
         );
       } else {
         emit(
           state.copyWith(
-            message: 'התיקייה הוסרה. הספרים נשארו בתוכנה.',
+            message: SettingsMessages.customFolderRemovedKeptBooks,
           ),
         );
       }
@@ -272,7 +290,7 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
             isSyncing: false,
             message: hasErrors
                 ? null
-                : 'תוכן הספרים נסרק ועודכן.\nמעתה הספרים ייקראו ישירות מהקבצים.',
+                : SettingsMessages.customFolderContentRescanned,
             error: hasErrors
                 ? SettingsMessages.customFolderScanErrors(result.errors)
                 : null,
@@ -284,8 +302,10 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
           state.copyWith(
             isSyncing: false,
             message: !hasErrors && hasChanges
-                ? 'הסריקה הושלמה: ${result.addedBooks} ספרים נוספו, '
-                      '${result.updatedBooks} עודכנו'
+                ? SettingsMessages.customFolderScanDone(
+                    result.addedBooks,
+                    result.updatedBooks,
+                  )
                 : null,
             error: hasErrors
                 ? SettingsMessages.customFolderScanErrors(result.errors)
@@ -312,6 +332,9 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
     Emitter<CustomFoldersState> emit,
   ) async {
     final currentFolders = _loadFolders();
+    final onlyFolderPath =
+        event.onlyFolderPath ??
+        _folderContaining(currentFolders, event.folderOfFile);
     emit(
       state.copyWith(
         folders: currentFolders,
@@ -328,15 +351,17 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
           ? const FileSyncResult()
           : await _syncCustomFolders(
               currentFolders,
-              onlyFolderPath: event.onlyFolderPath,
+              onlyFolderPath: onlyFolderPath,
             );
       final hasChanges = result.addedBooks > 0 || result.updatedBooks > 0;
       final hasErrors = result.errors.isNotEmpty;
       final message = !hasErrors && hasChanges
-          ? 'הסריקה הושלמה: ${result.addedBooks} ספרים נוספו, '
-                '${result.updatedBooks} עודכנו'
+          ? SettingsMessages.customFolderScanDone(
+              result.addedBooks,
+              result.updatedBooks,
+            )
           : !hasErrors && event.showNoChangesMessage
-          ? 'הסריקה הושלמה. לא נמצאו ספרים חדשים.'
+          ? SettingsMessages.customFolderScanNoNewBooks
           : null;
       // הרענון נשלח לפני דיווח התוצאה, כדי שקורא שמחכה ל-completedScan לא
       // יראה "הסתיים" לפני ש-RefreshLibrary בכלל נכנס לתור.
@@ -346,7 +371,7 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
         },
         // כשל חלקי לא מסומן כהשלמה — סנכרון הרקע יקבל הזדמנות לנסות שוב.
         coversAllFolders:
-            !skipSync && event.onlyFolderPath == null && result.errors.isEmpty,
+            !skipSync && onlyFolderPath == null && result.errors.isEmpty,
         requestIds: event.requestId == null ? const {} : {event.requestId!},
       );
       emit(
@@ -396,7 +421,10 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
     try {
       final userDb =
           (await UserBooksDatabaseHolder.instance.repository).database;
-      final library = UserImportLibrary(userDb);
+      final library = UserImportLibrary(
+        userDb,
+        changeSource: _userContentChangeSource,
+      );
       // הקבצים נשמרים בספרייה ואז הנתונים נבנים מחדש מכל הפעילים, כדי
       // שהמשתמש יוכל לנהל אותם אחר כך (השהיה/ייצוא/מחיקה).
       final outcome = await library.addFiles(event.paths);
@@ -416,6 +444,7 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
         state.copyWith(
           isSyncing: false,
           importFiles: importFiles,
+          hasUserContent: await library.hasContent(),
           message:
               _importSummary(imp) ??
               (imp.errors.isEmpty
@@ -434,10 +463,25 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
     LoadUserImportFiles event,
     Emitter<CustomFoldersState> emit,
   ) async {
+    if (!isClosed) {
+      _userImportChangesSubscription ??= UserImportLibrary.changes.listen(
+        (source) {
+          if (!isClosed && !identical(source, _userContentChangeSource)) {
+            add(const LoadUserImportFiles());
+          }
+        },
+      );
+    }
     try {
       final userDb =
           (await UserBooksDatabaseHolder.instance.repository).database;
-      emit(state.copyWith(importFiles: await UserImportLibrary(userDb).list()));
+      final library = UserImportLibrary(userDb);
+      emit(
+        state.copyWith(
+          importFiles: await library.list(),
+          hasUserContent: await library.hasContent(),
+        ),
+      );
     } catch (e) {
       emit(state.copyWith(error: 'טעינת רשימת קובצי הייבוא נכשלה: $e'));
     }
@@ -486,16 +530,22 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
     try {
       final userDb =
           (await UserBooksDatabaseHolder.instance.repository).database;
-      final library = UserImportLibrary(userDb);
+      final library = UserImportLibrary(
+        userDb,
+        changeSource: _userContentChangeSource,
+      );
       final outcome = await action(library);
       _invalidateUserContentCaches();
       emit(
         state.copyWith(
           isSyncing: false,
           importFiles: await library.list(),
+          hasUserContent: await library.hasContent(),
           message: outcome.ok ? successMessage : null,
           error: outcome.ok
-              ? null
+              ? (outcome.skipped.isEmpty
+                    ? null
+                    : 'קבצים שלא נקלטו:\n${outcome.skipped.take(10).join('\n')}')
               : '$failurePrefix:\n${outcome.allErrors.take(10).join('\n')}',
         ),
       );
@@ -555,6 +605,23 @@ class CustomFoldersBloc extends Bloc<CustomFoldersEvent, CustomFoldersState> {
   ) {
     if (imp.errors.isEmpty) return null;
     return 'שגיאות בייבוא הקבצים:\n${SettingsMessages.errorLines(imp.errors)}';
+  }
+
+  static String? _folderContaining(List<CustomFolder> folders, String? file) {
+    if (file == null) return null;
+    final normalizedFile = CustomFolderSource.normalizePath(file);
+    final matches = folders
+        .map((folder) => folder.path)
+        .where(
+          (folder) => p.isWithin(
+            CustomFolderSource.normalizePath(folder),
+            normalizedFile,
+          ),
+        )
+        .take(2)
+        .toList();
+    // תיקיות מקוננות יכולות לייצר רשומות שונות לאותו קובץ.
+    return matches.length == 1 ? matches.single : null;
   }
 
   List<CustomFolder> _loadFolders() {

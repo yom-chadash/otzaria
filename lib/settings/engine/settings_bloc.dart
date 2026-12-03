@@ -73,10 +73,10 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     );
     on<UpdateDefaultSidebarOpen>(_onUpdateDefaultSidebarOpen);
     on<UpdateDefaultCommentaryOpen>(_onUpdateDefaultCommentaryOpen);
-    on<UpdatePinSidebar>(_onUpdatePinSidebar);
     on<UpdateSidebarWidth>(_onUpdateSidebarWidth);
     on<UpdateFacetFilteringWidth>(_onUpdateFacetFilteringWidth);
     on<UpdateExternalResultsFirst>(_onUpdateExternalResultsFirst);
+    on<UpdateShowPersonalNotesInSearch>(_onUpdateShowPersonalNotesInSearch);
     on<UpdateCommentaryPaneWidth>(_onUpdateCommentaryPaneWidth);
     on<UpdateCopyWithHeaders>(_onUpdateCopyWithHeaders);
     on<UpdateCopyHeaderFormat>(_onUpdateCopyHeaderFormat);
@@ -97,6 +97,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
       _onUpdatePersonalNotesCollapsedByDefault,
     );
     on<UpdateCompactMenuMode>(_onUpdateCompactMenuMode);
+    on<UpdateFullscreenAutoHideToolbar>(_onUpdateFullscreenAutoHideToolbar);
     on<UpdateAutoSync>(_onUpdateAutoSync);
     on<UpdateUpdateCheckFrequency>(_onUpdateUpdateCheckFrequency);
     on<UpdateRestoreAllWindows>(_onUpdateRestoreAllWindows);
@@ -110,6 +111,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     );
     on<UpdateSplitedView>(_onUpdateSplitedView);
     on<ExternalSettingChanged>(_onExternalSettingChanged);
+    on<UpdateOpenBooksInNewTab>(_onUpdateOpenBooksInNewTab);
     on<UpdateReadingTabsPlacement>(_onUpdateReadingTabsPlacement);
     on<UpdateReadingTabsColumnWidth>(_onUpdateReadingTabsColumnWidth);
     on<UpdateReadingTabsColumnCollapsed>(_onUpdateReadingTabsColumnCollapsed);
@@ -212,10 +214,10 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
           settings['defaultContinuousReadingMode'] ?? false,
       defaultSidebarOpen: settings['defaultSidebarOpen'],
       defaultCommentaryOpen: settings['defaultCommentaryOpen'],
-      pinSidebar: settings['pinSidebar'],
       sidebarWidth: settings['sidebarWidth'],
       facetFilteringWidth: settings['facetFilteringWidth'],
       externalResultsFirst: settings['externalResultsFirst'] ?? false,
+      showPersonalNotesInSearch: settings['showPersonalNotesInSearch'] ?? true,
       commentaryPaneWidth: settings['commentaryPaneWidth'],
       copyWithHeaders: settings['copyWithHeaders'],
       copyHeaderFormat: settings['copyHeaderFormat'],
@@ -238,6 +240,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
           settings['personalNotesCollapsedByDefault'] ?? true,
       compactMenuMode: settings['compactMenuMode'] ?? false,
       compactMenuModeIsSet: settings['compactMenuMode'] != null,
+      fullscreenAutoHideToolbar: settings['fullscreenAutoHideToolbar'] ?? true,
       autoSync: settings['autoSync'] ?? true,
       updateCheckFrequency: settings['updateCheckFrequency'] ?? '',
       restoreAllWindows: settings['restoreAllWindows'] ?? false,
@@ -250,6 +253,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
       splitedView: settings['splitedView'] ?? true,
       libraryPath: settings['libraryPath'] ?? '',
       hebrewBooksPath: settings['hebrewBooksPath'] ?? '',
+      openBooksInNewTab: settings['openBooksInNewTab'] ?? false,
       readingTabsPlacement:
           settings['readingTabsPlacement'] ??
           SettingsRepository.readingTabsPlacementTop,
@@ -445,6 +449,22 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
         compactMenuModeIsSet: value != null,
       ),
     );
+  }
+
+  Future<void> _onUpdateFullscreenAutoHideToolbar(
+    UpdateFullscreenAutoHideToolbar event,
+    Emitter<SettingsState> emit,
+  ) async {
+    await _repository.updateFullscreenAutoHideToolbar(event.autoHide);
+    emit(state.copyWith(fullscreenAutoHideToolbar: event.autoHide));
+  }
+
+  Future<void> _onUpdateOpenBooksInNewTab(
+    UpdateOpenBooksInNewTab event,
+    Emitter<SettingsState> emit,
+  ) async {
+    await _repository.updateOpenBooksInNewTab(event.enabled);
+    emit(state.copyWith(openBooksInNewTab: event.enabled));
   }
 
   Future<void> _onUpdateReadingTabsPlacement(
@@ -767,14 +787,6 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     emit(state.copyWith(defaultCommentaryOpen: event.defaultCommentaryOpen));
   }
 
-  Future<void> _onUpdatePinSidebar(
-    UpdatePinSidebar event,
-    Emitter<SettingsState> emit,
-  ) async {
-    await _repository.updatePinSidebar(event.pinSidebar);
-    emit(state.copyWith(pinSidebar: event.pinSidebar));
-  }
-
   Future<void> _onUpdateSidebarWidth(
     UpdateSidebarWidth event,
     Emitter<SettingsState> emit,
@@ -797,6 +809,14 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
   ) async {
     await _repository.updateExternalResultsFirst(event.externalResultsFirst);
     emit(state.copyWith(externalResultsFirst: event.externalResultsFirst));
+  }
+
+  Future<void> _onUpdateShowPersonalNotesInSearch(
+    UpdateShowPersonalNotesInSearch event,
+    Emitter<SettingsState> emit,
+  ) async {
+    await _repository.updateShowPersonalNotesInSearch(event.visible);
+    emit(state.copyWith(showPersonalNotesInSearch: event.visible));
   }
 
   Future<void> _onUpdateCommentaryPaneWidth(

@@ -1,9 +1,12 @@
 import 'dart:async';
+
 import 'package:otzaria/plugins/view/plugin_search_field_actions.dart';
+
 import 'dart:math';
 
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
@@ -23,9 +26,14 @@ import 'package:otzaria/library/bloc/library_bloc.dart';
 import 'package:otzaria/library/bloc/library_event.dart';
 import 'package:otzaria/library/bloc/library_state.dart';
 import 'package:otzaria/models/books.dart';
+import 'package:otzaria/search/utils/facet_helper.dart';
+import 'package:otzaria/bookmarks/models/bookmark.dart' show bookIdentity;
 import 'package:otzaria/library/models/library.dart';
+import 'package:otzaria/library/models/library_match_filter.dart';
 import 'package:otzaria/library/models/library_navigation_history.dart';
 import 'package:otzaria/library/view/library_history_navigation.dart';
+import 'package:otzaria/library/models/library_book_selection.dart';
+import 'package:otzaria/library/view/library_selection_bar.dart';
 import 'package:otzaria/tools/calendar/helpers/daf_yomi_navigation.dart';
 import 'package:otzaria/library_update/bloc/library_update_bloc.dart';
 import 'package:otzaria/library/view/library_breadcrumb_bar.dart';
@@ -34,9 +42,13 @@ import 'package:otzaria/settings/services/custom_folders/bloc/custom_folders_blo
 import 'package:otzaria/widgets/feedback/edge_scrollbar_behavior.dart';
 import 'package:otzaria/widgets/feedback/scrollable_positioned_list_scrollbar.dart';
 import 'package:positioned_sliver_list/positioned_list.dart';
+import 'package:positioned_sliver_list/positioned_sliver_list.dart'
+    show SuperListView;
 import 'package:otzaria/widgets/lists/filter_chips_widget.dart';
 import 'package:otzaria/navigation/view/main_window_screen.dart';
 import 'package:otzaria/plugins/bloc/plugin_system_bloc.dart';
+import 'package:otzaria/plugins/models/plugin_book_identity.dart';
+import 'package:otzaria/plugins/utils/plugin_context_menu_entries.dart';
 import 'package:otzaria/plugins/services/plugin_library_books_registry.dart';
 import 'package:otzaria/plugins/services/plugin_search_field_session_service.dart';
 import 'package:otzaria/library/view/grid_items.dart';
@@ -53,8 +65,10 @@ import 'package:otzaria/widgets/navigation/responsive_action_bar.dart';
 import 'package:otzaria/utils/navigation/open_book.dart';
 import 'package:otzaria/utils/navigation/talmud_bavli_open_format.dart';
 import 'package:otzaria/widgets/layout/adaptive_side_pane.dart';
+import 'package:otzaria/widgets/layout/side_pane_specs.dart';
 import 'package:otzaria/widgets/layout/context_overlay_panel.dart';
 import 'package:otzaria/navigation/bloc/navigation_bloc.dart';
+import 'package:otzaria/navigation/bloc/navigation_state.dart';
 import 'package:otzaria/widgets/text/otzaria_search_field.dart';
 import 'package:otzaria/settings/settings_exports.dart';
 import 'package:otzaria/theme/theme_exports.dart';
@@ -82,6 +96,9 @@ const int _kLibraryTreeFlattenThreshold = 500;
 
 /// מכסת הספרים המוצגים לקטגוריה; מעבר לה מופיעה שורת "הצג עוד".
 const int _kCategoryBooksCap = 500;
+
+/// מכסת הספרים ברשת תוצאות החיפוש.
+const int _kSearchGridBooksCap = 100;
 
 /// הסמל בכפתור עדכון הספרייה. מצב מנותק מקבל סמל משלו — כך המשתמש יודע
 /// שהעדכון לא רץ, בלי הודעת שגיאה קופצת שאין לו מה לעשות איתה.
@@ -264,14 +281,15 @@ calculateLibraryPreviewPaneWidths({
   required String viewMode,
   double? paneWidthOverride,
 }) {
-  const preferredMinPaneWidth = 280.0;
-  const previewWidthFactorGrid = 0.35;
-  const previewWidthFactorList = 0.60;
-  final minPaneWidth = min(preferredMinPaneWidth, max(0.0, availableWidth));
+  const spec = SidePaneSpecs.libraryPreview;
+  final minPaneWidth = min(spec.minPaneWidth, max(0.0, availableWidth));
   final previewWidth = viewMode == 'list'
-      ? availableWidth * previewWidthFactorList
-      : availableWidth * previewWidthFactorGrid;
-  final maxPaneWidth = max(minPaneWidth, availableWidth - 230);
+      ? availableWidth * spec.defaultPaneFractionList!
+      : availableWidth * spec.defaultPaneFraction!;
+  final maxPaneWidth = max(
+    minPaneWidth,
+    availableWidth - spec.dragLeavesForMain!,
+  );
   final paneWidth = (paneWidthOverride ?? previewWidth)
       .clamp(minPaneWidth, maxPaneWidth)
       .toDouble();
@@ -336,7 +354,14 @@ String categoryParentPath(Category category) {
 String pluginCategoryPath(Category? category, {required Category? root}) =>
     category == null || identical(category, root)
     ? ''
-    : category.path.substring(1).replaceAll('/', ', ');
+    : category.displayPath.substring(1).replaceAll('/', ', ');
+
+/// "נסה שוב" במסכי הכישלון של הספרייה (שגיאת טעינה, ואין נתוני ספרייה).
+Widget _retryLoadAction(BuildContext context) => ActionButton.recommended(
+  text: context.settingsText('נסה שוב'),
+  icon: FluentIcons.arrow_clockwise_24_regular,
+  onPressed: () => context.read<LibraryBloc>().add(const RefreshLibrary()),
+);
 
 class LibraryBrowser extends StatefulWidget {
   const LibraryBrowser({super.key});
@@ -367,6 +392,10 @@ class _LibraryBrowserState extends State<LibraryBrowser>
   Book? _tourPreviewBook;
   Rect? _lastTourBookCardRect;
   final Set<String> _expandedCategories = {};
+
+  /// ספרים שנבחרו לפתיחה בבת אחת (Ctrl/Cmd/Shift+לחיצה); נפרד מהתצוגה המקדימה.
+  final _selection = LibraryBookSelection();
+  bool _escapeHandlerRegistered = false;
   final _settingsPanelOpen = ValueNotifier<bool>(false);
   LibraryNavigationHistory get _history =>
       context.read<LibraryBloc>().navigationHistory;
@@ -434,6 +463,7 @@ class _LibraryBrowserState extends State<LibraryBrowser>
     _secondaryRowVisible = ValueNotifier<bool>(true);
     _topBarTotalHeight = ValueNotifier<double>(0);
     context.read<LibraryBloc>().add(LoadLibrary());
+    _selection.addListener(_syncSelectionEscapeHandler);
     final pluginBooks = PluginLibraryBooksRegistry.instance;
     pluginBooks.addListener(_onPluginBooksChanged);
     pluginBooks.sourceFilter.addListener(_onPluginBooksChanged);
@@ -468,6 +498,10 @@ class _LibraryBrowserState extends State<LibraryBrowser>
     _topBarTotalHeight.dispose();
     _settingsPanelOpen.dispose();
     _reloadScanPending.dispose();
+    _selection.dispose();
+    if (_escapeHandlerRegistered) {
+      HardwareKeyboard.instance.removeHandler(_handleSelectionEscape);
+    }
     super.dispose();
   }
 
@@ -516,15 +550,58 @@ class _LibraryBrowserState extends State<LibraryBrowser>
   Widget _buildScaffold(BuildContext context) {
     return MultiBlocListener(
       listeners: [
+        // רענון או הסתרה בונים מופעי ספר חדשים; הבחירה עוברת אליהם, וספר שנמחק
+        // יוצא ממנה.
+        BlocListener<LibraryBloc, LibraryState>(
+          listenWhen: (p, c) => p.library != c.library && _selection.isNotEmpty,
+          listener: (_, state) async {
+            var localHebrewBooks = const <Book>[];
+            if (_selection.books.any(
+              (book) =>
+                  book is PdfBook &&
+                  book.source.isOfficial &&
+                  (book.externalLibraryId?.startsWith('hb:') ?? false),
+            )) {
+              try {
+                localHebrewBooks =
+                    await DataRepository.instance.localHebrewBooks;
+              } catch (error, stackTrace) {
+                debugPrint(
+                  'Library selection refresh failed: $error\n$stackTrace',
+                );
+                return;
+              }
+            }
+            if (!mounted) return;
+            if (!identical(
+              state.library,
+              this.context.read<LibraryBloc>().state.library,
+            )) {
+              return;
+            }
+            final books = {
+              for (final book
+                  in (state.library?.getIndexableBooks() ?? <Book>[])
+                      .followedBy(localHebrewBooks))
+                (bookIdentity(book), book.externalLibraryId): book,
+            };
+            _selection.reconcile(
+              (book) => books[(bookIdentity(book), book.externalLibraryId)],
+            );
+          },
+        ),
         BlocListener<LibraryBloc, LibraryState>(
           listenWhen: (previous, current) =>
-              previous.isLoading &&
-              !current.isLoading &&
-              current.library != null,
+              current.error == null &&
+              LibraryState.reloadCompleted(previous, current),
           listener: (context, state) {
-            context.read<LibraryBloc>().add(
-              SelectCategoryForPreview(state.currentCategory ?? state.library!),
-            );
+            if (state.authorFilter == null || state.searchResults == null) {
+              context.read<LibraryBloc>().add(
+                SelectCategoryForPreview(
+                  state.currentCategory ?? state.library!,
+                ),
+              );
+            }
             if (_reportHebrewBooksAfterReload) {
               _reportHebrewBooksAfterReload = false;
               unawaited(_reportUnrecognizedHebrewBooks());
@@ -567,18 +644,21 @@ class _LibraryBrowserState extends State<LibraryBrowser>
                 p.searchResults != c.searchResults ||
                 p.searchCategoryResults != c.searchCategoryResults ||
                 (_showsEmptyState && p.searchQuery != c.searchQuery) ||
-                p.selectedTopics != c.selectedTopics,
+                p.selectedTopics != c.selectedTopics ||
+                p.selectedMatchFilters != c.selectedMatchFilters,
             builder: (context, state) {
               if (state.error != null) {
                 return OtzariaErrorState(
                   title: CommonMessages.loadFailed,
                   details: state.error,
+                  actions: [_retryLoadAction(context)],
                 );
               }
               if (state.library == null && !state.isLoading) {
-                return const OtzariaErrorState(
+                return OtzariaErrorState(
                   title: CommonMessages.noLibraryData,
                   icon: OtzariaIcons.library_exclamation_24_regular,
+                  actions: [_retryLoadAction(context)],
                 );
               }
 
@@ -624,7 +704,7 @@ class _LibraryBrowserState extends State<LibraryBrowser>
                                     return AnimatedPadding(
                                       duration: AppMotion.duration(
                                         context,
-                                        const Duration(milliseconds: 180),
+                                        AppTokens.animPanelOpacity,
                                       ),
                                       curve: Curves.easeOut,
                                       padding: EdgeInsets.only(
@@ -877,18 +957,12 @@ class _LibraryBrowserState extends State<LibraryBrowser>
 
   // ── Deep link from search bar ─────────────────────────────────────────────
 
-  /// בודק אם מחרוזת היא קישור otzaria:// או zayit:// תקין וניתן לפענוח.
-  static bool _isDeepLinkText(String text) {
-    final trimmed = text.trim().toLowerCase();
-    if (!trimmed.startsWith('otzaria://') && !trimmed.startsWith('zayit://')) {
-      return false;
-    }
-    final uri = Uri.tryParse(text.trim());
-    if (uri == null) return false;
-    return ExternalUriRouter.parseUri(uri) != null;
-  }
+  /// בודק אם מחרוזת היא קישור נתמך וניתן לפענוח (otzaria://, zayit://,
+  /// kitveihakodeshapp://).
+  static bool _isDeepLinkText(String text) =>
+      ExternalUriRouter.isDeepLinkText(text);
 
-  /// בודק אם הטקסט שהוגש הוא קישור otzaria:// או zayit:// ומנתב אותו.
+  /// בודק אם הטקסט שהוגש הוא קישור נתמך ומנתב אותו.
   /// מחזיר true אם הטקסט טופל כקישור (ואז שדה החיפוש מנוקה).
   /// השדה מנוקה רק לאחר אימות הצלחת הטיפול — אם הקישור תקין תחבירית אך
   /// ה-bookId לא קיים בספרייה, השדה נשאר עם הטקסט שהמשתמש הדביק.
@@ -969,58 +1043,65 @@ class _LibraryBrowserState extends State<LibraryBrowser>
               _handleSearchFieldKey(event, state, context),
           child: KeyedSubtree(
             key: _tourLibrarySearchKey,
-            child: OtzariaSearchField(
-              icon: OtzariaIcons.search_in_library_24_regular,
-              controller: focusRepository.librarySearchController,
-              focusNode: focusRepository.librarySearchFocusNode,
-              autofocus: shouldAutofocusLibrarySearch(defaultTargetPlatform),
-              slim: isCompact,
-              hintText: context.settingsText(
-                'איתור ספר או מחבר ב{category}',
-                args: {'category': state.currentCategory?.title ?? ''},
-              ),
-              maxWidth: isCompact ? 500 : 400,
-              extraActions: PluginSearchFieldExtraActions(
-                PluginSearchField.library,
-                invocationContext: () {
-                  final current = context.read<LibraryBloc>().state;
-                  return {
-                    PluginSearchFieldContext.categoryPathKey:
-                        pluginCategoryPath(
-                          current.currentCategory,
-                          root: current.library,
-                        ),
-                  };
+            child: AppTopBarField(
+              child: OtzariaSearchField(
+                icon: OtzariaIcons.search_in_library_24_regular,
+                controller: focusRepository.librarySearchController,
+                focusNode: focusRepository.librarySearchFocusNode,
+                autofocus: shouldAutofocusLibrarySearch(defaultTargetPlatform),
+                slim: isCompact,
+                hintText: context.settingsText(
+                  'איתור ספר או מחבר ב{category}',
+                  args: {'category': state.currentCategory?.title ?? ''},
+                ),
+                compactHintText: context.settingsText('איתור ספר או מחבר'),
+                maxWidth: isCompact ? 500 : 400,
+                extraActions: PluginSearchFieldExtraActions(
+                  PluginSearchField.library,
+                  invocationContext: () {
+                    final current = context.read<LibraryBloc>().state;
+                    return {
+                      PluginSearchFieldContext.categoryPathKey:
+                          pluginCategoryPath(
+                            current.currentCategory,
+                            root: current.library,
+                          ),
+                    };
+                  },
+                ),
+                onChanged: (value) {
+                  context.read<LibraryBloc>().add(UpdateSearchQuery(value));
+                  context.read<LibraryBloc>().add(const SelectTopics([]));
+                  _scheduleSearchWithSettings(context, settingsState);
+                },
+                onSubmitted: (value) async {
+                  if (await _tryHandleDeepLink(context, value)) return;
+                  if (!context.mounted) return;
+                  if (_selection.isNotEmpty) {
+                    await _openSelectedBooks();
+                    return;
+                  }
+                  // Enter על תוצאה מסומנת פותח אותה; החיפוש כבר רץ בהקלדה (#4468).
+                  final marked = _markedSearchResult(
+                    context.read<LibraryBloc>().state,
+                    settingsState,
+                  );
+                  if (marked != null) {
+                    _openBookInReader(marked, marked is PdfBook ? 1 : 0);
+                    return;
+                  }
+                  context.read<LibraryBloc>().add(const SelectTopics([]));
+                  _scheduleSearchWithSettings(context, settingsState);
+                },
+                onClear: () {
+                  _update(
+                    context,
+                    state,
+                    settingsState,
+                    restoreSearchFocus: true,
+                  );
                 },
               ),
-              onChanged: (value) {
-                context.read<LibraryBloc>().add(UpdateSearchQuery(value));
-                context.read<LibraryBloc>().add(const SelectTopics([]));
-                _scheduleSearchWithSettings(context, settingsState);
-              },
-              onSubmitted: (value) async {
-                if (await _tryHandleDeepLink(context, value)) return;
-                if (!context.mounted) return;
-                // Enter על תוצאה מסומנת פותח אותה; החיפוש כבר רץ בהקלדה (#4468).
-                final marked = _markedSearchResult(
-                  context.read<LibraryBloc>().state,
-                  settingsState,
-                );
-                if (marked != null) {
-                  _openBookInReader(marked, marked is PdfBook ? 1 : 0);
-                  return;
-                }
-                context.read<LibraryBloc>().add(const SelectTopics([]));
-                _scheduleSearchWithSettings(context, settingsState);
-              },
-              onClear: () {
-                _update(
-                  context,
-                  state,
-                  settingsState,
-                  restoreSearchFocus: true,
-                );
-              },
             ),
           ),
         );
@@ -1034,11 +1115,37 @@ class _LibraryBrowserState extends State<LibraryBrowser>
   WeakReference<List<Book>>? _topicsSourceResults;
   List<String> _relevantTopicsCache = const [];
 
-  Widget? _buildTopicsSelection(
+  Widget? _buildTopicFilterRow(
     BuildContext context,
     LibraryState state,
   ) {
     if (state.searchResults == null) return null;
+    final author = state.authorFilter;
+    if (author != null) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8.0, vertical: 4.0),
+        child: Center(
+          child: Chip(
+            label: Text(
+              context.settingsText(
+                'מחבר: {author}',
+                args: {'author': author},
+              ),
+            ),
+            labelStyle: Theme.of(context).textTheme.labelSmall,
+            deleteIcon: const Icon(
+              FluentIcons.dismiss_24_regular,
+              size: AppTokens.iconXS,
+            ),
+            deleteButtonTooltipMessage: context.settingsText('נקה סינון'),
+            onDeleted: () {
+              context.read<LibraryBloc>().add(const ShowAuthorBooks(null));
+              _refocusSearchBar();
+            },
+          ),
+        ),
+      );
+    }
     const categoryTopics = [
       'תנך',
       'מדרש',
@@ -1064,34 +1171,133 @@ class _LibraryBrowserState extends State<LibraryBrowser>
     final relevant = _relevantTopicsCache;
     if (relevant.isEmpty) return null;
 
-    return FilterChipsSelector<String>(
+    return _buildTopicsSelection<String>(
       items: relevant,
       selectedItems: state.selectedTopics ?? [],
       labelBuilder: (item) => item,
-      wrapAlignment: WrapAlignment.center,
-      padding: const EdgeInsets.symmetric(horizontal: 8.0, vertical: 4.0),
       onSelectionChanged: (list) {
-        // סינון מקומי בלבד של התוצאות המוצגות — בלי חיפוש מחדש, כדי שלא
-        // יוצג סמל חיפוש ושצ'יפי שאר הקטגוריות יישארו (מבוססים על כל התוצאות).
+        // צ׳יפי הקטגוריות מבוססים על כל התוצאות; הסינון לא מפעיל חיפוש מחדש.
         context.read<LibraryBloc>().add(SelectTopics(list));
         _refocusSearchBar();
       },
-      chipBuilder: (context, item, isSelected) => Padding(
+    );
+  }
+
+  Widget _buildTopicsSelection<T>({
+    required List<T> items,
+    required List<T> selectedItems,
+    required String Function(T) labelBuilder,
+    required ValueChanged<List<T>> onSelectionChanged,
+  }) => FilterChipsSelector<T>(
+    items: items,
+    selectedItems: selectedItems,
+    labelBuilder: labelBuilder,
+    wrapAlignment: WrapAlignment.center,
+    padding: const EdgeInsets.symmetric(horizontal: 8.0, vertical: 4.0),
+    onSelectionChanged: onSelectionChanged,
+    chipBuilder: (context, item, isSelected) {
+      final theme = Theme.of(context);
+      final colors = theme.colorScheme;
+      return Padding(
         padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 2),
         child: Chip(
-          label: Text(item),
-          backgroundColor: isSelected
-              ? Theme.of(context).colorScheme.secondaryContainer
-              : null,
-          labelStyle: Theme.of(context).textTheme.labelSmall?.copyWith(
-            color: isSelected
-                ? Theme.of(context).colorScheme.onSecondaryContainer
-                : null,
+          label: Text(labelBuilder(item)),
+          backgroundColor: isSelected ? colors.secondaryContainer : null,
+          labelStyle: theme.textTheme.labelSmall?.copyWith(
+            color: isSelected ? colors.onSecondaryContainer : null,
           ),
           labelPadding: EdgeInsets.zero,
         ),
-      ),
+      );
+    },
+  );
+
+  /// שורת סוג ההתאמה מעל שורת הנושאים.
+  Widget? _buildResultFilters(BuildContext context, LibraryState state) {
+    final matchRow = _buildMatchFilterSelection(context, state);
+    final topicsRow = _buildTopicFilterRow(context, state);
+    if (matchRow == null || topicsRow == null) return matchRow ?? topicsRow;
+    return Column(children: [matchRow, topicsRow]);
+  }
+
+  // מפת סוגי ההתאמה מתחלפת עם כל חיפוש, ולכן מזהה את התוצאות שנספרו.
+  WeakReference<Map<Book, int>>? _matchCountsSource;
+  List<String>? _matchCountsTopics;
+  Map<LibraryMatchFilter, int> _matchCountsCache = const {};
+
+  Widget? _buildMatchFilterSelection(
+    BuildContext context,
+    LibraryState state,
+  ) {
+    final results = state.searchResults;
+    final kinds = state.searchMatchKinds;
+    if (results == null || kinds == null) return null;
+    final topics = state.selectedTopics;
+    if (!identical(kinds, _matchCountsSource?.target) ||
+        !identical(topics, _matchCountsTopics)) {
+      _matchCountsSource = WeakReference(kinds);
+      _matchCountsTopics = topics;
+      final counts = <LibraryMatchFilter, int>{};
+      for (final book in _filterByTopics(_visibleBooks(results), topics)) {
+        final bookKinds = kinds[book] ?? 0;
+        for (final filter in LibraryMatchFilter.values) {
+          final bit = filter.bookKind?.bit;
+          if (bit != null && bookKinds & bit != 0) {
+            counts[filter] = (counts[filter] ?? 0) + 1;
+          }
+        }
+      }
+      final folders = _filterByTopics(
+        state.searchCategoryResults ?? const <Category>[],
+        topics,
+      ).length;
+      if (folders > 0) counts[LibraryMatchFilter.folders] = folders;
+      _matchCountsCache = counts;
+    }
+    final counts = _matchCountsCache;
+    final selected = state.selectedMatchFilters;
+    // סינון לפי סוג יחיד לא משנה דבר; צ'יפ שנבחר נשאר כדי שאפשר יהיה לבטלו.
+    if (counts.length < 2 && selected.isEmpty) return null;
+
+    return _buildTopicsSelection<LibraryMatchFilter>(
+      items: [
+        for (final filter in LibraryMatchFilter.values)
+          if (counts.containsKey(filter) || selected.contains(filter)) filter,
+      ],
+      selectedItems: selected.toList(),
+      labelBuilder: (filter) => '${filter.label} (${counts[filter] ?? 0})',
+      onSelectionChanged: (list) {
+        context.read<LibraryBloc>().add(SelectMatchFilters(list.toSet()));
+        _refocusSearchBar();
+      },
     );
+  }
+
+  /// תוצאות האיתור אחרי סינון הנושאים וסוג ההתאמה, לפי סדר התצוגה.
+  List<Book> _displayedSearchBooks(LibraryState state, List<Book> visible) {
+    if (state.selectedMatchFilters.isEmpty &&
+        (state.selectedTopics?.isEmpty ?? true)) {
+      return visible;
+    }
+    return visible.where(state.matchesSearchBook).toList();
+  }
+
+  ({List<Category> official, List<Category> other}) _displayedSearchCategories(
+    LibraryState state,
+  ) {
+    if (!LibraryMatchFilter.showsFolders(state.selectedMatchFilters)) {
+      return (official: const [], other: const []);
+    }
+    final official = <Category>[];
+    final other = <Category>[];
+    final categories = _filterByTopics(
+      state.searchCategoryResults ?? const <Category>[],
+      state.selectedTopics,
+    );
+    for (final category in categories) {
+      (category.isOfficial ? official : other).add(category);
+    }
+    return (official: official, other: other);
   }
 
   // ── Body row ──────────────────────────────────────────────────────────────
@@ -1131,11 +1337,24 @@ class _LibraryBrowserState extends State<LibraryBrowser>
                     fieldFocusNode: context
                         .read<FocusRepository>()
                         .librarySearchFocusNode,
-                    hint: context.settingsText('לחיצה תחליף את הטקסט שהוקלד'),
+                    hint: context.settingsText(
+                      'לחיצה תחליף את הטקסט שהוקלד',
+                    ),
                     onApplied: _applyLibraryLayoutFix,
                   ),
                   ?_buildBreadcrumbBar(context, state, settingsState),
                   Expanded(child: _buildContent(state)),
+                  // בתחתית ולא מעל הרשימה: הכרטיסים נשארים במקומם (הרשימה
+                  // מעוגנת למעלה), והסרגל לא מכסה את השורה האחרונה בגלילה.
+                  Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 560),
+                      child: LibrarySelectionBar(
+                        selection: _selection,
+                        onOpen: _openSelectedBooks,
+                      ),
+                    ),
+                  ),
                 ],
               );
 
@@ -1153,7 +1372,7 @@ class _LibraryBrowserState extends State<LibraryBrowser>
           ),
           paneContent: _buildPreviewPane(settingsState),
           paneWidth: previewPaneWidths.paneWidth,
-          minMainContentWidth: 200,
+          minMainContentWidth: SidePaneSpecs.libraryPreview.minMainContentWidth,
           onClose: () => _hidePreviewPanel(settingsState),
           onOpen: () => _showPreviewPanel(settingsState),
           paneColor: Theme.of(ctx).colorScheme.surface,
@@ -1222,16 +1441,20 @@ class _LibraryBrowserState extends State<LibraryBrowser>
         child: Center(
           child: Container(
             width: 200,
-            height: 144,
+            // גובה מינימלי ולא קבוע: בהגדלת טקסט ההודעה נשברת ליותר שורות.
+            constraints: const BoxConstraints(minHeight: 144),
+            padding: const EdgeInsets.symmetric(vertical: AppTokens.spaceMD),
             decoration: BoxDecoration(
               color: Theme.of(context).colorScheme.surface,
               borderRadius: AppTokens.borderRadiusAll,
               boxShadow: AppShadows.floating(Theme.of(context).colorScheme),
             ),
-            child: LoadingIndicator(
-              strokeWidth: 3,
-              icon: OtzariaIcons.bookshelf_24_regular,
-              message: context.settingsText('טוען את הספרייה'),
+            child: IntrinsicHeight(
+              child: LoadingIndicator(
+                strokeWidth: 3,
+                icon: OtzariaIcons.bookshelf_24_regular,
+                message: context.settingsText('טוען את הספרייה'),
+              ),
             ),
           ),
         ),
@@ -1532,14 +1755,14 @@ class _LibraryBrowserState extends State<LibraryBrowser>
     final tab = searchQuery != null && searchQuery.isNotEmpty
         ? SearchingTab.newSearch('חיפוש', searchQuery)
         : null;
-    showDialog(
+    showDialogUntilTornDown(
       context: context,
       builder: (context) => SearchDialog(existingTab: tab),
     );
   }
 
   /// בונה את ווידג'ט המצב הריק עם הלוגיקה המתאימה.
-  /// אם טקסט החיפוש הוא קישור otzaria://, מציג מצב קישור ישיר.
+  /// אם טקסט החיפוש הוא קישור נתמך, מציג מצב קישור ישיר.
   Widget _buildEmptyState(
     BuildContext context,
     LibraryState state,
@@ -1621,24 +1844,28 @@ class _LibraryBrowserState extends State<LibraryBrowser>
               final repo = context.read<FocusRepository>();
               return _buildEmptyState(context, state, settingsState, repo);
             }
-            final displayBooks = _filterByTopics(books, state.selectedTopics);
-            final displayCategories = _filterByTopics(
-              categories,
-              state.selectedTopics,
+            final displayBooks = _displayedSearchBooks(state, books);
+            final (:official, :other) = _displayedSearchCategories(state);
+            final displayLimit = min(
+              displayBooks.length,
+              _kSearchGridBooksCap,
             );
-            final displayLimit = min(displayBooks.length, 100);
-            final topicsHeader = _buildTopicsSelection(context, state);
+            final filtersHeader = _buildResultFilters(context, state);
             return SingleChildScrollView(
               key: PageStorageKey(state.currentCategory),
               child: Column(
                 children: [
-                  ?topicsHeader,
-                  if (displayBooks.isNotEmpty)
-                    _buildSearchResultsGrid(displayBooks, displayLimit),
-                  if (displayCategories.isNotEmpty)
+                  ?filtersHeader,
+                  if (official.isNotEmpty || displayBooks.isNotEmpty)
+                    _buildSearchResultsGrid(
+                      official,
+                      displayBooks,
+                      displayLimit,
+                    ),
+                  if (other.isNotEmpty)
                     _buildSearchCategoriesGrid(
-                      displayCategories,
-                      firstFocus: displayBooks.isEmpty,
+                      other,
+                      firstFocus: official.isEmpty && displayBooks.isEmpty,
                     ),
                 ],
               ),
@@ -1653,10 +1880,12 @@ class _LibraryBrowserState extends State<LibraryBrowser>
             final repo = context.read<FocusRepository>();
             return _buildEmptyState(context, state, settingsState, repo);
           }
+          final (:official, :other) = _displayedSearchCategories(state);
           return _buildSearchListView(
-            _filterByTopics(visibleResults, state.selectedTopics),
-            _buildTopicsSelection(context, state),
-            categories: _filterByTopics(categories, state.selectedTopics),
+            _displayedSearchBooks(state, visibleResults),
+            _buildResultFilters(context, state),
+            leadingCategories: official,
+            categories: other,
           );
         }
         return _buildListView(state.currentCategory!);
@@ -1679,61 +1908,59 @@ class _LibraryBrowserState extends State<LibraryBrowser>
   Widget _buildCategoryContent(Category category) {
     final (subCategories: filteredSubCategories, books: filteredBooks) =
         _displayedContent(category);
+    final categoryCount = filteredSubCategories.length;
+    final tourBookTitle = _tourPreviewBook?.title;
+    // בוחרים לפי סדר התצוגה גם כשהגלילה בונה קודם ספר בעל שם זהה בהמשך.
+    final tourBookIndex = tourBookTitle == null
+        ? -1
+        : filteredBooks.indexWhere((book) => book.title == tourBookTitle);
 
-    // הפריט הראשון ברשת מקבל את צומת הפוקוס — כניסה מהחיפוש ב-Tab/חץ-מטה.
-    final allItems = <Widget>[
-      ...filteredSubCategories.indexed.map(
-        ((int, Category) entry) => KeyedSubtree(
-          key: _tourCategoryKeys.putIfAbsent(entry.$2.path, GlobalKey.new),
-          child: _buildCategoryGridItem(
-            entry.$2,
-            focusNode: entry.$1 == 0 ? _firstGridItemFocusNode : null,
-          ),
-        ),
-      ),
-    ];
-
-    var attachedTourKey = false;
-    for (final (bookIndex, book) in filteredBooks.indexed) {
-      final item = _buildBookItem(
-        book,
-        focusNode: filteredSubCategories.isEmpty && bookIndex == 0
-            ? _firstGridItemFocusNode
-            : null,
-      );
-      final isTourBook =
-          _tourPreviewBook != null &&
-          !attachedTourKey &&
-          book.title == _tourPreviewBook!.title;
-      allItems.add(
-        isTourBook
-            ? KeyedSubtree(
-                key: _tourBookCardKey,
-                child: item,
-              )
-            : item,
-      );
-      if (isTourBook) {
-        attachedTourKey = true;
-      }
-    }
-    final grid = MyGridView(
+    final grid = MyGridView.builder(
       key: PageStorageKey(category),
-      items: allItems,
-      // בחלון קטן (טלפון, AppDensity.isSmallWindow) כרטיסי התיקייה נמוכים
-      // מכרטיסי הספר (q12 Q8, ss4). במחשב הרשת לא משתנה.
+      itemCount: categoryCount + filteredBooks.length,
+      itemBuilder: (_, index) {
+        // הפריט הראשון ברשת מקבל את צומת הפוקוס לכניסה מהחיפוש.
+        final focusNode = index == 0 ? _firstGridItemFocusNode : null;
+        if (index < categoryCount) {
+          final subCategory = filteredSubCategories[index];
+          return KeyedSubtree(
+            key: _tourCategoryKeys.putIfAbsent(subCategory.path, GlobalKey.new),
+            child: _buildCategoryGridItem(subCategory, focusNode: focusNode),
+          );
+        }
+
+        final bookIndex = index - categoryCount;
+        final item = _buildBookItem(
+          filteredBooks[bookIndex],
+          focusNode: focusNode,
+        );
+        return bookIndex == tourBookIndex
+            ? KeyedSubtree(key: _tourBookCardKey, child: item)
+            : item;
+      },
+      // בחלון קטן (AppDensity.isSmallWindow: טלפון, או מחשב צר או נמוך)
+      // כרטיסי התיקייה נמוכים מכרטיסי הספר (q12 Q8, ss4).
       leadingCategoryCount: AppDensity.isSmallWindow(MediaQuery.sizeOf(context))
-          ? filteredSubCategories.length
+          ? categoryCount
           : 0,
       onExitTop: () => _refocusSearchBar(selectAll: true),
       scrollable: true,
       controller: _categoryGridController,
     );
     // לחיצה על רקע ריק (בין כרטיסים או מתחתם): כרטיס שנלחץ מנצח בזירת המחוות.
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: _returnPreviewToCurrent,
-      child: grid,
+    // הפוקוס עובר לרקע, אחרת הכרטיס נשאר צבוע בשכבת הפוקוס (#5607).
+    return Focus(
+      skipTraversal: true,
+      child: Builder(
+        builder: (context) => GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            Focus.of(context).requestFocus();
+            _returnPreviewToCurrent();
+          },
+          child: grid,
+        ),
+      ),
     );
   }
 
@@ -1743,11 +1970,20 @@ class _LibraryBrowserState extends State<LibraryBrowser>
     FocusNode? focusNode,
   }) {
     if (book is ExternalLibraryBook) {
-      return BookGridItem(
-        book: book,
-        onBookClickCallback: () => _openExternalBook(book),
-        showTopics: showTopics,
-        focusNode: focusNode,
+      return _withBookKeyboardActivation(
+        book,
+        false,
+        _BookPointerActivation(
+          key: ObjectKey(book),
+          builder: (bind, bindFocus) => BookGridItem(
+            book: book,
+            onBookClickCallback: bind(
+              (modifiers) => _openExternalBookUnlessSelecting(book, modifiers),
+            ),
+            showTopics: showTopics,
+            focusNode: focusNode,
+          ),
+        ),
       );
     }
     return BlocBuilder<SettingsBloc, SettingsState>(
@@ -1760,41 +1996,65 @@ class _LibraryBrowserState extends State<LibraryBrowser>
               (p.previewBook != c.previewBook) &&
               (p.previewBook == book || c.previewBook == book),
           builder: (ctx, libState) {
-            final isSelected =
+            final isPreviewed =
                 _isPreviewPanelVisible(settingsState) &&
                 libState.previewBook == book;
-            return _withBookEnterShortcut(
-              book,
-              _isPreviewPanelVisible(settingsState),
-              _withTalmudFormatMenu(
-                book,
-                book is PdfBook ? 1 : 0,
-                GestureDetector(
-                  onDoubleTap: () =>
-                      _openBookInReader(book, book is PdfBook ? 1 : 0),
-                  child: BookGridItem(
-                    book: book,
-                    showTopics: showTopics,
-                    isSelected: isSelected,
-                    focusNode: focusNode,
-                    onFocused: _isPreviewPanelVisible(settingsState)
-                        ? () => _showBookPreview(book)
-                        : null,
-                    onBookClickCallback: () {
-                      if (_isPreviewPanelVisible(settingsState)) {
-                        _showBookPreview(book);
-                      } else {
-                        _openBookInReader(book, book is PdfBook ? 1 : 0);
-                      }
-                    },
-                    onBookDeleted: () {
-                      if (ctx.mounted) {
-                        ctx.read<LibraryBloc>().add(RefreshLibrary());
-                      }
-                    },
+            return ListenableBuilder(
+              listenable: _selection,
+              builder: (ctx, _) {
+                final isChecked = _selection.contains(book);
+                return _withBookContextMenu(
+                  book,
+                  book is PdfBook ? 1 : 0,
+                  _BookPointerActivation(
+                    key: ObjectKey(book),
+                    selectionActive: _selection.isNotEmpty,
+                    builder: (bind, bindFocus) => _withBookKeyboardActivation(
+                      book,
+                      _isPreviewPanelVisible(settingsState),
+                      GestureDetector(
+                        onDoubleTap: bind((modifiers) {
+                          if (_inSelectionGesture(modifiers)) return;
+                          _openBookInReader(book, book is PdfBook ? 1 : 0);
+                        }),
+                        child: BookGridItem(
+                          book: book,
+                          showTopics: showTopics,
+                          isSelected: isPreviewed || isChecked,
+                          isChecked: isChecked,
+                          focusNode: focusNode,
+                          // הלחיצה מעבירה פוקוס לפני שמוחלט אם היא בחירה; בזמן
+                          // איסוף ספרים התצוגה המקדימה נשארת במקומה.
+                          onFocused: _isPreviewPanelVisible(settingsState)
+                              ? bindFocus(() {
+                                  if (!_inSelectionGesture(
+                                    _currentBookModifiers(),
+                                  )) {
+                                    _showBookPreview(book);
+                                  }
+                                })
+                              : null,
+                          onBookClickCallback: bind((modifiers) {
+                            if (_handleBookSelectionTap(book, modifiers)) {
+                              return;
+                            }
+                            if (_isPreviewPanelVisible(settingsState)) {
+                              _showBookPreview(book);
+                            } else {
+                              _openBookInReader(book, book is PdfBook ? 1 : 0);
+                            }
+                          }, requestsFocus: true),
+                          onBookDeleted: () {
+                            if (ctx.mounted) {
+                              ctx.read<LibraryBloc>().add(RefreshLibrary());
+                            }
+                          },
+                        ),
+                      ),
+                    ),
                   ),
-                ),
-              ),
+                );
+              },
             );
           },
         );
@@ -1815,12 +2075,19 @@ class _LibraryBrowserState extends State<LibraryBrowser>
         !_isPreviewPanelVisible(settings)) {
       return null;
     }
-    return (state.searchResults?.contains(marked) ?? false) ? marked : null;
+    return (state.searchResults?.contains(marked) ?? false) &&
+            state.matchesSearchBook(marked) &&
+            _visibleBooks([marked]).isNotEmpty
+        ? marked
+        : null;
   }
 
-  /// Enter פותח את הספר רק כשהשורה או הכרטיס ממוקדים, ולא כפתור בתוכם.
-  Widget _withBookEnterShortcut(Book book, bool previewVisible, Widget child) {
-    if (!previewVisible) return child;
+  /// הפעלה מהמקלדת משתמשת במקשים הנוכחיים, בנפרד מלחיצת עכבר מושהית.
+  Widget _withBookKeyboardActivation(
+    Book book,
+    bool previewVisible,
+    Widget child,
+  ) {
     return Focus(
       canRequestFocus: false,
       skipTraversal: true,
@@ -1831,33 +2098,140 @@ class _LibraryBrowserState extends State<LibraryBrowser>
         final activate = const [
           SingleActivator(LogicalKeyboardKey.enter),
           SingleActivator(LogicalKeyboardKey.numpadEnter),
+          SingleActivator(LogicalKeyboardKey.space),
         ].any((shortcut) => shortcut.accepts(event, HardwareKeyboard.instance));
         if (!activate) return KeyEventResult.ignored;
-        _openBookInReader(book, book is PdfBook ? 1 : 0);
+        if (_selection.isNotEmpty) {
+          if (event.logicalKey == LogicalKeyboardKey.space) {
+            _selection.toggle(book);
+          } else {
+            _openSelectedBooks();
+          }
+        } else if (previewVisible &&
+            event.logicalKey == LogicalKeyboardKey.space) {
+          _showBookPreview(book);
+        } else {
+          _openBookInReader(book, book is PdfBook ? 1 : 0);
+        }
         return KeyEventResult.handled;
       },
       child: child,
     );
   }
 
+  // ── בחירה מרובה לפתיחה בבת אחת ─────────────────────────────────────────────
+
+  bool _inSelectionGesture(_BookSelectionModifiers modifiers) =>
+      _selection.isNotEmpty || modifiers.shift || modifiers.additive;
+
+  /// Shift מוסיף טווח; Ctrl/Cmd או בחירה קיימת מחליפים את מצב הספר.
+  bool _handleBookSelectionTap(Book book, _BookSelectionModifiers modifiers) {
+    if (!_inSelectionGesture(modifiers)) return false;
+    if (modifiers.shift) {
+      _selection.selectRange(book, _visibleBookOrder());
+    } else {
+      _selection.toggle(book);
+    }
+    return true;
+  }
+
+  /// הספרים המוצגים עכשיו, לפי סדר התצוגה — הבסיס לבחירת טווח.
+  List<Book> _visibleBookOrder() {
+    final state = context.read<LibraryBloc>().state;
+    final isGrid = context.read<SettingsBloc>().state.libraryViewMode == 'grid';
+    final results = state.searchResults;
+    if (results != null) {
+      final books = _displayedSearchBooks(state, _visibleBooks(results));
+      return isGrid ? books.take(_kSearchGridBooksCap).toList() : books;
+    }
+    final category = state.currentCategory;
+    if (category == null) return const [];
+    if (isGrid) return _displayedContent(category).books;
+    return [
+      for (final row in _buildFlatTreeRows(category))
+        if (row.book != null) row.book!,
+    ];
+  }
+
+  /// Esc מבטל את הבחירה גם כשהפוקוס לא על הספרייה (לחיצה על שורה ברשימה לא
+  /// מעבירה אליה פוקוס), ולכן המאזין נרשם רק כל עוד יש בחירה.
+  void _syncSelectionEscapeHandler() {
+    if (_selection.isNotEmpty == _escapeHandlerRegistered) return;
+    _escapeHandlerRegistered = _selection.isNotEmpty;
+    if (_escapeHandlerRegistered) {
+      HardwareKeyboard.instance.addHandler(_handleSelectionEscape);
+    } else {
+      HardwareKeyboard.instance.removeHandler(_handleSelectionEscape);
+    }
+  }
+
+  bool _handleSelectionEscape(KeyEvent event) {
+    if (event is! KeyDownEvent ||
+        event.logicalKey != LogicalKeyboardKey.escape ||
+        !mounted) {
+      return false;
+    }
+    // הספרייה נשארת חיה מאחורי מסך הקריאה; Esc בדיאלוג סוגר את הדיאלוג בלבד;
+    // ו-Esc בשדה טקסט שייך לשדה, חוץ משדה החיפוש של הספרייה שאינו משתמש בו.
+    final onLibraryScreen =
+        context.read<NavigationBloc>().state.currentScreen == Screen.library;
+    final searchFocused = context
+        .read<FocusRepository>()
+        .librarySearchFocusNode
+        .hasFocus;
+    if (!onLibraryScreen ||
+        !AppWindowKeys.isActiveWindow(context) ||
+        !(ModalRoute.isCurrentOf(context) ?? true) ||
+        (isEditableTextFocusTarget() && !searchFocused)) {
+      return false;
+    }
+    _selection.clear();
+    return true;
+  }
+
+  /// פותח את הספרים שנבחרו לפי סדר הבחירה: כל ספר עובר באותו מסלול כמו פתיחה
+  /// בודדת (פורמט בבלי, היסטוריה, טאב קיים), ורק בסוף עוברים למסך הקריאה.
+  Future<void> _openSelectedBooks() async {
+    final books = _selection.books;
+    if (books.isEmpty) return;
+    // מנקים מיד, כדי שלחיצה כפולה על הכפתור לא תפתח את הספרים פעמיים.
+    _selection.clear();
+    final coordinator = bookOpenCoordinatorOf(context);
+    for (final (i, book) in books.indexed) {
+      if (!mounted) return;
+      await _openBookInReader(
+        book,
+        book is PdfBook ? 1 : 0,
+        navigate: false,
+        // רק הטאב שעוזבים נשמר להיסטוריה, לא טאבים שנפתחו בתוך אותה פעולה.
+        captureHistory: i == 0,
+      );
+    }
+    if (mounted) coordinator.showReadingScreen();
+  }
+
   Widget _buildSearchListView(
     List<Book> books,
     Widget? header, {
+    List<Category> leadingCategories = const [],
     List<Category> categories = const [],
   }) {
+    final leading = leadingCategories.length;
     return _LibraryBrowserList(
       header: header,
-      itemCount: books.length + categories.length,
+      itemCount: leading + books.length + categories.length,
       forPanel: false,
       itemBuilder: (context, index) {
-        if (index >= books.length) {
+        if (index < leading || index >= leading + books.length) {
           return _buildSearchCategoryListItem(
-            categories[index - books.length],
+            index < leading
+                ? leadingCategories[index]
+                : categories[index - leading - books.length],
             focusNode: index == 0 ? _firstGridItemFocusNode : null,
           );
         }
         return _buildListBookItem(
-          books[index],
+          books[index - leading],
           0,
           itemStyle: _LibraryListItemStyle.search,
           focusNode: index == 0 ? _firstGridItemFocusNode : null,
@@ -1911,6 +2285,7 @@ class _LibraryBrowserState extends State<LibraryBrowser>
     Category category, {
     FocusNode? focusNode,
     String? parentPath,
+    bool compact = false,
   }) {
     return _withCategorySelection(
       category,
@@ -1924,6 +2299,7 @@ class _LibraryBrowserState extends State<LibraryBrowser>
           onFocused: onDoubleTap == null ? null : onTap,
           focusNode: focusNode,
           parentPath: parentPath,
+          compact: compact,
         ),
       ),
     );
@@ -2249,7 +2625,7 @@ class _LibraryBrowserState extends State<LibraryBrowser>
               child: LibraryOverflowTooltipText(
                 text: category.title,
                 maxLines: 1,
-                textAlign: TextAlign.right,
+                textAlign: TextAlign.start,
                 style: titleStyle,
               ),
             ),
@@ -2324,6 +2700,8 @@ class _LibraryBrowserState extends State<LibraryBrowser>
     required bool isSelected,
     required VoidCallback onTap,
     String? pathLine,
+    List<Category> pathCategories = const [],
+    List<String> authorLinks = const [],
     VoidCallback? onDoubleTap,
     FocusNode? focusNode,
     Widget? trailing,
@@ -2388,21 +2766,43 @@ class _LibraryBrowserState extends State<LibraryBrowser>
                     LibraryOverflowTooltipText(
                       text: title,
                       maxLines: 1,
-                      textAlign: TextAlign.right,
+                      textAlign: TextAlign.start,
                       style: titleStyle,
                     ),
                     if (subtitle != null && subtitle.isNotEmpty)
-                      LibraryOverflowTooltipText(
-                        text: subtitle,
-                        maxLines: 1,
-                        textAlign: TextAlign.right,
-                        style: subtitleStyle,
-                      ),
-                    if (pathLine != null && pathLine.isNotEmpty)
+                      if (authorLinks.isNotEmpty)
+                        _RowLinks(
+                          links: [
+                            for (final author in authorLinks)
+                              (
+                                authorLinks.length == 1 ? subtitle : author,
+                                () => _showAuthorBooks(author),
+                              ),
+                          ],
+                          tooltip: context.settingsText('כל ספרי המחבר'),
+                          style: subtitleStyle,
+                        )
+                      else
+                        LibraryOverflowTooltipText(
+                          text: subtitle,
+                          maxLines: 1,
+                          textAlign: TextAlign.start,
+                          style: subtitleStyle,
+                        ),
+                    if (pathCategories.isNotEmpty)
+                      _RowLinks(
+                        links: [
+                          for (final category in pathCategories)
+                            (category.title, () => _openCategory(category)),
+                        ],
+                        tooltip: context.settingsText('עבור לקטגוריה'),
+                        style: subtitleStyle?.copyWith(color: cs.secondary),
+                      )
+                    else if (pathLine != null && pathLine.isNotEmpty)
                       LibraryOverflowTooltipText(
                         text: pathLine,
                         maxLines: 1,
-                        textAlign: TextAlign.right,
+                        textAlign: TextAlign.start,
                         style: subtitleStyle?.copyWith(color: cs.secondary),
                       ),
                   ],
@@ -2434,6 +2834,7 @@ class _LibraryBrowserState extends State<LibraryBrowser>
     required bool isSelected,
     required VoidCallback onTap,
     required VoidCallback onDoubleTap,
+    bool isChecked = false,
     FocusNode? focusNode,
     VoidCallback? onBookDeleted,
   }) {
@@ -2441,15 +2842,22 @@ class _LibraryBrowserState extends State<LibraryBrowser>
     const double iconSize = 14.0;
     final cs = Theme.of(context).colorScheme;
 
+    // ספר שנבחר לפתיחה מרובה מציג וי במקום סמל הפורמט.
     final leadingWidget = Container(
       width: iconBoxSize,
       height: iconBoxSize,
       decoration: BoxDecoration(
-        color: cs.secondaryContainer,
+        color: isChecked ? cs.primary : cs.secondaryContainer,
         borderRadius: AppTokens.borderRadiusAll,
       ),
       child: Center(
-        child: _buildListRowIconChild(book, cs, iconSize),
+        child: isChecked
+            ? Icon(
+                FluentIcons.checkmark_24_regular,
+                color: cs.onPrimary,
+                size: iconSize,
+              )
+            : _buildListRowIconChild(book, cs, iconSize),
       ),
     );
 
@@ -2466,7 +2874,11 @@ class _LibraryBrowserState extends State<LibraryBrowser>
       leadingWidget: leadingWidget,
       title: book.title,
       subtitle: book.author,
+      authorLinks: book.authors,
       pathLine: pathLine,
+      pathCategories: itemStyle == _LibraryListItemStyle.search
+          ? _bookCategoryPath(book)
+          : const [],
       level: level,
       itemStyle: itemStyle,
       isSelected: isSelected,
@@ -2584,38 +2996,51 @@ class _LibraryBrowserState extends State<LibraryBrowser>
               (p.previewBook != c.previewBook) &&
               (p.previewBook == book || c.previewBook == book),
           builder: (ctx, libState) {
-            final isSelected =
+            final isPreviewed =
                 _isPreviewPanelVisible(settingsState) &&
                 libState.previewBook == book;
-            return _withBookEnterShortcut(
-              book,
-              _isPreviewPanelVisible(settingsState),
-              _withTalmudFormatMenu(
-                book,
-                book is PdfBook ? 1 : 0,
-                _buildBookListRow(
-                  context: ctx,
-                  book: book,
-                  level: level,
-                  itemStyle: itemStyle,
-                  isSelected: isSelected,
-                  focusNode: focusNode,
-                  onTap: () {
-                    if (_isPreviewPanelVisible(settingsState)) {
-                      _showBookPreview(book);
-                    } else {
-                      _openBookInReader(book, book is PdfBook ? 1 : 0);
-                    }
-                  },
-                  onDoubleTap: () =>
-                      _openBookInReader(book, book is PdfBook ? 1 : 0),
-                  onBookDeleted: () {
-                    if (ctx.mounted) {
-                      ctx.read<LibraryBloc>().add(RefreshLibrary());
-                    }
-                  },
-                ),
-              ),
+            return ListenableBuilder(
+              listenable: _selection,
+              builder: (ctx, _) {
+                final isChecked = _selection.contains(book);
+                return _withBookContextMenu(
+                  book,
+                  book is PdfBook ? 1 : 0,
+                  _BookPointerActivation(
+                    key: ObjectKey(book),
+                    builder: (bind, bindFocus) => _withBookKeyboardActivation(
+                      book,
+                      _isPreviewPanelVisible(settingsState),
+                      _buildBookListRow(
+                        context: ctx,
+                        book: book,
+                        level: level,
+                        itemStyle: itemStyle,
+                        isSelected: isPreviewed || isChecked,
+                        isChecked: isChecked,
+                        focusNode: focusNode,
+                        onTap: bind((modifiers) {
+                          if (_handleBookSelectionTap(book, modifiers)) return;
+                          if (_isPreviewPanelVisible(settingsState)) {
+                            _showBookPreview(book);
+                          } else {
+                            _openBookInReader(book, book is PdfBook ? 1 : 0);
+                          }
+                        }),
+                        onDoubleTap: bind((modifiers) {
+                          if (_inSelectionGesture(modifiers)) return;
+                          _openBookInReader(book, book is PdfBook ? 1 : 0);
+                        }),
+                        onBookDeleted: () {
+                          if (ctx.mounted) {
+                            ctx.read<LibraryBloc>().add(RefreshLibrary());
+                          }
+                        },
+                      ),
+                    ),
+                  ),
+                );
+              },
             );
           },
         );
@@ -2630,13 +3055,22 @@ class _LibraryBrowserState extends State<LibraryBrowser>
     _LibraryListItemStyle itemStyle = _LibraryListItemStyle.root,
     FocusNode? focusNode,
   }) {
-    return _buildExternalBookListRow(
-      context: context,
-      book: book,
-      level: level,
-      itemStyle: itemStyle,
-      focusNode: focusNode,
-      onTap: () => _openExternalBook(book),
+    return _withBookKeyboardActivation(
+      book,
+      false,
+      _BookPointerActivation(
+        key: ObjectKey(book),
+        builder: (bind, bindFocus) => _buildExternalBookListRow(
+          context: context,
+          book: book,
+          level: level,
+          itemStyle: itemStyle,
+          focusNode: focusNode,
+          onTap: bind(
+            (modifiers) => _openExternalBookUnlessSelecting(book, modifiers),
+          ),
+        ),
+      ),
     );
   }
 
@@ -2663,28 +3097,42 @@ class _LibraryBrowserState extends State<LibraryBrowser>
         .toList();
   }
 
+  /// [navigate] ו-[captureHistory] כבויים כשהספר נפתח כחלק מפתיחת כמה ספרים
+  /// ([_openSelectedBooks]).
   Future<void> _openBookInReader(
     Book book,
     int index, {
     bool? forcePdf,
+    bool navigate = true,
+    bool captureHistory = true,
   }) async {
     // אין לספר חיצוני טאב קריאה; "פתח" בתצוגה המקדימה מגיע גם לכאן.
     if (book is ExternalLibraryBook) {
       _openExternalBook(book);
       return;
     }
+    final coordinator = bookOpenCoordinatorOf(context, fromLibrary: true);
     final handled = await openLibraryBookPerTalmudBavliFormat(
       context,
       book,
       index,
       forcePdf: forcePdf,
+      navigate: navigate,
+      captureHistory: captureHistory,
+      bookOpener: coordinator,
     );
     if (handled || !mounted) return;
     // בקשה מפורשת ל-PDF שלא נענתה = אין מהדורת PDF למסכת; נפתח הטקסט.
     if (forcePdf == true) {
       UiSnack.showError(LibraryMessages.talmudPdfEditionMissing(book.title));
     }
-    openBook(context, book, index, '');
+    coordinator.openBook(
+      book,
+      index,
+      '',
+      navigate: navigate,
+      captureHistory: captureHistory,
+    );
   }
 
   /// האם ל-[book] רלוונטית בחירת פורמט פתיחה — מסכת בבלי רשמית, שקיימת לה
@@ -2692,25 +3140,70 @@ class _LibraryBrowserState extends State<LibraryBrowser>
   bool _offersTalmudFormatChoice(Book book) =>
       book is TextBook && book.source.isOfficial && isTalmudBavliBook(book);
 
-  /// עוטף פריט ספר בתפריט הקשר לבחירת פורמט הפתיחה של מסכת בבלי.
-  Widget _withTalmudFormatMenu(Book book, int index, Widget child) {
-    if (!_offersTalmudFormatChoice(book)) return child;
+  /// עוטף פריט ספר בתפריט הקשר: הוספה לבחירה המרובה (גם בלי מקלדת, ובמגע
+  /// בלחיצה ארוכה), ולמסכת בבלי גם בחירת פורמט הפתיחה.
+  Widget _withBookContextMenu(Book book, int index, Widget child) {
+    // קיצורי הבחירה נשארים מקומיים לספר; Enter רגיל פותח את הבחירה כולה.
+    void toggle() => _selection.toggle(book);
+    void range() => _selection.selectRange(book, _visibleBookOrder());
+    return CallbackShortcuts(
+      bindings: {
+        for (final key in const [
+          LogicalKeyboardKey.enter,
+          LogicalKeyboardKey.numpadEnter,
+          LogicalKeyboardKey.space,
+        ]) ...{
+          SingleActivator(key, control: true): toggle,
+          SingleActivator(key, meta: true): toggle,
+        },
+        const SingleActivator(LogicalKeyboardKey.enter, shift: true): range,
+        const SingleActivator(LogicalKeyboardKey.numpadEnter, shift: true):
+            range,
+      },
+      child: _buildBookContextMenuRegion(book, index, child),
+    );
+  }
+
+  Widget _buildBookContextMenuRegion(Book book, int index, Widget child) {
     return AppContextMenuRegion(
       // בלי isSelected: אייקון מוביל יחד עם סימון-נבחר מאפס את תקציב הרוחב
       // של הלייבל, וה-Spacer שבשורת הפריט נופל על רוחב לא-חסום.
-      menuBuilder: (_, _) => [
+      menuBuilder: (menuContext, _) => [
         AppContextMenuEntry(
-          label: context.settingsText('פתיחה כטקסט'),
-          icon: OtzariaIcons.book_alef_24_regular,
-          onTap: () => _openBookInReader(book, index, forcePdf: false),
+          label: context.settingsText(
+            _selection.contains(book) ? 'הסר מהבחירה' : 'הוסף לבחירה',
+          ),
+          icon: _selection.contains(book)
+              ? FluentIcons.checkbox_checked_24_regular
+              : FluentIcons.checkbox_unchecked_24_regular,
+          onTap: () => _selection.toggle(book),
         ),
-        AppContextMenuEntry(
-          label: context.settingsText('פתיחה כ-PDF'),
-          icon: OtzariaIcons.book_pdf_24_regular,
-          onTap: () => _openBookInReader(book, index, forcePdf: true),
-        ),
+        if (_offersTalmudFormatChoice(book)) ...[
+          AppContextMenuEntry(
+            label: context.settingsText('פתיחה כטקסט'),
+            icon: OtzariaIcons.book_alef_24_regular,
+            onTap: () => _openBookInReader(book, index, forcePdf: false),
+          ),
+          AppContextMenuEntry(
+            label: context.settingsText('פתיחה כ-PDF'),
+            icon: OtzariaIcons.book_pdf_24_regular,
+            onTap: () => _openBookInReader(book, index, forcePdf: true),
+          ),
+        ],
+        // ספר מספק חיצוני אינו מקבל פריטי תוספים (#4466).
+        if (book is! ExternalLibraryBook)
+          ...buildPluginContextMenuSection(
+            context: 'library-book',
+            selection: {
+              ...PluginBookIdentity.toJsonWithUid(book),
+              'bookTitle': book.title,
+              'categoryPath': FacetHelper.resolveCategoryPath(book),
+              'text': '',
+            },
+            menuContext: menuContext,
+          ),
       ],
-      child: child,
+      child: Semantics(selected: _selection.contains(book), child: child),
     );
   }
 
@@ -2825,9 +3318,53 @@ class _LibraryBrowserState extends State<LibraryBrowser>
     return rect;
   }
 
+  /// שרשרת התיקיות של הספר מתחת לשורש, לקישורים בשורת הנתיב.
+  List<Category> _bookCategoryPath(Book book) {
+    final path = <Category>[];
+    for (
+      var c = book.category;
+      c != null && c.parent != null && !identical(c, c.parent);
+      c = c.parent
+    ) {
+      path.insert(0, c);
+    }
+    return path;
+  }
+
+  void _showAuthorBooks(String author) {
+    _searchDebounce?.cancel();
+    _searchDebounce = null;
+    context.read<FocusRepository>().librarySearchController.clear();
+    context.read<LibraryBloc>().add(ShowAuthorBooks(author));
+  }
+
   void _openCategory(Category category) {
-    context.read<LibraryBloc>().add(NavigateToCategory(category));
+    // פתיחת מדף מסיימת את החיפוש: שאילתה שנשארת בתיבה רצה שוב בעלייה לתיקיית
+    // האב, ו-Backspace מוחק ממנה במקום לעלות מדף.
+    final bloc = context.read<LibraryBloc>();
+    final searchController = context
+        .read<FocusRepository>()
+        .librarySearchController;
+    if (searchController.text.isNotEmpty ||
+        (bloc.state.searchQuery?.isNotEmpty ?? false)) {
+      _searchDebounce?.cancel();
+      _searchDebounce = null;
+      searchController.clear();
+      bloc.add(const UpdateSearchQuery(''));
+    }
+    bloc.add(NavigateToCategory(category));
     _refocusSearchBar();
+  }
+
+  /// ספר חיצוני (אוצר החכמה, היברובוקס מקוון, ספק מתוסף) נפתח בדיאלוג או
+  /// בפעולת התוסף ואינו טאב קריאה, ולכן אינו נבחר; בזמן בחירה הלחיצה עליו
+  /// לא פותחת דיאלוג באמצע איסוף הספרים.
+  void _openExternalBookUnlessSelecting(
+    ExternalLibraryBook book,
+    _BookSelectionModifiers modifiers,
+  ) {
+    if (_inSelectionGesture(modifiers)) return;
+    _openExternalBook(book);
   }
 
   void _openExternalBook(ExternalLibraryBook book) {
@@ -2858,7 +3395,7 @@ class _LibraryBrowserState extends State<LibraryBrowser>
   }
 
   void _openOtzarBook(ExternalLibraryBook book) {
-    showDialog(
+    showDialogUntilTornDown(
       context: context,
       builder: (ctx) => OtzarBookDialog(book: book),
     );
@@ -2878,7 +3415,8 @@ class _LibraryBrowserState extends State<LibraryBrowser>
       customContent: SizedBox(
         width: 600,
         height: 400,
-        child: ListView.builder(
+        // ListView בונה בקפיצה בפס הגלילה כל שורה שבדרך (#4766).
+        child: SuperListView.builder(
           itemCount: books.length,
           itemBuilder: (context, i) => _buildListBookItem(books[i], 0),
         ),
@@ -3024,15 +3562,31 @@ class _LibraryBrowserState extends State<LibraryBrowser>
     return true;
   }
 
-  Widget _buildSearchResultsGrid(List<Book> books, int displayLimit) {
+  /// הרשת הראשית של תוצאות האיתור: פס המדפים הרשמיים במשבצות מצומצמות
+  /// ([CategoryGridItem.compact]), ואחריו הספרים מהשורה הבאה (#2691).
+  Widget _buildSearchResultsGrid(
+    List<Category> officialCategories,
+    List<Book> books,
+    int displayLimit,
+  ) {
+    final shelves = officialCategories.length;
     return MyGridView(
       onExitTop: () => _refocusSearchBar(selectAll: true),
+      leadingCategoryCount: shelves,
+      compactLeadingCategories: true,
       items: [
+        for (final (i, category) in officialCategories.indexed)
+          _buildCategoryGridItem(
+            category,
+            focusNode: i == 0 ? _firstGridItemFocusNode : null,
+            parentPath: categoryParentPath(category),
+            compact: true,
+          ),
         for (var i = 0; i < displayLimit; i++)
           _buildBookItem(
             books[i],
             showTopics: true,
-            focusNode: i == 0 ? _firstGridItemFocusNode : null,
+            focusNode: shelves == 0 && i == 0 ? _firstGridItemFocusNode : null,
           ),
       ],
     );
@@ -3085,7 +3639,6 @@ class _LibraryBrowserState extends State<LibraryBrowser>
       child: ContextOverlayPanel(
         isOpen: isOpen,
         onClose: _closeSettingsPanel,
-        width: 400,
         deferChildBuildOnOpen: true,
         preserveChildStateOnClose: true,
         title: context.settingsText('הגדרות'),
@@ -3186,5 +3739,147 @@ class _LibraryBrowserListState extends State<_LibraryBrowserList> {
         },
       ),
     );
+  }
+}
+
+typedef _BookSelectionModifiers = ({bool shift, bool additive});
+typedef _BindBookPointer = VoidCallback Function(
+  void Function(_BookSelectionModifiers) activate, {
+  bool requestsFocus,
+});
+
+_BookSelectionModifiers _currentBookModifiers() {
+  final keyboard = HardwareKeyboard.instance;
+  return (
+    shift: keyboard.isShiftPressed,
+    additive: keyboard.isControlPressed || keyboard.isMetaPressed,
+  );
+}
+
+class _BookPointerActivation extends StatefulWidget {
+  const _BookPointerActivation({
+    super.key,
+    required this.builder,
+    this.selectionActive = false,
+  });
+
+  final bool selectionActive;
+  final Widget Function(
+    _BindBookPointer bind,
+    VoidCallback Function(VoidCallback) bindFocus,
+  )
+  builder;
+
+  @override
+  State<_BookPointerActivation> createState() => _BookPointerActivationState();
+}
+
+class _BookPointerActivationState extends State<_BookPointerActivation> {
+  _BookSelectionModifiers? _modifiers;
+  Offset? _downPosition;
+  bool _selectionFocusPending = false;
+
+  VoidCallback _bind(
+    void Function(_BookSelectionModifiers) activate, {
+    bool requestsFocus = false,
+  }) => () {
+    final modifiers = _modifiers ?? _currentBookModifiers();
+    _selectionFocusPending =
+        requestsFocus &&
+        _modifiers != null &&
+        (widget.selectionActive || modifiers.shift || modifiers.additive);
+    _modifiers = null;
+    _downPosition = null;
+    activate(modifiers);
+  };
+
+  VoidCallback _bindFocus(VoidCallback activate) => () {
+    final selectionFocus = _selectionFocusPending;
+    _selectionFocusPending = false;
+    if (!selectionFocus) activate();
+  };
+
+  void _cancelPointer() {
+    _modifiers = null;
+    _downPosition = null;
+    _selectionFocusPending = false;
+  }
+
+  @override
+  Widget build(BuildContext context) => Focus(
+    canRequestFocus: false,
+    skipTraversal: true,
+    onFocusChange: (focused) {
+      if (!focused) _selectionFocusPending = false;
+    },
+    child: Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (event) {
+        _selectionFocusPending = false;
+        _modifiers = _currentBookModifiers();
+        _downPosition = event.position;
+      },
+      onPointerMove: (event) {
+        final down = _downPosition;
+        if (down != null && (event.position - down).distance > kTouchSlop) {
+          _cancelPointer();
+        }
+      },
+      onPointerCancel: (_) => _cancelPointer(),
+      // Tap callbacks and their focus notification can follow pointer-up.
+      // Each snapshot belongs to this book and is consumed independently.
+      child: widget.builder(_bind, _bindFocus),
+    ),
+  );
+}
+
+/// קישורים בשורת ספר (מחבר, תיקיות הנתיב): לחיצה, Enter או רווח מפעילים
+/// אותם ולא את השורה. Tab מהשורה מגיע אליהם — זו הדרך היחידה אליהם במקלדת.
+class _RowLinks extends StatelessWidget {
+  const _RowLinks({
+    required this.links,
+    required this.tooltip,
+    required this.style,
+  });
+
+  final List<(String, VoidCallback)> links;
+  final String tooltip;
+  final TextStyle? style;
+
+  @override
+  Widget build(BuildContext context) {
+    final children = <Widget>[];
+    for (final (text, onTap) in links) {
+      if (children.isNotEmpty) children.add(Text(', ', style: style));
+      children.add(
+        Flexible(
+          child: CallbackShortcuts(
+            bindings: {
+              const SingleActivator(LogicalKeyboardKey.enter): onTap,
+              const SingleActivator(LogicalKeyboardKey.numpadEnter): onTap,
+              const SingleActivator(LogicalKeyboardKey.space): onTap,
+            },
+            child: Semantics(
+              link: true,
+              child: Tooltip(
+                message: tooltip,
+                child: InkWell(
+                  onTap: onTap,
+                  mouseCursor: SystemMouseCursors.click,
+                  borderRadius: AppTokens.borderRadiusAll,
+                  child: Text(
+                    text,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: style,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    return Row(mainAxisSize: MainAxisSize.min, children: children);
   }
 }

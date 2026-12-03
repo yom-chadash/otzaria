@@ -53,6 +53,12 @@ PrivilegesRequiredOverridesAllowed=commandline
 DefaultDirName={code:GetDefaultInstallDir}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
+#ifdef SignInstaller
+; Authenticode: ISCC /Sotzariasign=... defines the tool (tool/signing/windows/sign_file.ps1).
+; SignedUninstaller signs the uninstaller that Setup writes into the install folder.
+SignTool=otzariasign
+SignedUninstaller=yes
+#endif
 OutputDir=.
 #if AppArch == "arm64"
 ; "full" בשם מונע מהעדכון שבתוך התוכנה לבחור בו כמתקין עדכון.
@@ -364,11 +370,26 @@ begin
     Result := GetDataDir('') + '\books';
 end;
 
-// נתוני החיפוש החכם שמסייע ההורדה הכין: ההורה של תיקיית הספרייה הוא
-// SemanticPaths.root באפליקציה, ושם היא מחפשת את semantic-import.
+// תיקייה נפרדת מתיקיית החילוץ, שמתאפסת לפני הפריסה.
+function GetBundledArchiveDir(Param: String): String;
+begin
+  Result := ExtractFileDir(GetSelectedBooksPath('')) + '\.otzaria-bundled-archives';
+end;
+
+// SemanticPaths.root באפליקציה הוא ההורה של תיקיית הספרים.
 function GetSemanticImportDir(Param: String): String;
 begin
   Result := ExtractFileDir(GetSelectedBooksPath('')) + '\semantic-import';
+end;
+
+// מיקום האיסוף של מסדים רשמיים באפליקציה (defaultDropDirectory), תחת שורש הנתונים.
+function GetOfficialDropDir(Param: String): String;
+begin
+  if PortableMode then
+    Result := ExpandConstant('{app}') + '\otzaria_data'
+  else
+    Result := ExpandConstant('{userappdata}\otzaria');
+  Result := Result + '\מסדים אישיים\להתקנה';
 end;
 
 // חותך רכיב מספרי מתחילת S ומקדם אותה הלאה. תו שאינו ספרה או '.'
@@ -777,6 +798,11 @@ begin
   // "כן" (Enter) נשאר חילוץ: דילוג רק בבחירה מפורשת ב"לא" (Esc אינו עונה).
   PortableSkipLibrary := not InstAskYesNo(CustomMessage('PortableLibraryTitle'),
     Msg1('PortableLibraryFound', UiDialogPath(ExistingPath)), mbConfirmation, MB_YESNO);
+end;
+
+function ShouldInstallBundledLibrary(): Boolean;
+begin
+  Result := not (PortableMode and PortableSkipLibrary);
 end;
 
 function InitializeSetup(): Boolean;
@@ -1246,9 +1272,8 @@ var
   ArchivePath, DatabasePath, ZstdPath, Params, ErrOutput, Hint: String;
   ResultCode: Integer;
 begin
-  ArchivePath := ExpandConstant('{tmp}\' + ArchiveName);
-  // ארכיון חסר = כשל (נמחק מ-{tmp} ע"י ניקוי דיסק וכד') — דילוג שקט השאיר
-  // התקנה "מוצלחת" בלי ספרייה (issue #862).
+  ArchivePath := GetBundledArchiveDir('') + '\' + ArchiveName;
+  // ארכיון חסר מכשיל את ההתקנה לפני החלפת הספרייה.
   if not FileExists(ArchivePath) then
   begin
     Log('Bundled database archive not found: ' + ArchivePath);
@@ -1282,7 +1307,7 @@ var
   ArchivePath, TarPath, ParentDir, TargetDir, ZstdPath, SevenZipPath, Params, ErrOutput, Hint: String;
   ResultCode: Integer;
 begin
-  ArchivePath := ExpandConstant('{tmp}\' + ArchiveName);
+  ArchivePath := GetBundledArchiveDir('') + '\' + ArchiveName;
   if not FileExists(ArchivePath) then
   begin
     Log('Bundled archive not found: ' + ArchivePath);
@@ -1340,6 +1365,7 @@ begin
 end;
 
 #include "preserve_semantic_model.iss"
+#include "library_staging_cleanup.iss"
 
 // מחליף את הספרייה רק אחרי חילוץ מלא ושימור המודל; כשל קודם משאיר את המקור שלם.
 procedure ExtractEmbeddedLibraryArchives();
@@ -1348,82 +1374,93 @@ var
   BooksBackedUp: Boolean;
 begin
   LibraryRoot := ExtractFileDir(SelectedBooksPath);
-  StagingBooks := LibraryRoot + '\.otzaria-books-staging';
-  BooksBackup := LibraryRoot + '\.otzaria-books-backup';
-
-  ForceDirectories(LibraryRoot);
-  DelTree(StagingBooks, True, True, True);
-  ForceDirectories(StagingBooks);
-
-  WizardForm.StatusLabel.Caption := CustomMessage('StatusSeforim');
-  WizardForm.StatusLabel.Update;
-  ExtractBundledDatabase('seforim.db.zst', 'seforim.db', StagingBooks);
-
-  WizardForm.StatusLabel.Caption := CustomMessage('StatusCatalog');
-  WizardForm.StatusLabel.Update;
-  ExtractBundledDatabase('otzar-HB_catalog.db.zst', 'otzar-HB_catalog.db',
-    StagingBooks);
-
-  WizardForm.StatusLabel.Caption := CustomMessage('StatusTalmud');
-  WizardForm.StatusLabel.Update;
-  ExtractBundledTarArchive('talmud_bavli_latest.tar.zst', 'תלמוד בבלי',
-    StagingBooks);
-
-  WizardForm.StatusLabel.Caption := CustomMessage('StatusLexical');
-  WizardForm.StatusLabel.Update;
-  ExtractBundledDatabase('lexical.db.zst', 'lexical.db', StagingBooks);
-  // בלי קובץ הגרסה בדיקת העדכון הראשונה מורידה את המילון (~57MB) מחדש;
-  // ה-sha256 של הקובץ הוא ה-digest של נכס ה-release שהאפליקציה משווה מולו.
-  if FileExists(StagingBooks + '\lexical.db') then
+  if LibraryRoot = '' then
   begin
-    try
-      SaveStringToFile(StagingBooks + '\lexical.db.version',
-        Lowercase(GetSHA256OfFile(StagingBooks + '\lexical.db')), False);
-    except
-      Log('Lexical version marker was not written: ' + GetExceptionMessage);
+    InstReportFailure(CustomMessage('BooksSwapFailed'), SelectedBooksPath, False);
+    Abort;
+  end;
+  try
+    StagingBooks := CreateLibraryStaging(LibraryRoot + '\.otzaria-books-staging',
+      SelectedBooksPath, '');
+    if StagingBooks = '' then
+    begin
+      InstReportFailure(CustomMessage('BooksSwapFailed'), LibraryRoot, False);
+      Abort;
     end;
-  end;
 
-  // אימות אחרון לפני ההחלפה: ספרייה בלי seforim.db אסור שתחליף ספרייה
-  // קיימת ותוצג כהתקנה מוצלחת (issue #862).
-  if not FileExists(StagingBooks + '\seforim.db') then
-  begin
-    Log('Staging library is missing seforim.db - aborting swap');
-    InstReportFailure(CustomMessage('SeforimMissing'), '', False);
-    Abort;
-  end;
+    WizardForm.StatusLabel.Caption := CustomMessage('StatusSeforim');
+    WizardForm.StatusLabel.Update;
+    ExtractBundledDatabase('seforim.db.zst', 'seforim.db', StagingBooks);
 
-  if not CopySemanticModelDirectory(
-    SelectedBooksPath + '\' + SemanticModelFolderName,
-    StagingBooks + '\' + SemanticModelFolderName) then
-  begin
-    DelTree(StagingBooks, True, True, True);
-    InstReportFailure(CustomMessage('BooksSwapFailed'),
-      SelectedBooksPath + '\' + SemanticModelFolderName, False);
-    Abort;
-  end;
+    WizardForm.StatusLabel.Caption := CustomMessage('StatusCatalog');
+    WizardForm.StatusLabel.Update;
+    ExtractBundledDatabase('otzar-HB_catalog.db.zst', 'otzar-HB_catalog.db',
+      StagingBooks);
 
-  WizardForm.StatusLabel.Caption := CustomMessage('StatusSwap');
-  WizardForm.StatusLabel.Update;
-  DelTree(BooksBackup, True, True, True);
-  BooksBackedUp := (not DirExists(SelectedBooksPath)) or
-    RenameFile(SelectedBooksPath, BooksBackup);
-  if not BooksBackedUp then
-  begin
-    DelTree(StagingBooks, True, True, True);
-    InstReportFailure(CustomMessage('BooksSwapFailed'), '', False);
-    Abort;
+    WizardForm.StatusLabel.Caption := CustomMessage('StatusTalmud');
+    WizardForm.StatusLabel.Update;
+    ExtractBundledTarArchive('talmud_bavli_latest.tar.zst', 'תלמוד בבלי',
+      StagingBooks);
+
+    WizardForm.StatusLabel.Caption := CustomMessage('StatusLexical');
+    WizardForm.StatusLabel.Update;
+    ExtractBundledDatabase('lexical.db.zst', 'lexical.db', StagingBooks);
+    // בלי קובץ הגרסה בדיקת העדכון הראשונה מורידה את המילון (~57MB) מחדש;
+    // ה-sha256 של הקובץ הוא ה-digest של נכס ה-release שהאפליקציה משווה מולו.
+    if FileExists(StagingBooks + '\lexical.db') then
+    begin
+      try
+        SaveStringToFile(StagingBooks + '\lexical.db.version',
+          Lowercase(GetSHA256OfFile(StagingBooks + '\lexical.db')), False);
+      except
+        Log('Lexical version marker was not written: ' + GetExceptionMessage);
+      end;
+    end;
+
+    // אימות אחרון לפני ההחלפה: ספרייה בלי seforim.db אסור שתחליף ספרייה
+    // קיימת ותוצג כהתקנה מוצלחת (issue #862).
+    if not FileExists(StagingBooks + '\seforim.db') then
+    begin
+      Log('Staging library is missing seforim.db - aborting swap');
+      InstReportFailure(CustomMessage('SeforimMissing'), '', False);
+      Abort;
+    end;
+
+    if not CopySemanticModelDirectory(
+      SelectedBooksPath + '\' + SemanticModelFolderName,
+      StagingBooks + '\' + SemanticModelFolderName) then
+    begin
+      InstReportFailure(CustomMessage('BooksSwapFailed'),
+        SelectedBooksPath + '\' + SemanticModelFolderName, False);
+      Abort;
+    end;
+
+    WizardForm.StatusLabel.Caption := CustomMessage('StatusSwap');
+    WizardForm.StatusLabel.Update;
+    BooksBackedUp := DirExists(SelectedBooksPath);
+    if BooksBackedUp then
+    begin
+      BooksBackup := AvailableLibraryPath(LibraryRoot + '\.otzaria-books-backup',
+        SelectedBooksPath, '');
+      if (BooksBackup = '') or not RenameFile(SelectedBooksPath, BooksBackup) then
+      begin
+        InstReportFailure(CustomMessage('BooksSwapFailed'), SelectedBooksPath, False);
+        Abort;
+      end;
+    end;
+    LibrarySwapStarted := True;
+    if not RenameFile(StagingBooks, SelectedBooksPath) then
+    begin
+      if BooksBackedUp then
+        RestoreLibraryBackup(BooksBackup, SelectedBooksPath);
+      InstReportFailure(CustomMessage('BooksMoveFailed'), '', False);
+      Abort;
+    end;
+    StagingBooks := '';
+    CleanupLibraryStaging(BooksBackup);
+  finally
+    CleanupLibraryStaging(StagingBooks);
   end;
-  LibrarySwapStarted := True;
-  if not RenameFile(StagingBooks, SelectedBooksPath) then
-  begin
-    if DirExists(BooksBackup) then
-      RenameFile(BooksBackup, SelectedBooksPath);
-    DelTree(StagingBooks, True, True, True);
-    InstReportFailure(CustomMessage('BooksMoveFailed'), '', False);
-    Abort;
-  end;
-  DelTree(BooksBackup, True, True, True);
 end;
 
 // ─── ניהול PATH ─────────────────────────────────────────────────────────────
@@ -1545,15 +1582,15 @@ begin
 end;
 
 // שאלה בתחילת ההסרה: האם למחוק גם את הנתונים והספרים?
-// בהסרה שקטה (כולל עדכון שמריץ unins000.exe /SILENT) MsgBox מחזיר אוטומטית
-// את ברירת המחדל; MB_DEFBUTTON2 דואג שברירת המחדל היא "לא" כך שנתוני
-// המשתמש נשמרים אם הוא לא בחר במפורש למחוק.
+// MsgBox מוצג גם תחת /SUPPRESSMSGBOXES — הסרה שקטה מדלגת ושומרת את הנתונים.
 function InitializeUninstall(): Boolean;
 var
   CustomPath, Msg: String;
 begin
   Result := True;
   DeleteUserDataOnUninstall := False;
+  if UninstallSilent then
+    exit;
 
   CustomPath := GetCustomLibraryPath();
 
@@ -1773,7 +1810,7 @@ begin
 
   // המשתמש בחר לדלג על חילוץ הספרייה: רק ה-marker נכתב, ומסך הפתיחה של
   // אוצריא יציע להצביע על הספרייה הקיימת.
-  if PortableMode and PortableSkipLibrary then
+  if not ShouldInstallBundledLibrary() then
   begin
     SaveStringToFile(ExpandConstant('{app}\portable.marker'), '', False);
     InstallPortableShortcut();
@@ -1873,19 +1910,20 @@ Source: "..\build\windows\{#AppArch}\runner\Release\*"; \
 Source: "bundled_plugins\*"; Excludes: "{#NetworkGatedPlugin}"; DestDir: "{app}\{#BundledPluginsDirName}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "bundled_plugins\{#NetworkGatedPlugin}"; DestDir: "{app}\{#BundledPluginsDirName}"; Flags: ignoreversion skipifsourcedoesntexist; Check: OtzariaSiteReachable
 
-; Compressed library assets + extraction tools staged in the setup temp dir —
-; {tmp} is always writable by the installer process (unlike {app} under Program Files)
-; and is auto-deleted when setup exits, even on abort
-Source: "library_db\seforim.db.zst"; DestDir: "{tmp}"; Flags: deleteafterinstall nocompression
-Source: "library_db\otzar-HB_catalog.db.zst"; DestDir: "{tmp}"; Flags: deleteafterinstall nocompression
-Source: "library_db\talmud_bavli_latest.tar.zst"; DestDir: "{tmp}"; Flags: deleteafterinstall nocompression
-Source: "library_db\lexical.db.zst"; DestDir: "{tmp}"; Flags: deleteafterinstall nocompression
-Source: "zstd.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
-Source: "7za.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
+; הארכיונים מועתקים לכונן הספרייה כדי למנוע מילוי של כונן המערכת.
+Source: "library_db\seforim.db.zst"; DestDir: "{code:GetBundledArchiveDir}"; Flags: deleteafterinstall nocompression; Check: ShouldInstallBundledLibrary
+Source: "library_db\otzar-HB_catalog.db.zst"; DestDir: "{code:GetBundledArchiveDir}"; Flags: deleteafterinstall nocompression; Check: ShouldInstallBundledLibrary
+Source: "library_db\talmud_bavli_latest.tar.zst"; DestDir: "{code:GetBundledArchiveDir}"; Flags: deleteafterinstall nocompression; Check: ShouldInstallBundledLibrary
+Source: "library_db\lexical.db.zst"; DestDir: "{code:GetBundledArchiveDir}"; Flags: deleteafterinstall nocompression; Check: ShouldInstallBundledLibrary
+Source: "zstd.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: ShouldInstallBundledLibrary
+Source: "7za.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: ShouldInstallBundledLibrary
 ; התיקייה שמסייע ההורדה מכין לצד המתקין (semantic-import), ליד תיקיית הספרייה.
 ; האפליקציה מעבירה ממנה את הקבצים כשהחיפוש החכם מופעל, אחרי ההסכמה.
 Source: "{src}\semantic-import\*"; DestDir: "{code:GetSemanticImportDir}"; \
   Flags: external recursesubdirs createallsubdirs skipifsourcedoesntexist ignoreversion uninsneveruninstall
+; חבילת מחברי זמננו שמסייע ההורדה מניח לצד המתקין, אל מיקום האיסוף של האפליקציה.
+Source: "{src}\zmanenu-offline.tar.zst*"; DestDir: "{code:GetOfficialDropDir}"; \
+  Flags: external skipifsourcedoesntexist ignoreversion uninsneveruninstall
 
 ; MicrosoftEdgeWebview2Setup.exe — bootstrapper קטן (~2MB) שמוריד ומתקין WebView2
 ; נדרש על ידי flutter_inappwebview_windows; ב-Win10/11 עם Edge עדכני — כבר קיים

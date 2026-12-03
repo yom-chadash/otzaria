@@ -239,6 +239,27 @@ void main() {
       ]);
     });
 
+    test('ספר מתאים לתיקייה בשם ספר, אך לא לספר זמנים', () async {
+      final repo = _repo(
+        books: [
+          _book(1, 'הלכות לדוגמה', folders: const ['ספרים אישיים', 'ספר']),
+          _book(
+            2,
+            'הלכות לדוגמה',
+            folders: const ['ספרים אישיים', 'ספר זמנים'],
+          ),
+        ],
+        userToc: (_, _, {queryTokens}) async => const [],
+      );
+      addTearDown(repo.disposeForTesting);
+
+      final refs = await repo.findRefs(
+        'הלכות לדוגמה ספר',
+        includePersonalBooks: true,
+      );
+      expect(refs.map((ref) => ref.bookId), [1]);
+    });
+
     test('מילת תיקייה נדרשת במלואה: "רא"ש" אינו תחילית של "ראשונים"', () async {
       final repo = _repo(
         books: [
@@ -284,6 +305,24 @@ void main() {
         expect(await ids('מקוואות קטן חלק'), [5]);
       },
     );
+
+    test('תחילית אוספת תיקיות שונות בסדר הספרים וללא כפילויות', () async {
+      final repo = _repo(
+        books: [
+          _book(1, 'חלק ב', folders: const ['מקורות']),
+          _book(2, 'חלק א', folders: const ['מקואות', 'מקואות']),
+          _book(3, 'חלק ג', folders: const ['מקואות', 'קטן']),
+        ],
+      );
+      Future<List<int>> ids(String query) async => [
+        for (final result in await personal(repo, query)) result.bookId,
+      ];
+
+      expect(await ids('מקו'), [1, 2]);
+      expect(await ids('מ"קו'), isEmpty);
+      expect(await ids('מקו חלק'), isEmpty);
+      expect(await ids('מקוואות חלק'), [2]);
+    });
 
     test('ספר רשמי קודם לספר אישי כשהרלוונטיות שווה', () async {
       final repo = FindRefRepository(
@@ -480,6 +519,77 @@ void main() {
       );
     });
 
+    test('ספר אישי: כותרת מקובץ הכותרות ("פרשת ויצא") נמצאת', () async {
+      // MyDatabase יוצר את טבלאות user_alt_toc_* בפתיחה.
+      await userDb.database;
+      execute(
+        'INSERT INTO book (id, categoryId, sourceId, title, orderIndex) '
+        'VALUES (61, ?, 1, ?, 3)',
+        [SeforimFixtureIds.torahCategoryId, 'קונטרס פרשיות'],
+      );
+      execute(
+        'INSERT INTO user_alt_toc_structure (id, bookId, key, heTitle, source) '
+        "VALUES (5, 61, 'Parasha', 'פרשות', 'test')",
+      );
+      execute(
+        'INSERT INTO user_alt_toc_entry (structureId, parentId, level, text, '
+        "lineIndex) VALUES (5, NULL, 1, 'פרשת ויצא', 17)",
+      );
+      final repo = _repo(
+        books: const [],
+        openUserBooksRepository: () async => SeforimRepository(userDb),
+      );
+
+      final results = await repo.findRefs(
+        'קונטרס פרשיות ויצא',
+        includePersonalBooks: true,
+      );
+
+      expect(
+        results
+            .where((r) => r.source == BookSource.user && r.bookId == 61)
+            .map((r) => (r.reference, r.segment, r.isAltToc)),
+        contains(('קונטרס פרשיות פרשת ויצא', 17, true)),
+      );
+    });
+
+    test('ספר אישי: כותרת פרשה ישנה בלי שורה נפתחת בצאצא הראשון', () async {
+      await userDb.database;
+      execute(
+        'INSERT INTO book (id, categoryId, sourceId, title, orderIndex) '
+        'VALUES (62, ?, 1, ?, 3)',
+        [SeforimFixtureIds.torahCategoryId, 'ספר כותרות ותיק'],
+      );
+      execute(
+        'INSERT INTO user_alt_toc_structure (id, bookId, key, heTitle, source) '
+        "VALUES (6, 62, 'פרשות', 'פרשות', 'test')",
+      );
+      execute(
+        'INSERT INTO user_alt_toc_entry (id, structureId, parentId, level, '
+        'text, lineIndex) VALUES '
+        "(11, 6, NULL, 1, 'פרשת ויצא', NULL), "
+        "(12, 6, 11, 2, 'פתיחה', NULL), "
+        "(13, 6, 12, 3, 'חלק ראשון', 17), "
+        "(14, 6, 11, 2, 'חלק שני', 22)",
+      );
+      final repo = _repo(
+        books: const [],
+        openUserBooksRepository: () async => SeforimRepository(userDb),
+      );
+
+      final results = await repo.findRefs(
+        'ספר כותרות ותיק ויצא',
+        includePersonalBooks: true,
+      );
+
+      expect(
+        results
+            .where((r) => r.source == BookSource.user && r.bookId == 62)
+            .map((r) => (r.reference, r.segment, r.isAltToc)),
+        contains(('ספר כותרות ותיק פרשת ויצא', 17, true)),
+      );
+    });
+
     test('ספר שנוסף למסד אחרי החיפוש הראשון נמצא', () async {
       final repo = _repo(
         books: const [],
@@ -587,15 +697,38 @@ void main() {
     });
 
     test('קריאת קטלוג שחרגה מהזמן אינה משביתה את הספרים האישיים', () async {
+      const catalogDeadline = Duration(seconds: 37);
       final previous = FindRefRepository.userBooksCatalogTimeout;
       addTearDown(() => FindRefRepository.userBooksCatalogTimeout = previous);
-      FindRefRepository.userBooksCatalogTimeout = Duration.zero;
+      FindRefRepository.userBooksCatalogTimeout = catalogDeadline;
       final repo = _repo(
         books: const [],
         openUserBooksRepository: () async => SeforimRepository(userDb),
       );
       const title = SeforimFixtureIds.rashiTitle;
-      expect(await userRefs(repo, title), isEmpty);
+      var expiredDeadlines = 0;
+      final timedOut = await runZoned(
+        () => userRefs(repo, title),
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, duration, callback) {
+            final timer = parent.createTimer(zone, duration, callback);
+            if (duration == catalogDeadline) {
+              // Run the catalog's real timeout callback before the next
+              // worker reply, even when that reply is already queued.
+              zone.scheduleMicrotask(() {
+                if (!timer.isActive) return;
+                timer.cancel();
+                expiredDeadlines++;
+                callback();
+              });
+            }
+            return timer;
+          },
+        ),
+      );
+      expect(expiredDeadlines, 1);
+      expect(timedOut, isEmpty);
+      expect(repo.debugUserBooksIndex, isNull);
 
       FindRefRepository.userBooksCatalogTimeout = previous;
       expect(await userRefs(repo, title), contains(title));

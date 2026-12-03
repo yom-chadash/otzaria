@@ -21,6 +21,7 @@ import 'package:otzaria/shortcuts/dynamic/dynamic_shortcut_registry.dart';
 import 'package:otzaria/shortcuts/shortcut_validator.dart';
 import 'package:otzaria/shortcuts/view/custom_shortcut_dialog.dart';
 import 'package:otzaria/shortcuts/view/shortcut_dropdown_tile.dart';
+import 'package:otzaria/theme/app_tokens.dart';
 import 'package:otzaria/tour/bloc/tour_cubit.dart';
 import 'package:otzaria/tour/bloc/tour_state.dart';
 import 'package:otzaria/tour/models/live_tip.dart';
@@ -93,7 +94,11 @@ class _TourCubit extends Cubit<TourState> implements TourCubit {
   _TourCubit() : super(const TourState.inactive());
 
   @override
-  Future<void> recordInteraction(TourInteraction interaction) async {}
+  Future<void> recordInteraction(TourInteraction interaction) async {
+    interactions.add(interaction.type);
+  }
+
+  final interactions = <TourInteractionType>[];
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -219,6 +224,24 @@ void main() {
     await tester.pump();
   }
 
+  testWidgets('פתיחה מפורשת של הקיצורים מחליפה תוצאות חיפוש', (tester) async {
+    await mount(tester);
+    await tester.tap(find.byType(SettingsSearchField));
+    await tester.enterText(find.byType(EditableText), 'גופן');
+    await tester.pump();
+    expect(find.byType(SettingsSearchResultsView), findsOneWidget);
+
+    controller.openTab(SettingsTab.shortcuts);
+    await tester.pump();
+
+    expect(find.byType(SettingsSearchResultsView), findsNothing);
+    expect(find.byType(ShortcutsSettingsTab), findsOneWidget);
+    expect(
+      tour.interactions,
+      contains(TourInteractionType.shortcutsSettingsOpened),
+    );
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
   Future<void> startScroll(WidgetTester tester) async {
     SettingsSearchRegistry.instance.navigateToEntry(
       _entry('shortcuts.nav.advanced_search'),
@@ -240,6 +263,10 @@ void main() {
   }
 
   const hiddenCases = [
+    (
+      id: 'shortcuts.nav.shortcuts_list',
+      key: ShortcutValidator.openShortcutsListKey,
+    ),
     (
       id: 'shortcuts.nav.advanced_search',
       key: ShortcutValidator.openAdvancedSearchKey,
@@ -383,7 +410,10 @@ void main() {
         );
         cache.writes.clear();
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
+        // הגלילה הראשונה (animPanelSlide) מסתיימת, והשנייה מתחילה.
+        await tester.pump(
+          AppTokens.animPanelSlide + const Duration(milliseconds: 20),
+        );
         await tester.pump();
 
         final scrollable = tester.state<ScrollableState>(

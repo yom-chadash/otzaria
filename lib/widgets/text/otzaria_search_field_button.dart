@@ -1,7 +1,9 @@
 // lib/widgets/text/otzaria_search_field_button.dart
 
 import 'package:flutter/material.dart';
+import 'package:otzaria/widgets/controls/app_icon_button.dart';
 import 'package:otzaria/theme/theme_exports.dart';
+import 'package:otzaria/widgets/controls/contained_tooltip.dart';
 
 /// מידות כפתור פעולה בשדה חיפוש. [OtzariaSearchField] קובע אותן לכפתורים
 /// שבתוכו לפי הצפיפות שלו; מחוץ לו (שדה טופס עם תווית) — [form].
@@ -21,6 +23,9 @@ class OtzariaSearchActionSize {
 
   /// [OtzariaSearchField] רגיל (48).
   static const regular = OtzariaSearchActionSize._(32, 20, 18);
+
+  /// [OtzariaSearchField] צר (36) במסך מגע, כשיש בו מקום: ריבוע 40 (q4).
+  static const slimTouch = OtzariaSearchActionSize._(40, 20, 18);
 
   /// שדה טקסט עם עיטור ערכת הנושא ותווית. האייקון בגודל ממשק רגיל (DD-03),
   /// וה-X כמוהו: בריבוע 40 אין צורך להקטין אותו.
@@ -136,9 +141,13 @@ class OtzariaSearchFieldButton extends StatelessWidget {
             OtzariaSearchActionScope.labelBudgetOf(context)) {
       return _buildLabeled(context, cs, size, label);
     }
+    // ה-X של הניקוי: במגע 48, כמו ערכת הנושא (שאלה פתוחה 1).
+    final touchClear =
+        clearGlyph &&
+        Theme.of(context).materialTapTargetSize == MaterialTapTargetSize.padded;
     return SizedBox.square(
-      dimension: size.button,
-      child: IconButton(
+      dimension: touchClear ? kMinInteractiveDimension : size.button,
+      child: AppIconButton(
         icon: busy
             ? SizedBox.square(
                 dimension: iconSize * 0.8,
@@ -148,17 +157,14 @@ class OtzariaSearchFieldButton extends StatelessWidget {
         tooltip: tooltip,
         isSelected: selected,
         onPressed: onPressed,
-        padding: EdgeInsets.zero,
-        visualDensity: VisualDensity.compact,
-        color: selected
+        size: size.icon <= AppTokens.iconSM
+            ? AppIconButtonSize.small
+            : AppIconButtonSize.medium,
+        extent: size.button,
+        foregroundColor: selected
             ? cs.onSecondaryContainer
             : (color ?? cs.onSurfaceVariant),
-        style: selected
-            ? IconButton.styleFrom(
-                backgroundColor: AppSurfaces.barButtonSelected(cs),
-                shape: AppTokens.roundedShape,
-              )
-            : null,
+        backgroundColor: selected ? AppSurfaces.barButtonSelected(cs) : null,
       ),
     );
   }
@@ -174,43 +180,43 @@ class OtzariaSearchFieldButton extends StatelessWidget {
         ? cs.onSecondaryContainer
         : (color ?? cs.onSurfaceVariant);
     const shape = AppTokens.roundedShape;
-    return Tooltip(
-      message: tooltip,
-      child: Semantics(
-        button: true,
-        selected: selected,
-        container: true,
-        child: SizedBox(
-          height: size.button,
-          child: Material(
-            color: selected
-                ? AppSurfaces.barButtonSelected(cs)
-                : Colors.transparent,
-            shape: shape,
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: onPressed,
-              customBorder: shape,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: _labelPadding),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(icon, size: size.icon, color: fg),
-                    const SizedBox(width: _labelGap),
-                    Text(
-                      label,
-                      maxLines: 1,
-                      softWrap: false,
-                      style: labelStyle(context)?.copyWith(color: fg),
-                    ),
-                  ],
-                ),
+    final chip = Semantics(
+      button: true,
+      selected: selected,
+      container: true,
+      child: SizedBox(
+        height: size.button,
+        child: Material(
+          color: selected
+              ? AppSurfaces.barButtonSelected(cs)
+              : Colors.transparent,
+          shape: shape,
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onPressed,
+            customBorder: shape,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: _labelPadding),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(icon, size: size.icon, color: fg),
+                  const SizedBox(width: _labelGap),
+                  Text(
+                    label,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: labelStyle(context)?.copyWith(color: fg),
+                  ),
+                ],
               ),
             ),
           ),
         ),
       ),
     );
+    // טולטיפ שחוזר על התווית הגלויה מיותר; הוא מוצג רק כשהוא מוסיף עליה.
+    if (tooltipRepeatsLabel(tooltip, label)) return chip;
+    return Tooltip(message: tooltip, child: chip);
   }
 }

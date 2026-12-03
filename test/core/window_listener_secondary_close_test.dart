@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:otzaria/indexing/utils/indexing_crash_canary.dart';
+
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -8,6 +10,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/core/app_paths.dart';
+import 'package:otzaria/core/error_log_file.dart';
 import 'package:otzaria/core/ui_snack.dart';
 import 'package:otzaria/tabs/bloc/tabs_bloc.dart';
 import 'package:otzaria/tabs/bloc/tabs_state.dart';
@@ -23,6 +26,7 @@ import 'package:otzaria/tabs/utils/confirm_close_tabs.dart';
 
 import '../test_helpers/controllable_correction_draft_repository.dart';
 import '../test_helpers/memory_cache_provider.dart';
+
 import 'package:otzaria/core/pre_close_registry.dart';
 import 'package:otzaria/core/user_state/user_state_database.dart';
 import 'package:otzaria/core/user_state/window_session_store.dart';
@@ -36,7 +40,9 @@ import 'package:otzaria/core/windowing/multiview/view_window_opener.dart';
 import 'package:otzaria/core/windowing/window_opener.dart';
 import 'package:otzaria/core/windowing/multiview/view_window_close_flow.dart';
 import 'package:otzaria/core/windowing/multiview/in_process_tab_drop.dart';
+
 import '../test_helpers/fake_view_window.dart';
+
 import 'package:otzaria/core/user_state/user_state_slot.dart';
 import 'package:otzaria/tabs/tabs_repository.dart';
 import 'package:otzaria/widgets/dialogs/dialogs_exports.dart';
@@ -59,11 +65,13 @@ void main() {
     RunnerWindowChannel.debugSupportedOverride = true;
     // onWindowFocus מתוך test() אחרי testWidgets פוגש FocusManager משוחרר.
     ViewFocusSync.debugEnabledOverride = false;
-    ViewWindowOpener.instance.resetCloseQueueForTest();
+    ViewWindowOpener.instance.resetForTest();
     runner = _FakeRunner()..install();
     tmp = Directory.systemTemp.createTempSync('otzaria_secclose_');
     AppPaths.debugProfileDataRootPath = tmp.path;
-    database = UserStateDatabase.openAt('${tmp.path}/user_state.db');
+    UserStateDatabase.debugWriteInline = true;
+    database = UserStateDatabase.instance;
+    database.overridePath('${tmp.path}/user_state.db');
     await database.database;
     sessions = WindowSessionStore(database: database);
     TabsRepository.debugSessions = sessions;
@@ -77,6 +85,7 @@ void main() {
     AppPaths.debugProfileDataRootPath = null;
     TabsRepository.debugSessions = null;
     database.close();
+    UserStateDatabase.debugWriteInline = false;
     runner.uninstall();
     RunnerWindowChannel.debugSupportedOverride = null;
     ViewFocusSync.resetForTest();
@@ -319,8 +328,8 @@ void main() {
       sessions: sessions,
       window: entry.tabsSession,
     );
-    await tester.runAsync(() => repository.saveTabs(const [], 0));
-    expect(await tester.runAsync(() => sessions.load(entry.slot)), isNotNull);
+    await repository.saveTabs(const [], 0);
+    expect(await sessions.load(entry.slot), isNotNull);
     var flushed = false;
     Future<void> flush() async => flushed = true;
     PreCloseRegistry.register(flush);
@@ -329,9 +338,8 @@ void main() {
     final flow = ViewWindowCloseFlow(
       entry: entry,
       opener: opener,
-      discardSession: sessions.delete,
     );
-    expect(await tester.runAsync(flow.run), isTrue);
+    expect(await flow.run(), isTrue);
     await tester.pump();
 
     expect(flushed, isTrue, reason: 'הכתיבות התלויות נשטפו');
@@ -343,7 +351,7 @@ void main() {
     expect(windows.stubOf(peer).destroyed, isFalse);
     expect(windows.registry.windows, [peer]);
     expect(
-      await tester.runAsync(() => sessions.load(entry.slot)),
+      await sessions.load(entry.slot),
       isNull,
       reason: 'חלון שנסגר במכוון אינו חוזר באתחול הבא',
     );
@@ -362,6 +370,12 @@ void main() {
     expect(runner.closeSelfCalls, 1);
     expect(await sessions.load(slot), isNull);
   });
+
+  Future<void> waitForMainSession() async {
+    await Future<void>.delayed(Duration.zero);
+    await database.flushWrites();
+    await Future<void>.delayed(Duration.zero);
+  }
 
   test(
     'ריבוי תצוגות: הראשי מוסתר כשחלונות Dart פתוחים, והסשן שלו מושהה',
@@ -388,9 +402,34 @@ void main() {
 
       // הוצג שוב (Ctrl+Shift+T): שומר שוב.
       listener.onWindowFocus();
+      await waitForMainSession();
       expect(WindowTabsSession.current.slot, slot);
     },
   );
+
+  test('הצגה מחדש שומרת עותק אחד של סשן הראשי', () async {
+    UserStateDatabase.debugWriteInline = false;
+    final state = WindowSessionStore.instance;
+    TabsRepository.debugSessions = state;
+    WindowOpener.debugOverride = _TwoWindowsOpener();
+    const slot = UserStateSlot.main;
+    await state.save(slot, tabsJson: '["recover"]', currentIndex: 0);
+    final listener = AppWindowListener();
+    await listener.handleWindowClose();
+
+    expect(runner.closeSelfCalls, 1);
+    expect(await state.load(slot), isNull);
+    expect((await state.loadClosed()).single.tabsJson, '["recover"]');
+    listener.onWindowFocus();
+    await waitForMainSession();
+
+    final active = await state.load(slot);
+    final archived = await state.loadClosed();
+    expect(
+      [active?.tabsJson, ...archived.map((entry) => entry.tabsJson)],
+      ['["recover"]'],
+    );
+  });
 
   group('דיאלוג עם שינויים שלא נשמרו בזמן סגירת החלון (q11 Q3, DD-08)', () {
     late ValueNotifier<bool> dirty;
@@ -401,7 +440,7 @@ void main() {
     tearDown(() => dirty.dispose());
 
     Future<void> openDialog(WidgetTester tester) async {
-      ViewWindowOpener.instance.resetCloseQueueForTest();
+      ViewWindowOpener.instance.resetForTest();
       await tester.pumpWidget(
         BlocProvider<TabsBloc>.value(
           value: _GuardTabs(
@@ -530,7 +569,7 @@ void main() {
 
     Future<void> openWindow(WidgetTester tester, {bool failing = false}) async {
       // הסגירה עוברת בתור של התהליך; הוא חייב להיווצר ב-FakeAsync של הבדיקה.
-      ViewWindowOpener.instance.resetCloseQueueForTest();
+      ViewWindowOpener.instance.resetForTest();
       await tester.runAsync(
         () => service.begin(
           owner: 'p',
@@ -676,6 +715,36 @@ void main() {
     );
   });
 
+  test('כשל ספירת החלונות בסגירה נרשם ל-errors.txt (issue #5245)', () async {
+    AppPaths.debugOverrideDataRootPath(tmp.path);
+    addTearDown(() => AppPaths.debugOverrideDataRootPath(null));
+    WindowOpener.debugOverride = _FailingCountOpener();
+    addTearDown(() => WindowOpener.debugOverride = null);
+
+    await AppWindowListener().handleWindowClose();
+    await ErrorLogFile.flushPending(timeout: const Duration(seconds: 30));
+
+    final log = ErrorLogFile.resolveFile().readAsStringSync();
+    expect(log, contains('windowCount failed during close'));
+    expect(log, contains('runner did not answer'));
+  });
+
+  test('כשל בכתיבת errors.txt אינו עוצר את הסגירה (issue #5245)', () async {
+    // קובץ במקום תיקיית הנתונים: יצירת תיקיית הלוג נכשלת גם כ-root.
+    final blocker = File('${tmp.path}/blocker')..writeAsStringSync('');
+    AppPaths.debugOverrideDataRootPath('${blocker.path}/data');
+    addTearDown(() => AppPaths.debugOverrideDataRootPath(null));
+    WindowOpener.debugOverride = _FailingCountOpener();
+    addTearDown(() => WindowOpener.debugOverride = null);
+
+    await expectLater(
+      AppWindowListener().handleWindowClose().timeout(
+        const Duration(seconds: 6),
+      ),
+      completes,
+    );
+  });
+
   test('macOS, החלון האחרון: מוסתר, הסשן נשמר, והתהליך אינו מסתיים', () async {
     AppWindowListener.debugKeepsProcessAfterLastWindowOverride = true;
     addTearDown(
@@ -716,6 +785,13 @@ class _TwoWindowsOpener extends Fake implements WindowOpener {
   @override
   Future<({int count, int max})?> windowCount() async =>
       (count: count?.call() ?? 2, max: 8);
+}
+
+/// `windowCount` נכשל, כמו runner שלא ענה.
+class _FailingCountOpener extends Fake implements WindowOpener {
+  @override
+  Future<({int count, int max})?> windowCount() =>
+      Future.error(StateError('runner did not answer'));
 }
 
 class _FakeRunner {

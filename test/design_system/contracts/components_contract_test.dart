@@ -7,6 +7,7 @@ import 'package:otzaria/theme/theme_exports.dart';
 import 'package:otzaria/widgets/feedback/app_info_banner.dart';
 import 'package:otzaria/widgets/feedback/loading_indicator.dart';
 import 'package:otzaria/widgets/layout/meta_chip.dart';
+import 'package:otzaria/widgets/misc/app_menu_exports.dart';
 import 'package:otzaria/widgets/text/otzaria_search_field.dart';
 import 'package:otzaria/widgets/widgets_exports.dart';
 
@@ -23,10 +24,9 @@ BoxDecoration _decorationIn(WidgetTester tester, Finder of) =>
         as BoxDecoration;
 
 void main() {
-  // DD-04, q9 שאלה 3, q10 שאלה 22: כפתור אייקון שקוף עגול מערכת הנושא, וכפתור
-  // אייקון עם רקע גלוי משלו נשאר בפינות 8.
+  // DD-04: כל כפתורי האייקון בפינות 8, השקוף מערכת הנושא ובעל הרקע מעצמו.
   group('צורת כפתורי אייקון', () {
-    testWidgets('שקוף: עיגול מ-iconButtonTheme', (tester) async {
+    testWidgets('שקוף: פינות 8 מ-iconButtonTheme', (tester) async {
       await pumpInApp(
         tester,
         IconButton(
@@ -36,7 +36,7 @@ void main() {
         ),
       );
       final material = firstMaterialIn(tester, find.byType(IconButton));
-      expect(material.shape, const CircleBorder());
+      expect(material.shape, AppTokens.roundedShape);
     });
 
     for (final (name, button) in <(String, Widget)>[
@@ -377,7 +377,7 @@ void main() {
   });
 
   group('BarButton', () {
-    testWidgets('icon בלי label: עיגול 40, אייקון 20 ב-onSurfaceVariant', (
+    testWidgets('icon בלי label: פינות 8, אייקון 20 ב-onSurfaceVariant', (
       tester,
     ) async {
       await pumpInApp(
@@ -392,19 +392,20 @@ void main() {
       );
       final cs = schemeAt(tester, find.byType(BarButton));
       final button = tester.widget<IconButton>(find.byType(IconButton));
-      expect(button.style?.shape?.resolve({}), const CircleBorder());
+      expect(button.style?.shape?.resolve({}), AppTokens.roundedShape);
       expect(tester.getSize(find.byType(IconButton)), const Size(40, 40));
       final container = tester.widget<AnimatedContainer>(
         find.byType(AnimatedContainer),
       );
       final decoration = container.decoration! as BoxDecoration;
-      expect(decoration.shape, BoxShape.circle);
+      expect(decoration.shape, BoxShape.rectangle);
+      expect(decoration.borderRadius, AppTokens.borderRadiusAll);
       expect(decoration.color, Colors.transparent);
       final icon = tester.widget<Icon>(find.byType(Icon));
       expect(icon.size, 20);
       expect(icon.color, cs.onSurfaceVariant);
       expect(BarButton.toolbarWidth(false), 44);
-    });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
     testWidgets('icon compact: 36', (tester) async {
       await pumpInApp(
@@ -420,7 +421,29 @@ void main() {
       );
       expect(tester.getSize(find.byType(IconButton)), const Size(36, 36));
       expect(BarButton.toolbarWidth(true), 40);
-    });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+    // שאלה פתוחה 1 (הוכרע B): במגע שטח 48, והריבוע הנראה נשאר 40.
+    testWidgets('icon במגע: שטח 48, הריבוע 40', (tester) async {
+      await pumpInApp(
+        tester,
+        Center(
+          child: BarButton.icon(
+            tooltip: 'חיפוש',
+            icon: FluentIcons.search_24_regular,
+            onPressed: () {},
+            selected: true,
+          ),
+        ),
+      );
+      final button = find.byType(IconButton);
+      expect(tester.getSize(button), const Size(48, 48));
+      final circle = find
+          .descendant(of: button, matching: find.byType(Material))
+          .first;
+      expect(tester.getSize(circle), const Size(40, 40));
+      expect(BarButton.toolbarWidth(false, touch: true), 52);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
     testWidgets(
       'icon נבחר: רקע barButtonSelected ואייקון onSecondaryContainer',
@@ -439,12 +462,11 @@ void main() {
           ),
         );
         final cs = schemeAt(tester, find.byType(BarButton));
-        final decoration =
-            tester
-                    .widget<AnimatedContainer>(find.byType(AnimatedContainer))
-                    .decoration!
-                as BoxDecoration;
-        expect(decoration.color, AppSurfaces.barButtonSelected(cs));
+        final style = tester.widget<IconButton>(find.byType(IconButton)).style!;
+        expect(
+          style.backgroundColor!.resolve(const {}),
+          AppSurfaces.barButtonSelected(cs),
+        );
         expect(
           tester.widget<Icon>(find.byType(Icon)).color,
           cs.onSecondaryContainer,
@@ -922,7 +944,7 @@ void main() {
 
   group('AppIconButton', () {
     for (final size in AppIconButtonSize.values) {
-      testWidgets('${size.name}: אייקון ${size.iconSize}, ריבוע +16, עיגול', (
+      testWidgets('${size.name}: אייקון ${size.iconSize}, ריבוע +16, פינות 8', (
         tester,
       ) async {
         await pumpInApp(
@@ -941,7 +963,7 @@ void main() {
         expect(tester.getSize(find.byType(Icon)).width, size.iconSize);
         expect(
           firstMaterialIn(tester, find.byType(IconButton)).shape,
-          const CircleBorder(),
+          AppTokens.roundedShape,
         );
         expect(find.byTooltip('סגור'), findsOneWidget);
       });
@@ -1093,6 +1115,71 @@ void main() {
         tester.getTopLeft(find.byType(AppCard)),
         tester.getTopLeft(find.byType(SettingsCard)),
       );
+    });
+  });
+
+  // הפעולות הקבועות נשארות גלויות כשהתפריט נגלל אל הנבחר.
+  group('AppDropdownField.pinnedEntries', () {
+    Future<void> openAt(WidgetTester tester, Alignment alignment) async {
+      await pumpInApp(
+        tester,
+        Align(
+          alignment: alignment,
+          child: SizedBox(
+            width: 240,
+            child: AppDropdownField<String>(
+              value: 'v40',
+              entries: [
+                for (var i = 0; i < 50; i++)
+                  AppMenuEntry<String>(value: 'v$i', label: 'פריט $i'),
+              ],
+              pinnedEntries: const [
+                AppMenuEntry<String>(value: 'pin', label: 'פעולה קבועה'),
+              ],
+              onSelected: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byType(AppDropdownField<String>));
+      await tester.pumpAndSettle();
+    }
+
+    for (final (name, alignment) in [
+      ('נפתח מתחת', Alignment.topCenter),
+      ('נפתח מעל', Alignment.bottomCenter),
+    ]) {
+      testWidgets('$name: מחוץ לגלילה ובראש התפריט', (tester) async {
+        await openAt(tester, alignment);
+        final pinned = find.text('פעולה קבועה');
+        expect(
+          find.ancestor(
+            of: pinned,
+            matching: find.byType(SingleChildScrollView),
+          ),
+          findsNothing,
+        );
+        expect(pinned.hitTestable(), findsOneWidget);
+        expect(
+          tester.getBottomLeft(pinned).dy,
+          lessThan(tester.getTopLeft(find.byType(SingleChildScrollView)).dy),
+        );
+      });
+    }
+
+    testWidgets('הקו המפריד בגובה AppMenuMetrics.dividerHeight', (
+      tester,
+    ) async {
+      await openAt(tester, Alignment.topCenter);
+      final divider = find.byType(PopupMenuDivider);
+      expect(divider, findsOneWidget);
+      final metrics = Theme.of(tester.element(divider))
+          .extension<AppMenuMetrics>()!;
+      expect(
+        tester.widget<PopupMenuDivider>(divider).height,
+        metrics.dividerHeight,
+      );
+      expect(tester.getSize(divider).height, metrics.dividerHeight);
     });
   });
 }

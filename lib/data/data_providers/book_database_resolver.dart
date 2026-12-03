@@ -1,11 +1,13 @@
 import 'dart:io';
 
 import 'package:otzaria/attached_libraries/repository/attached_library_registry.dart';
+import 'package:otzaria/data/data_providers/book_composite_key.dart';
+import 'package:otzaria/data/data_providers/db_read_worker.dart';
 import 'package:otzaria/data/data_providers/sqlite_data_provider.dart';
 import 'package:otzaria/data/data_providers/user_books_database_holder.dart';
+import 'package:otzaria/data/official_book_title_renames.dart';
 import 'package:otzaria/migration/database/repository/seforim_repository.dart';
 import 'package:otzaria/migration/models/book.dart' as migration_models;
-import 'package:otzaria/migration/models/category.dart' as db_models;
 import 'package:otzaria/models/book_source.dart';
 
 class ResolvedBookRepositoryCandidate {
@@ -69,6 +71,7 @@ class BookDatabaseResolver {
   /// מאתר ספר לפי מאפייניו במסדי הספרייה.
   ///
   /// [preferSource] נבדק ראשון; [officialOnly] מונע fallback ל-`user_books.db`.
+  /// [throwIfUnavailable] מדווח על מסד קיים שקריאה ממנו אינה זמינה.
   static Future<ResolvedDbBookRecord?> resolveBook({
     required String title,
     int? categoryId,
@@ -76,6 +79,7 @@ class BookDatabaseResolver {
     String? filePath,
     BookSource preferSource = BookSource.official,
     bool officialOnly = false,
+    bool throwIfUnavailable = false,
   }) async {
     final List<ResolvedBookRepositoryCandidate> candidates;
     if (officialOnly) {
@@ -90,6 +94,19 @@ class BookDatabaseResolver {
             ];
     } else {
       candidates = await _loadRepositoryCandidates(preferSource: preferSource);
+    }
+
+    if (throwIfUnavailable &&
+        !preferSource.isAttached &&
+        SqliteDataProvider.instance.isClosedForExternalWrite) {
+      throw const DbReadWorkerSuspended();
+    }
+    if (throwIfUnavailable &&
+        candidates.isEmpty &&
+        preferSource is AttachedBookSource &&
+        AttachedLibraryRegistry.instance.libraryFor(preferSource.slug) !=
+            null) {
+      throw StateError('Cannot read attached library ${preferSource.slug}');
     }
 
     return resolveBookInCandidates(
@@ -129,6 +146,7 @@ class BookDatabaseResolver {
     int? categoryId,
     String? fileType,
     String? filePath,
+    bool allowLegacyOfficialTitle = true,
   }) async {
     final normalizedFileType = fileType?.trim().toLowerCase();
     final normalizedFilePath = filePath?.trim();
@@ -189,6 +207,32 @@ class BookDatabaseResolver {
       }
     }
 
+    return allowLegacyOfficialTitle &&
+            (normalizedFilePath == null || normalizedFilePath.isEmpty)
+        ? resolveLegacyOfficialBook(title, candidates, fileType: fileType)
+        : null;
+  }
+
+  /// פותר שם קודם של ספר רשמי לאחר שכל ההתאמות המדויקות מוצו.
+  static Future<ResolvedDbBookRecord?> resolveLegacyOfficialBook(
+    String title,
+    List<ResolvedBookRepositoryCandidate> candidates, {
+    String? fileType,
+  }) async {
+    if (BookCompositeKey.normalizeFileType(fileType) != 'txt') return null;
+    final rename = officialBookTitleRenames[title];
+    if (rename == null) return null;
+    for (final candidate in candidates) {
+      if (!candidate.source.isOfficial) continue;
+      final book = await candidate.repository.getBook(rename.id);
+      if (book != null && book.title == rename.title) {
+        return ResolvedDbBookRecord(
+          book: book,
+          repository: candidate.repository,
+          source: candidate.source,
+        );
+      }
+    }
     return null;
   }
 
@@ -212,26 +256,7 @@ class BookDatabaseResolver {
   static Future<String> buildCategoryPath(
     SeforimRepository repository,
     int categoryId,
-  ) async {
-    final categoriesById = <int, db_models.Category>{};
-    final pathParts = <String>[];
-    final visited = <int>{};
-    int? currentId = categoryId;
-
-    while (currentId != null && visited.add(currentId)) {
-      var category = categoriesById[currentId];
-      category ??= await repository.getCategory(currentId);
-      if (category == null) {
-        break;
-      }
-
-      categoriesById[category.id] = category;
-      pathParts.insert(0, category.title);
-      currentId = category.parentId;
-    }
-
-    return pathParts.join(', ');
-  }
+  ) => repository.getCategoryPath(categoryId);
 
   /// מועמדי המסדים לפי הסדר: [preferSource] תחילה, ואחריו רשמי ואז אישי.
   /// מסד מצורף אינו נופל לשאר המסדים — ספר בשם זהה שם הוא ספר אחר.

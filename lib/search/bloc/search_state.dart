@@ -1,4 +1,5 @@
 import 'package:otzaria/search/models/search_configuration.dart';
+import 'package:otzaria/search/models/search_query_snapshot.dart';
 import 'package:otzaria_search_engine/otzaria_search_engine.dart';
 
 /// סנטינל לזיהוי "פרמטר לא הועבר" ב-copyWith כשהשדה nullable וצריך לאפשר
@@ -15,6 +16,7 @@ class SearchState {
   final bool isCounting;
   final String searchQuery;
   final String negativeQuery;
+  final SearchQuerySnapshot? executedQuery;
   final int totalResults;
 
   /// מספר הקבוצות כשהחיפוש רץ עם איחוד תוצאות (group_count מהמנוע);
@@ -34,10 +36,8 @@ class SearchState {
   /// לגיטימי. השדה מתאפס בתחילת חיפוש חדש (clear-then-set), ונשמר אחרת.
   final String? errorMessage;
 
-  /// `true` כאשר שאילתת מילה-יחידה רחבה חרגה מתקציב איסוף הטרמים במנוע, כך
-  /// שגם הספירה וגם התוצאות חלקיות (רק ההרחבות בעדיפות הגבוהה הוגשו). ה-UI
-  /// מציג באנר "ייתכן שהתוצאות חלקיות — צמצמו את החיפוש". מתאפס בתחילת כל
-  /// חיפוש חדש.
+  /// `true` כאשר החיפוש הגיע למגבלת עיבוד במנוע, כך שהתוצאות או הספירה
+  /// עלולות להיות חלקיות. מתאפס בתחילת כל חיפוש חדש.
   final bool resultsTruncated;
 
   const SearchState({
@@ -46,6 +46,7 @@ class SearchState {
     this.isCounting = false,
     this.searchQuery = '',
     this.negativeQuery = '',
+    this.executedQuery,
     this.totalResults = 0,
     this.totalGroups,
     this.filterQuery,
@@ -61,6 +62,7 @@ class SearchState {
     bool? isCounting,
     String? searchQuery,
     String? negativeQuery,
+    Object? executedQuery = _unset,
     int? totalResults,
     Object? totalGroups = _unset,
     String? filterQuery,
@@ -75,6 +77,9 @@ class SearchState {
       isCounting: isCounting ?? this.isCounting,
       searchQuery: searchQuery ?? this.searchQuery,
       negativeQuery: negativeQuery ?? this.negativeQuery,
+      executedQuery: identical(executedQuery, _unset)
+          ? this.executedQuery
+          : executedQuery as SearchQuerySnapshot?,
       totalResults: totalResults ?? this.totalResults,
       totalGroups: identical(totalGroups, _unset)
           ? this.totalGroups

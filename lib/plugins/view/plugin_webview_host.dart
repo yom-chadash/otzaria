@@ -23,7 +23,9 @@ import 'package:otzaria/plugins/bloc/plugin_system_bloc.dart';
 import 'package:otzaria/plugins/bloc/plugin_system_event.dart';
 import 'package:otzaria/plugins/bridge/plugin_bridge_adapter.dart';
 import 'package:otzaria/plugins/bridge/plugin_bridge_handler.dart';
+import 'package:otzaria/plugins/view/plugin_actions.dart';
 import 'package:otzaria/plugins/view/plugin_confirmation_dialog.dart';
+import 'package:otzaria/reports/view/report_sender_email_field.dart';
 import 'package:otzaria/plugins/bridge/plugin_reference_resolver.dart';
 import 'package:otzaria/plugins/bridge/plugin_save_target.dart';
 import 'package:otzaria/plugins/models/installed_plugin.dart';
@@ -300,6 +302,31 @@ mixin PluginWebViewHost<T extends StatefulWidget> on State<T> {
               content: content,
             );
           },
+      showReportSenderDialog:
+          ({
+            required String title,
+            required String content,
+            required String initialEmail,
+            required bool emailRequired,
+          }) async {
+            final ctx = adapter.rpcWindowContext ?? dialogContext;
+            if (ctx == null || !ctx.mounted) return null;
+            final field = GlobalKey<ReportSenderEmailFieldState>();
+            var email = initialEmail;
+            final confirmed = await _confirmationDialog.show(
+              context: ctx,
+              title: title,
+              content: content,
+              footer: ReportSenderEmailField(
+                key: field,
+                initialValue: initialEmail,
+                isRequired: emailRequired,
+                onChanged: (value) => email = value,
+              ),
+              onConfirm: () => field.currentState?.validate() ?? false,
+            );
+            return confirmed ? email.trim() : null;
+          },
       showWarningDialog:
           ({
             required String title,
@@ -318,6 +345,29 @@ mixin PluginWebViewHost<T extends StatefulWidget> on State<T> {
                 ) ==
                 true;
           },
+      dismissPageDialog: _confirmationDialog.dismiss,
+      verifySaferMode: ({String? title, String? hint}) async {
+        final ctx = adapter.rpcWindowContext;
+        if (ctx == null || !ctx.mounted) return false;
+        final repository = ctx.read<SettingsRepository?>();
+        if (repository == null) return false;
+        final key = (pluginId: plugin.pluginId, instanceId: instanceId);
+        if (!PluginRuntimeDispatcher.instance.isInstanceShown(key)) {
+          throw Exception(
+            'error.forbidden: Safer Mode verification requires a visible plugin',
+          );
+        }
+        return _confirmationDialog.showCustom(
+          context: ctx,
+          builder: buildSaferModePasswordDialogBuilder(
+            ctx,
+            repository: repository,
+            title: title,
+            hint: hint,
+            translateTexts: false,
+          ),
+        );
+      },
       requestPluginInstall: (downloadUrl, {reportContext}) async {
         if (await _verifiedDialogContext() == null) {
           if (reportContext != null) {
@@ -339,6 +389,20 @@ mixin PluginWebViewHost<T extends StatefulWidget> on State<T> {
           ),
         );
       },
+      requestLocalPluginInstall: () async {
+        final ctx = adapter.rpcWindowContext ?? dialogContext;
+        final key = (pluginId: plugin.pluginId, instanceId: instanceId);
+        if (ctx == null ||
+            !ctx.mounted ||
+            !PluginRuntimeDispatcher.instance.isInstanceShown(key)) {
+          return false;
+        }
+        return pickAndInstallPluginArchive(
+          ctx,
+          requestedByPlugin: true,
+          checkRequestAccess: adapter.checkFileRequestActive,
+        );
+      },
       pickFolder: ({String? title}) async {
         final ctx = await _verifiedDialogContext();
         if (ctx == null || !ctx.mounted) return null;
@@ -349,6 +413,12 @@ mixin PluginWebViewHost<T extends StatefulWidget> on State<T> {
             linuxOptions: kModalLinuxOptions,
             dialogTitle: title,
           ),
+          directoryPurpose: pluginFilePickerPurpose(
+            plugin.pluginId,
+            'open-folder',
+          ),
+          rememberDirectoryOnSuccess: false,
+          checkAccess: adapter.checkFileRequestActive,
         );
       },
       onBackgroundInstanceDone: onBackgroundInstanceDone,
@@ -366,6 +436,12 @@ mixin PluginWebViewHost<T extends StatefulWidget> on State<T> {
             type: hasExtensions ? FileType.custom : FileType.any,
             allowedExtensions: hasExtensions ? allowedExtensions : null,
           ),
+          directoryPurpose: pluginFilePickerPurpose(
+            plugin.pluginId,
+            'open-file',
+          ),
+          rememberDirectoryOnSuccess: false,
+          checkAccess: adapter.checkFileRequestActive,
         );
         return result?.path;
       },
@@ -377,28 +453,38 @@ mixin PluginWebViewHost<T extends StatefulWidget> on State<T> {
           }) async {
             final ctx = await _verifiedDialogContext();
             if (ctx == null || !ctx.mounted) return null;
-            final folder = await withFilePickerOwner(
+            return withFilePickerOwner(
               ctx,
-              (picker) => picker.getDirectoryPath(
-                dialogTitle: pluginSaveFolderDialogTitle(title),
-                windowsOptions: modalWindowsOptions(ctx),
-                linuxOptions: kModalLinuxOptions,
+              (picker) async {
+                final folder = await picker.getDirectoryPath(
+                  dialogTitle: pluginSaveFolderDialogTitle(title),
+                  windowsOptions: modalWindowsOptions(ctx),
+                  linuxOptions: kModalLinuxOptions,
+                );
+                if (folder == null || !ctx.mounted) return null;
+                adapter.checkFileRequestActive();
+                final typed = await showInputDialog(
+                  context: ctx,
+                  title: title ?? 'שמירת קובץ',
+                  labelText: 'שם הקובץ',
+                  initialValue: suggestedName,
+                  confirmText: 'שמור',
+                );
+                if (typed == null || !ctx.mounted) return null;
+                adapter.checkFileRequestActive();
+                final fileName = pluginSaveFileName(
+                  typed,
+                  allowedExtensions?.firstOrNull,
+                );
+                return pluginSaveTargetPath(folder: folder, fileName: fileName);
+              },
+              directoryPurpose: pluginFilePickerPurpose(
+                plugin.pluginId,
+                'save-file',
               ),
+              rememberDirectoryOnSuccess: false,
+              checkAccess: adapter.checkFileRequestActive,
             );
-            if (folder == null || !ctx.mounted) return null;
-            final typed = await showInputDialog(
-              context: ctx,
-              title: title ?? 'שמירת קובץ',
-              labelText: 'שם הקובץ',
-              initialValue: suggestedName,
-              confirmText: 'שמור',
-            );
-            if (typed == null) return null;
-            final fileName = pluginSaveFileName(
-              typed,
-              allowedExtensions?.firstOrNull,
-            );
-            return pluginSaveTargetPath(folder: folder, fileName: fileName);
           },
     );
 
@@ -811,12 +897,14 @@ mixin PluginWebViewHost<T extends StatefulWidget> on State<T> {
       return buildPluginBootScript(
         nonceJson: nonceJson,
         payloadJson: payloadJson,
+        downloadPage: adapter.downloadPageGeneration,
       );
     }
     return buildPluginBootScriptWithFonts(
       nonceJson: nonceJson,
       payloadJson: payloadJson,
       fontFaceJson: fontFaceJson,
+      downloadPage: adapter.downloadPageGeneration,
     );
   }
 

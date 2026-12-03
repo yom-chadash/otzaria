@@ -14,6 +14,10 @@ on:
       - 'tool/perf_probe/external_books_gc_probe.dart'
       - 'test/tool/perf_probe/external_books_gc_probe_test.dart'
       - '.github/workflows/windows_personal_books_io.yml'
+      - '.github/otzaria-sdk.json'
+      - '.github/actions/setup-flutter/**'
+      - 'tool/ci/setup_flutter_sdk.py'
+      - 'tool/ci/flutter_sdk_identity.py'
   workflow_dispatch:
 
 permissions:
@@ -34,11 +38,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: subosito/flutter-action@v2
+      - uses: ./.github/actions/setup-flutter
         with:
-          channel: stable
-          flutter-version: 3.47.7
-          cache: true
+          flutter-version: 3.50.1
       - name: Resolve pinned dependencies
         shell: pwsh
         run: |

@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:equatable/equatable.dart';
+import 'package:otzaria/plugins/services/plugin_tab_info.dart';
 import 'package:otzaria/tabs/models/tab.dart';
+import 'package:otzaria/tabs/models/tool_tab.dart';
 
 abstract class TabsEvent extends Equatable {
   const TabsEvent();
@@ -44,6 +46,9 @@ class OpenOrFocusTab extends TabsEvent {
   /// מנווט את הטאב הממוחזר למיקום הנכנס כשנבחר יעד מפורש בסימניה או קישור.
   final bool navigateToPositionIfReused;
 
+  /// מאפשר למקד לפי זהות הספר גם כשאין יעד גלילה ידוע.
+  final bool matchBookOnly;
+
   /// פתיחה ברקע: תמיד טאב חדש (בלי מיקוד טאב קיים), והמשתמש נשאר על הנוכחי.
   final bool inBackground;
 
@@ -52,6 +57,7 @@ class OpenOrFocusTab extends TabsEvent {
     this.targetTitle,
     this.insertAdjacent = false,
     this.navigateToPositionIfReused = false,
+    this.matchBookOnly = false,
     this.matchHistorySlot = false,
     this.inBackground = false,
   });
@@ -62,6 +68,7 @@ class OpenOrFocusTab extends TabsEvent {
     targetTitle,
     insertAdjacent,
     navigateToPositionIfReused,
+    matchBookOnly,
     matchHistorySlot,
     inBackground,
   ];
@@ -208,10 +215,13 @@ class AdoptTab extends TabsEvent {
 class CloseOtherTabs extends TabsEvent {
   final OpenedTab keepTab;
 
-  const CloseOtherTabs(this.keepTab);
+  /// הכרטיסיות שנבדקו באישור הסגירה, לפני שהרשימה יכלה להשתנות.
+  final Set<OpenedTab>? confirmedTabs;
+
+  const CloseOtherTabs(this.keepTab, {this.confirmedTabs});
 
   @override
-  List<Object?> get props => [keepTab];
+  List<Object?> get props => [keepTab, confirmedTabs];
 }
 
 class CloneTab extends TabsEvent {
@@ -232,6 +242,8 @@ class MoveTab extends TabsEvent {
   @override
   List<Object?> get props => [tab, newIndex];
 }
+
+class NavigateToLastViewedTab extends TabsEvent {}
 
 class NavigateToNextTab extends TabsEvent {}
 
@@ -256,6 +268,14 @@ class RemapBookPaths extends TabsEvent {
   List<Object?> get props => [fromDir, toDir];
 }
 
+/// אחרי בניית הקטלוג: טאבים ששוחזרו בכותרת ספר שהקטלוג תיקן נבנים מחדש.
+class RefreshCatalogTitles extends TabsEvent {
+  const RefreshCatalogTitles();
+
+  @override
+  List<Object?> get props => [];
+}
+
 /// שינוי כותרת של טאב פתוח (גם חלונית בתוך טאב מפוצל) בלי להחליף אותו.
 class RenameTab extends TabsEvent {
   final OpenedTab tab;
@@ -265,6 +285,17 @@ class RenameTab extends TabsEvent {
 
   @override
   List<Object?> get props => [tab, title];
+}
+
+/// כותרת וטולטיפ שתוסף קבע לכרטיסיה שלו (`ui.setTabInfo`).
+class SetPluginTabInfo extends TabsEvent {
+  final ToolTab tab;
+  final PluginTabInfoUpdate update;
+
+  const SetPluginTabInfo(this.tab, this.update);
+
+  @override
+  List<Object?> get props => [tab, update];
 }
 
 class TogglePinTab extends TabsEvent {

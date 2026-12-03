@@ -48,6 +48,7 @@
 | `otzaria://open/settings/design` | פותח הגדרות › מראה |
 | `otzaria://open/settings/text` | פותח הגדרות › כתב |
 | `otzaria://open/settings/library` | פותח הגדרות › ספרייה |
+| `otzaria://open/settings/library/attached-databases` | פותח את לשונית הספרייה וגולל לכרטיס מסדי ספרים אישיים |
 | `otzaria://open/settings/tools` | פותח הגדרות › כלים |
 | `otzaria://open/settings/shortcuts` | פותח הגדרות › קיצורים |
 | `otzaria://open/settings/system` | פותח הגדרות › מערכת |
@@ -73,6 +74,7 @@
 | `otzaria://open/book/<id>?q=<text>` | פותח את הספר עם מחרוזת חיפוש להדגשה. ניתן לשלב עם `index`. |
 | `otzaria://open/book/<id>?index=<n>&mark` | פותח את הספר בסעיף `n` ומדגיש את כל רקע המקטע בצהוב. |
 | `otzaria://open/book/<id>?index=<n>&m=<text>` | פותח את הספר בסעיף `n` ומדגיש את הטקסט `text` בצהוב בתוך המקטע. |
+| `otzaria://open/book/<id>?index=<n>&select` | פותח ספר טקסט בסעיף `n` ובוחר אותו כשהקורא מגיע אליו, כך שהמפרשים מתיישרים לפסקה. עובד גם בספר שכבר פתוח. בחירה דורשת אינדקס שקיים בספר. ניתן לשלב עם `mark`. |
 | `otzaria://open/pdf/<id>` | פותח ספר PDF רשמי לפי מזהה מסד הנתונים. |
 | `otzaria://open/pdf/<id>?source=user` | פותח ספר PDF אישי לפי מזהה מסד הנתונים. |
 | `otzaria://open/pdf/<id>?index=<n>` | פותח PDF רשמי בעמוד `n` (מספר עמוד חיובי). הוסף `source=user&` לפני `index` לספר אישי. |
@@ -121,6 +123,7 @@ otzaria://open/book/1234?index=42
 otzaria://open/book/1234?q=%D7%91%D7%A8%D7%90%D7%A9%D7%99%D7%AA
 otzaria://open/book/1234?index=42&q=%D7%91%D7%A8%D7%90%D7%A9%D7%99%D7%AA
 otzaria://open/book/1234?index=42&mark
+otzaria://open/book/1234?index=42&select
 otzaria://open/book/1234?index=42&m=%D7%91%D7%A8%D7%90%D7%A9%D7%99%D7%AA
 otzaria://open/search?q=%D7%91%D7%A8%D7%90%D7%A9%D7%99%D7%AA
 otzaria://open/search?q=%D7%91%D7%A8%D7%90%D7%A9%D7%99%D7%AA&mode=exact
@@ -464,8 +467,8 @@ _watchSub = _watchDirectory(queueFile.parent).listen((event) {
 | `OpenToolAction(String toolId, {ToolQuery? query})` | `otzaria://open/calendar`, `/shamor_zachor`, `/measurements`, `/tikkun_korim`, `/biographies`, `/aramaic_dictionary`, `/acronyms_dictionary`, `/gematria`, `/notes`, `/tool/<id>`, ... | לשונית כלי; `query` מ-`q=`/`from=` לכלים שתומכים בו |
 | `OpenPluginAction(String pluginId)` | `otzaria://open/plugin/<plugin-id>` | פתיחת תוסף ישירות (גם לא-מוצמד) |
 | `SwitchToTabAction(int index)` | `otzaria://open/tab/<index>` | מעבר לטאב פתוח קיים לפי מיקומו |
-| `OpenBookAction(int bookId, {bool isUserBook, int? index, String? searchQuery, bool markSection, String? markText})` | `otzaria://open/book/<id>?source=user&index=<n>&q=<text>&mark&m=<text>` | ספר בעיון; `source=user` נדרש לספר אישי, וקישור ללא `source` נשאר רשמי לתאימות לאחור |
-| `OpenSettingsTabAction({SettingsTab? tab})` | `otzaria://open/settings`, `/settings/design`, `/settings/text`, ... | פתיחת הגדרות, אופציונלית עם ניווט לטאב |
+| `OpenBookAction(int bookId, {bool isUserBook, int? index, String? searchQuery, bool markSection, String? markText, bool selectLine})` | `otzaria://open/book/<id>?source=user&index=<n>&q=<text>&mark&m=<text>` | ספר בעיון; `source=user` נדרש לספר אישי, וקישור ללא `source` נשאר רשמי לתאימות לאחור |
+| `OpenSettingsTabAction({SettingsTab? tab, String? cardId})` | `otzaria://open/settings`, `/settings/design`, `/settings/library/attached-databases`, ... | פתיחת הגדרות, עם יעד אופציונלי ללשונית או לכרטיס קבוע |
 | `OpenHistoryAction()` | `otzaria://open/history` | דיאלוג היסטוריה |
 | `OpenBookmarksAction()` | `otzaria://open/bookmarks` | דיאלוג סימניות |
 | `RunSearchAction(String query, {SearchMode? mode, bool smart})` | `otzaria://open/search?q=<text>&mode=<advanced\|exact\|fuzzy\|smart>` | חיפוש מלא בלשונית חדשה, אופציונלית עם מצב חיפוש; `smart` פותח כרטיסיית חיפוש חכם |

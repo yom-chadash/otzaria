@@ -32,10 +32,21 @@ class ShortcutHelper {
     return found;
   }
 
-  /// משאיר תווים ומקשי עריכה לשדה, ומתיר קיצורי modifiers, מקשי F ו-Escape.
-  static bool shouldIgnoreWhileEditing(KeyEvent event) {
+  /// משאיר תווים ומקשי עריכה לשדה. [preserveModifiedText] כולל תווים
+  /// מ-AltGr או Option ומקשי עריכה שמטופלים ב-Cocoa.
+  static bool shouldIgnoreWhileEditing(
+    KeyEvent event, {
+    bool preserveModifiedText = false,
+  }) {
     if (!isEditingText) return false;
     final keyboard = HardwareKeyboard.instance;
+    if (preserveModifiedText &&
+        ((event.character != null &&
+                !isPlainCtrlOrCmdPressed &&
+                !keyboard.isMetaPressed) ||
+            _isMacControlEditingEvent(event, keyboard))) {
+      return true;
+    }
     if (keyboard.isControlPressed ||
         isAltModifierPressed ||
         keyboard.isMetaPressed) {
@@ -46,17 +57,38 @@ class ShortcutHelper {
             event.logicalKey.keyId <= LogicalKeyboardKey.f12.keyId);
   }
 
+  // Cocoa מממש Ctrl+D/H רק אחרי שה-framework מחזיר ignored.
+  static bool _isMacControlEditingEvent(
+    KeyEvent event,
+    HardwareKeyboard keyboard,
+  ) =>
+      usesMacModifiers &&
+      keyboard.isControlPressed &&
+      !keyboard.isMetaPressed &&
+      !keyboard.isAltPressed &&
+      !keyboard.isShiftPressed &&
+      (event.logicalKey == LogicalKeyboardKey.keyD ||
+          event.logicalKey == LogicalKeyboardKey.keyH);
+
   // ─── modifiers ────────────────────────────────────────────────────────────────
   static const _modifiers = {'ctrl', 'control', 'shift', 'alt', 'meta'};
 
-  /// האם הפלטפורמה הנוכחית היא macOS — מחושב פעם אחת לבדיקות מהירות.
-  /// ב-Web מחזיר false (אין `Platform.isMacOS`).
-  static bool get _isMac => !kIsWeb && Platform.isMacOS;
+  /// האם מערכת ההפעלה נוהגת במקלדת בסגנון Mac: macOS, וגם iOS/iPadOS —
+  /// באייפד עם מקלדת חיצונית Cmd הוא המקש הרגיל לקיצורים.
+  /// [operatingSystem] הוא `Platform.operatingSystem`.
+  @visibleForTesting
+  static bool isMacLikeOperatingSystem(String operatingSystem) =>
+      operatingSystem == 'macos' || operatingSystem == 'ios';
+
+  /// האם הפלטפורמה הנוכחית היא macOS או iOS — מחושב פעם אחת לבדיקות מהירות.
+  /// ב-Web מחזיר false (אין `Platform.operatingSystem`).
+  static bool get _isMac =>
+      !kIsWeb && isMacLikeOperatingSystem(Platform.operatingSystem);
 
   /// במקלדת Mac המוסכמה היא Command, לכן ה-token הקנוני `ctrl` בקיצור
   /// נבדק/מוצג כ-Meta. שאר הפלטפורמות משתמשות ב-Control כרגיל.
   ///
-  /// `null` = השתמש בערך המחושב מ-[Platform.isMacOS] (ברירת המחדל בייצור).
+  /// `null` = השתמש בערך המחושב מהפלטפורמה — macOS או iOS (ברירת המחדל בייצור).
   /// `true` / `false` = override בבדיקות יחידה כדי לבדוק שני המסלולים בלי
   /// תלות בפלטפורמת הריצה.
   @visibleForTesting
@@ -66,11 +98,29 @@ class ShortcutHelper {
   @visibleForTesting
   static bool? isWindowsForTesting;
 
+  /// override לבדיקת התווית של מקש meta: `SUPER` בלינוקס, `WIN` בשאר.
+  @visibleForTesting
+  static bool? isLinuxForTesting;
+
+  static bool get _isLinux =>
+      isLinuxForTesting ?? (!kIsWeb && Platform.isLinux);
+
   static bool get _treatCtrlAsMeta => isMacForTesting ?? _isMac;
 
   /// האם ה-token הקנוני `ctrl` מתנהג כ-Command — כלומר הקיצורים
   /// נפתרים לפי מוסכמת מקלדת Mac.
   static bool get usesMacModifiers => _treatCtrlAsMeta;
+
+  /// האם לחוץ Ctrl או (במקלדת בסגנון Mac) Cmd — בדיוק אחד מהם, לא שניהם.
+  /// לקיצורים שנשארו גם עם Ctrl פיזי: Ctrl+1..9 וגלגלת עכבר. מחוץ ל-Mac מקש
+  /// meta הוא Win/Super, ולכן אינו נחשב; Shift ו-Alt נבדקים אצל הקורא.
+  static bool get isCtrlOrMacCmdOnly {
+    final keyboard = HardwareKeyboard.instance;
+    return _treatCtrlAsMeta
+        ? keyboard.isControlPressed != keyboard.isMetaPressed
+        : keyboard.isControlPressed && !keyboard.isMetaPressed;
+  }
+
   static bool get _treatRightAltAsAltGr =>
       isWindowsForTesting ?? (!kIsWeb && Platform.isWindows);
 
@@ -187,6 +237,22 @@ class ShortcutHelper {
         event.physicalKey == KeyMap.physicalKeyFor(mainKey);
   }
 
+  /// כמו [matchesShortcut] כולל החזקה, כש-`ctrl` הוא כמו [isPlainCtrlOrCmdPressed]:
+  /// ב-Mac גם Control, ובשאר המערכות מקש Windows לצד Ctrl אינו נספר.
+  static bool matchesReaderShortcut(KeyEvent event, String shortcut) {
+    final keyboard = HardwareKeyboard.instance;
+    final control = keyboard.isControlPressed;
+    final meta = keyboard.isMetaPressed;
+    return matchesShortcut(
+      event,
+      shortcut,
+      includeRepeats: true,
+      isMetaPressed: _treatCtrlAsMeta
+          ? control || meta
+          : meta && !(control && !shortcut.contains('meta')),
+    );
+  }
+
   /// האם [key] הוא תו מקומי לא-מוכר ש-macOS מדווח עבור מקש סימן או ספרה.
   /// רק במצב החריג הזה המיקום הפיזי מזהה את הקיצור.
   static bool isLayoutSpecificKey(LogicalKeyboardKey key) {
@@ -204,11 +270,10 @@ class ShortcutHelper {
   static bool isRecognized(String shortcut) =>
       normalizeShortcut(shortcut) != null;
 
-  /// מנרמל קיצור לפורמט הקנוני או מחזיר `null` כשהתחביר אינו חד-משמעי.
-  ///
-  /// בדיוק מקש ראשי אחד מותר, וכל modifier מופיע לכל היותר פעם אחת. כך
-  /// קיצור שמאוחסן/מושווה תמיד מתאר בדיוק את אותו אירוע מקלדת שהוא תופס.
-  static String? normalizeShortcut(String shortcut) {
+  /// מנרמל קיצור או מחזיר null כשהתחביר אינו חד־משמעי.
+  /// [mapMetaToCtrl] כבוי בקיצורים פיזיים, שבהם Control ו־Meta נפרדים גם ב־Mac.
+  static String? normalizeShortcut(String shortcut, {bool? mapMetaToCtrl}) {
+    final canonicalizeMeta = mapMetaToCtrl ?? _treatCtrlAsMeta;
     final value = _plusKeyToToken(shortcut.trim());
     if (value.isEmpty) return '';
 
@@ -224,12 +289,12 @@ class ShortcutHelper {
     String? mainKey;
     final modifiers = <String>{};
     for (final part in parts) {
-      final modifier = part == 'control' || (_treatCtrlAsMeta && part == 'meta')
+      final modifier = part == 'control' || (canonicalizeMeta && part == 'meta')
           ? 'ctrl'
           : part;
       if (_modifiers.contains(part)) {
         if (!modifiers.add(modifier) &&
-            !(_treatCtrlAsMeta &&
+            !(canonicalizeMeta &&
                 modifier == 'ctrl' &&
                 ctrlLikeCount == 1 &&
                 metaCount == 1)) {
@@ -386,16 +451,19 @@ class ShortcutHelper {
           .replaceAll('ctrl+', 'CTRL + ')
           .replaceAll('shift+', 'SHIFT + ')
           .replaceAll('alt+', 'ALT + ')
-          .replaceAll('meta+', 'WIN + ')
+          .replaceAll('meta+', _isLinux ? 'SUPER + ' : 'WIN + ')
           .toUpperCase();
     }
     final pretty = _prettifyKeyTokens(formatted);
     // קיצור שמסתיים בסימן פיסוק (למשל `CTRL + ,`) מוצג בהקשר עברי כשהסימן
     // בקצה השני; סימן כיוון שמאלי בסוף מחזיר אותו למקומו.
-    return RegExp(r'[\p{L}\p{N}]$', unicode: true).hasMatch(pretty)
-        ? pretty
-        : '$pretty\u200E';
+    return _endsWithLetterOrDigit.hasMatch(pretty) ? pretty : '$pretty\u200E';
   }
+
+  // סטטי: ה-VM אינו שומר RegExp, ו-\p{} נבדק מול טבלאות ICU בכל קומפילציה.
+  static final _endsWithLetterOrDigit = RegExp(r'[\p{L}\p{N}]$', unicode: true);
+  static final _numpadDigit = RegExp(r'NUMPAD(\d)');
+  static final _trailingSlash = RegExp(r'\bSLASH$');
 
   /// ממיר שמות מקשי ניווט מילוליים (אחרי uppercase) לסמלים/תוויות קריאות,
   /// כדי שקיצור כמו `alt+arrowup` יוצג כ-`ALT + ↑` ולא `ALT + ARROWUP`.
@@ -413,13 +481,14 @@ class ShortcutHelper {
       .replaceAll('NUMPADDECIMAL', 'Numpad .')
       .replaceAll('NUMPADENTER', 'Numpad Enter')
       .replaceAllMapped(
-        RegExp(r'NUMPAD(\d)'),
+        _numpadDigit,
         (match) => 'Numpad ${match[1]}',
       )
       .replaceAll('PLUS', '+')
       .replaceAll('MINUS', '-')
       .replaceAll('EQUAL', '=')
       .replaceAll('COMMA', ',')
+      .replaceAll(_trailingSlash, '/')
       .replaceAll('ENTER', 'Enter');
 
   /// כל המפעילים שיש לרשום עבור [shortcut]: הצירוף עצמו, ובנוסף המקשים

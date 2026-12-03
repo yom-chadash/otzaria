@@ -6,6 +6,7 @@ import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:otzaria/data/data_providers/file_system_data_provider.dart';
 import 'package:otzaria/models/book_source.dart';
 import 'package:otzaria/models/books.dart';
+import 'package:otzaria/utils/text/text_highlight_range.dart';
 import 'package:otzaria/models/links.dart';
 import 'package:otzaria/search/in_book_search_preferences.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
@@ -14,6 +15,7 @@ import 'package:otzaria_search_engine/otzaria_search_engine.dart'
 import 'package:otzaria/text_book/bloc/text_book_bloc.dart';
 import 'package:otzaria/text_book/bloc/text_book_event.dart';
 import 'package:otzaria/text_book/bloc/text_book_state.dart';
+import 'package:otzaria/text_book/utils/reader_build_policy.dart';
 import 'package:otzaria/text_display/text_display_exports.dart';
 import 'package:otzaria/data/repository/text_book_repository.dart';
 import 'package:otzaria/text_book/view/page_shape/utils/page_shape_settings_manager.dart';
@@ -1093,6 +1095,61 @@ void main() {
       },
     );
 
+    group('מקור השאילתה בחיפוש בספר', () {
+      late TextBookBloc bloc;
+
+      TextBookLoaded loaded() => bloc.state as TextBookLoaded;
+
+      setUp(() async {
+        bloc = _createBloc(
+          repository: _FakeTextBookRepository(),
+          showPageShapeView: false,
+        );
+        addTearDown(bloc.close);
+        bloc.add(
+          const LoadContent(
+            fontSize: 20,
+            showSplitView: false,
+            removeNikud: false,
+            loadCommentators: false,
+          ),
+        );
+        await _waitFor(() => bloc.state is TextBookLoaded, description: 'load');
+      });
+
+      test('רענון הגדרות תצוגה שומר את מקור השאילתה מהחלונית', () async {
+        final source = Object();
+        bloc.add(UpdateSearchText('ד', textSource: source));
+        await _waitFor(() => loaded().searchText == 'ד', description: 'query');
+        bloc.add(
+          const LoadContent(
+            fontSize: 22,
+            showSplitView: false,
+            removeNikud: false,
+            loadCommentators: false,
+            preserveState: true,
+          ),
+        );
+        await _waitFor(() => loaded().fontSize == 22, description: 'reload');
+        expect(loaded().searchText, 'ד');
+        expect(loaded().searchTextSource, same(source));
+      });
+
+      test('אותה שאילתה חיצונית מפורסמת מחדש לחלונית', () async {
+        const query = UpdateSearchText('אב');
+        bloc.add(query);
+        await _waitFor(() => loaded().searchText == 'אב', description: 'query');
+        final first = loaded();
+
+        bloc.add(query);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(loaded().searchText, first.searchText);
+        expect(loaded().searchTextSource, isNot(same(first.searchTextSource)));
+        expect(shouldRebuildReader(first, loaded()), isTrue);
+      });
+    });
+
     test('ניווט חיפוש מפורש נפרד מבחירת שורה ומתבטל בשינוי החיפוש', () async {
       final bloc = _createBloc(
         repository: _FakeTextBookRepository(),
@@ -1521,16 +1578,17 @@ void main() {
           description: 'TextBookLoaded',
         );
 
+        // ערכים ששונים מברירת המחדל — ערך שזהה לה נמחק מהעקיפה.
         bloc.add(
           const ApplyDisplayPatch(
             target: TextTarget.commentary,
-            patch: TextDisplayPatch(nikud: MarkVisibility.show),
+            patch: TextDisplayPatch(nikud: MarkVisibility.hide),
           ),
         );
         bloc.add(
           const ApplyDisplayPatch(
             target: TextTarget.commentary,
-            patch: TextDisplayPatch(punctuation: MarkVisibility.show),
+            patch: TextDisplayPatch(punctuation: MarkVisibility.hide),
           ),
         );
         await _waitFor(
@@ -1555,8 +1613,8 @@ void main() {
         );
 
         final state = bloc.state as TextBookLoaded;
-        expect(state.commentaryRemoveNikudOverride, isFalse);
-        expect(state.commentaryRemovePunctuationOverride, isFalse);
+        expect(state.commentaryRemoveNikudOverride, isTrue);
+        expect(state.commentaryRemovePunctuationOverride, isTrue);
 
         await bloc.close();
       },
@@ -1749,16 +1807,13 @@ void main() {
     );
 
     test(
-      'LoadContent(preserveState:true) תמיד שומר pinLeftPane ללא קשר לשינוי הגופן',
+      'LoadContent(preserveState:true) שומר חלונית ניווט פתוחה ברענון גופן',
       () async {
         final repository = _FakeTextBookRepository();
         final bloc = _createBloc(
           repository: repository,
           showPageShapeView: false,
         );
-
-        // Settings: pin-sidebar = false
-        await Settings.setValue<bool>('key-pin-sidebar', false);
 
         bloc.add(
           const LoadContent(
@@ -1772,19 +1827,17 @@ void main() {
           () => bloc.state is TextBookLoaded,
           description: 'initial TextBookLoaded',
         );
-        expect((bloc.state as TextBookLoaded).pinLeftPane, isFalse);
 
-        // המשתמש נועץ את החלונית
-        bloc.add(const TogglePinLeftPane(true));
+        bloc.add(const ToggleLeftPane(true));
         await _waitFor(
           () =>
               bloc.state is TextBookLoaded &&
-              (bloc.state as TextBookLoaded).pinLeftPane,
-          description: 'pinned left pane',
+              (bloc.state as TextBookLoaded).showLeftPane,
+          description: 'opened left pane',
         );
-        expect((bloc.state as TextBookLoaded).pinLeftPane, isTrue);
+        expect((bloc.state as TextBookLoaded).showLeftPane, isTrue);
 
-        // רענון בגין שינוי גופן – מצפה שהנעיצה תישמר
+        // רענון בגין שינוי גופן – החלונית נשארת פתוחה
         bloc.add(
           const LoadContent(
             fontSize: 21,
@@ -1803,9 +1856,9 @@ void main() {
         );
 
         expect(
-          (bloc.state as TextBookLoaded).pinLeftPane,
+          (bloc.state as TextBookLoaded).showLeftPane,
           isTrue,
-          reason: 'שינוי גופן לא אמור לבטל את נעיצת חלונית המפרשים',
+          reason: 'שינוי גופן לא אמור לסגור את חלונית הניווט',
         );
 
         await bloc.close();
@@ -1813,15 +1866,13 @@ void main() {
     );
 
     test(
-      'LoadContent(preserveState:true) שומר pinLeftPane גם ברענון הגדרות ניקוד',
+      'LoadContent(preserveState:true) שומר חלונית ניווט פתוחה ברענון ניקוד',
       () async {
         final repository = _FakeTextBookRepository();
         final bloc = _createBloc(
           repository: repository,
           showPageShapeView: false,
         );
-
-        await Settings.setValue<bool>('key-pin-sidebar', false);
 
         bloc.add(
           const LoadContent(
@@ -1836,16 +1887,16 @@ void main() {
           description: 'initial TextBookLoaded',
         );
 
-        bloc.add(const TogglePinLeftPane(true));
+        bloc.add(const ToggleLeftPane(true));
         await _waitFor(
           () =>
               bloc.state is TextBookLoaded &&
-              (bloc.state as TextBookLoaded).pinLeftPane,
-          description: 'pinned left pane',
+              (bloc.state as TextBookLoaded).showLeftPane,
+          description: 'opened left pane',
         );
-        expect((bloc.state as TextBookLoaded).pinLeftPane, isTrue);
+        expect((bloc.state as TextBookLoaded).showLeftPane, isTrue);
 
-        // רענון בגין שינוי הגדרות ניקוד – מצפה שהנעיצה תישמר גם כן
+        // רענון בגין שינוי הגדרות ניקוד – החלונית נשארת פתוחה
         bloc.add(
           const LoadContent(
             fontSize: 21,
@@ -1864,9 +1915,9 @@ void main() {
         );
 
         expect(
-          (bloc.state as TextBookLoaded).pinLeftPane,
+          (bloc.state as TextBookLoaded).showLeftPane,
           isTrue,
-          reason: 'שינוי הגדרות ניקוד לא אמור לבטל את נעיצת חלונית המפרשים',
+          reason: 'שינוי הגדרות ניקוד לא אמור לסגור את חלונית הניווט',
         );
 
         await bloc.close();
@@ -1989,6 +2040,69 @@ void main() {
     );
 
     group('הדגשה מ-deep link', () {
+      test('טווח שהגיע בזמן טעינה נשמר ברענון ומתנקה בביטול', () async {
+        final repository = _DelayedContentTextBookRepository();
+        final bloc = _createBloc(
+          repository: repository,
+          showPageShapeView: false,
+        );
+        addTearDown(bloc.close);
+        bloc.add(
+          const LoadContent(
+            fontSize: 18,
+            showSplitView: false,
+            removeNikud: false,
+            loadCommentators: false,
+          ),
+        );
+        await _waitFor(
+          () => repository.getBookContentCalls > 0,
+          description: 'תחילת טעינת הספר',
+        );
+        const range = TextHighlightRange(
+          startLine: 0,
+          endLine: 2,
+          startOffset: 5,
+          endOffset: 5,
+        );
+        bloc.add(
+          const ApplyMarkHighlight(
+            highlightText: 'ראשון\nאמצע\nאחרון',
+            permanentHighlightLine: 0,
+            highlightRange: range,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        repository.completeFullContent('לפני ראשון\nאמצע\nאחרון סוף');
+        await _waitFor(
+          () => bloc.state is TextBookLoaded,
+          description: 'הדגשת טווח אחרי טעינה',
+        );
+        expect((bloc.state as TextBookLoaded).highlightRange, range);
+        bloc.add(
+          const LoadContent(
+            fontSize: 19,
+            showSplitView: false,
+            removeNikud: false,
+            loadCommentators: false,
+            preserveState: true,
+          ),
+        );
+        await _waitFor(
+          () =>
+              bloc.state is TextBookLoaded &&
+              (bloc.state as TextBookLoaded).fontSize == 19,
+          description: 'רענון הספר',
+        );
+        expect((bloc.state as TextBookLoaded).highlightRange, range);
+        bloc.add(const ApplyMarkHighlight());
+        await _waitFor(
+          () => (bloc.state as TextBookLoaded).highlightText.isEmpty,
+          description: 'ביטול הדגשת הקישור',
+        );
+        expect((bloc.state as TextBookLoaded).highlightRange, isNull);
+      });
+
       test(
         'ApplyMarkHighlight מגדיר highlightText ו-permanentHighlightLine',
         () async {
@@ -2345,8 +2459,8 @@ TextBookBloc _createBloc({
 
 bool _commentaryOverridesApplied(TextBookState state) =>
     state is TextBookLoaded &&
-    state.commentaryRemoveNikudOverride == false &&
-    state.commentaryRemovePunctuationOverride == false;
+    state.commentaryRemoveNikudOverride == true &&
+    state.commentaryRemovePunctuationOverride == true;
 
 class _TransitionRecorder extends BlocObserver {
   _TransitionRecorder(this.transitions);

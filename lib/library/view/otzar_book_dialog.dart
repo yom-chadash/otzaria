@@ -5,11 +5,13 @@ import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria/widgets/dialogs/app_dialog_frame.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:otzaria/widgets/misc/rtl_icon.dart';
+
 import '../../models/books.dart';
 import '../../utils/navigation/otzar_utils.dart';
 import '../../core/ui_snack.dart';
 import '../bloc/library_bloc.dart';
 import '../bloc/library_event.dart';
+
 import 'package:otzaria/core/error_log_file.dart';
 import 'package:otzaria/core/messages/library_messages.dart';
 import 'package:otzaria/core/messages/common_messages.dart';
@@ -237,8 +239,8 @@ class _HebrewBookDownloadButtonState extends State<_HebrewBookDownloadButton> {
   }
 
   Future<void> _download() async {
-    final hasFolder = HebrewBooksDownloadService.configuredFolder() != null;
-    if (!hasFolder && !await verifySaferModePassword(context)) return;
+    final folder = HebrewBooksDownloadService.configuredFolder();
+    if (folder == null && !await verifySaferModePassword(context)) return;
     if (!mounted || context.read<SettingsBloc>().state.isOfflineMode) return;
     // נלכד מראש: ההורדה ממשיכה גם אם הדיאלוג נסגר באמצע.
     final libraryBloc = context.read<LibraryBloc>();
@@ -249,35 +251,52 @@ class _HebrewBookDownloadButtonState extends State<_HebrewBookDownloadButton> {
     });
     final service = HebrewBooksDownloadService();
     try {
-      final result = await service.download(
-        widget.bookId,
-        onWaitingForWifi: () {
-          if (mounted) setState(() => _waitingForWifi = true);
-        },
-        onProgress: (received, total) {
-          if (!mounted) return;
-          if (_waitingForWifi) setState(() => _waitingForWifi = false);
-          if (total == null || total <= 0) return;
-          final percent = (received * 100 ~/ total).clamp(0, 100);
-          if (percent == _percent) return;
-          setState(() => _percent = percent);
-        },
-      );
+      void onWaitingForWifi() {
+        if (mounted) setState(() => _waitingForWifi = true);
+      }
 
-      var savedPath = await HebrewBooksDownloadService.saveToConfiguredFolder(
-        widget.bookId,
-        result.bytes,
-      );
+      void onProgress(int received, int? total) {
+        if (!mounted) return;
+        if (_waitingForWifi) setState(() => _waitingForWifi = false);
+        if (total == null || total <= 0) return;
+        final percent = (received * 100 ~/ total).clamp(0, 100);
+        if (percent == _percent) return;
+        setState(() => _percent = percent);
+      }
+
+      String? savedPath;
+      HebrewBookDownload? result;
+      if (folder != null) {
+        savedPath = await service.downloadToFolder(
+          widget.bookId,
+          folder,
+          onWaitingForWifi: onWaitingForWifi,
+          onProgress: onProgress,
+        );
+      } else {
+        result = await service.download(
+          widget.bookId,
+          onWaitingForWifi: onWaitingForWifi,
+          onProgress: onProgress,
+        );
+        savedPath = await HebrewBooksDownloadService.saveToConfiguredFolder(
+          widget.bookId,
+          result.bytes,
+        );
+      }
+
       if (savedPath != null && !libraryBloc.isClosed) {
         libraryBloc.add(const ExternalBooksChanged());
       }
-      if (!mounted) return;
-      savedPath ??= await saveFileWithExtension(
-        fileName: result.fileName,
-        extension: 'pdf',
-        bytes: result.bytes,
-        context: context,
-      );
+      if (savedPath == null && result != null) {
+        savedPath = await saveFileWithExtension(
+          fileName: result.fileName,
+          extension: 'pdf',
+          bytes: result.bytes,
+          context: mounted ? context : null,
+          directoryPurpose: 'hebrewbooks.download',
+        );
+      }
 
       if (savedPath == null) {
         UiSnack.show(LibraryMessages.hebrewBookDownloadCanceled);

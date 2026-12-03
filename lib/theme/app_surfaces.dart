@@ -94,7 +94,7 @@ class AppSurfaces {
       AppThemeData.raisedShape(regionBorder(context));
 
   /// ההחשכה מאחורי דיאלוג וחלונית צפה (DD-12): אחת, עדינה.
-  static Color scrim(ColorScheme cs) => cs.scrim.withAlpha(0x22);
+  static Color scrim(ColorScheme cs) => AppThemeData.scrim(cs);
 
   /// ההחשכה של סיור ההיכרות. כהה מ-[scrim], כי היא שמבליטה את האזור המואר.
   static Color spotlightScrim(ColorScheme cs) =>
@@ -131,7 +131,8 @@ class AppSurfaces {
   static Color onSelectedRow(ColorScheme cs) => cs.onSecondaryContainer;
 
   /// מילוי שורה בפוקוס מקלדת (8% primary), יחד עם [focusRingDecoration].
-  static Color focusedRow(ColorScheme cs) => cs.primary.withValues(alpha: 0.08);
+  static Color focusedRow(ColorScheme cs, {bool focused = true}) =>
+      focused ? cs.primary.withValues(alpha: 0.08) : Colors.transparent;
 
   /// טבעת הפוקוס של שורה, לציור מעל התוכן (foregroundDecoration).
   static BoxDecoration focusRingDecoration(ColorScheme cs) => BoxDecoration(
@@ -142,6 +143,42 @@ class AppSurfaces {
   /// רקע שורה בריחוף: שכבת ה-hover של M3 (8% onSurface).
   static Color hoverRow(ColorScheme cs) => cs.onSurface.withValues(alpha: 0.08);
 
+  /// שכבת המצב של חצי ב־BarSplitButton — כמו IconButton של BarButton:
+  /// ריחוף 8%, לחיצה ופוקוס 10% מצבע הקדמה. פוקוס שאינו בא מניווט מקלדת
+  /// ([keyboard] false), וגם אינו בריחוף או בלחיצה, לא מצויר (DD-07): InkWell
+  /// נותן ל־overlayColor קדימות על focusColor, ובחזרת פוקוס מתפריט שנסגר
+  /// אחרי עכבר החצי היה נשאר מוכתם.
+  static WidgetStateProperty<Color?> barSplitOverlay(
+    Color fg, {
+    bool keyboard = true,
+  }) => WidgetStateProperty.resolveWith((states) {
+    if (states.contains(WidgetState.pressed)) return barSplitPressed(fg);
+    if (states.contains(WidgetState.hovered)) {
+      return fg.withValues(alpha: 0.08);
+    }
+    if (states.contains(WidgetState.focused)) {
+      return keyboard ? barSplitPressed(fg) : Colors.transparent;
+    }
+    return null;
+  });
+
+  /// גל הלחיצה של חצי ב־BarSplitButton.
+  static Color barSplitPressed(Color fg) => fg.withValues(alpha: 0.1);
+
+  /// תג "לפי הגדרה אחרת" ("כמו הניקוד", DD-32) כשהוא בחור: מילוי ומסגרת.
+  static Color followChipFill(ColorScheme cs) =>
+      cs.primary.withValues(alpha: 0.10);
+  static Color followChipBorder(ColorScheme cs) =>
+      cs.primary.withValues(alpha: 0.45);
+
+  /// מתג דהוי כשהתג שלידו בחור (DD-32): מסלול דולק, מסגרת וידית כבויים.
+  static Color linkedSwitchTrack(ColorScheme cs) =>
+      cs.primary.withValues(alpha: 0.45);
+  static Color linkedSwitchOutline(ColorScheme cs) =>
+      cs.outline.withValues(alpha: 0.6);
+  static Color linkedSwitchThumb(ColorScheme cs) =>
+      cs.outline.withValues(alpha: 0.7);
+
   /// כרטיסייה בבחירה מרובה, עם מסגרת [multiSelectedBorder].
   static Color multiSelected(ColorScheme cs) => cs.primaryContainer;
 
@@ -150,8 +187,12 @@ class AppSurfaces {
 
   /// סמן הצד של שורת מפרש הקשורה לשורה הנבחרת, בצורת הדף: אותו סמן כמו
   /// בשורה הנבחרת בטקסט הראשי (`primary`), בעוצמה מופחתת.
+  ///
+  /// בהיר 70% ובכהה 50%: במנוחה הסמן הוא רכיב ממשק ומגיע ל-3:1 מול הקריאה
+  /// והכרטיס בכל 14 הזרעים (הנמוך ביותר 3.06 בבהיר, 3.35 בכהה). ב-50% בבהיר
+  /// היה 2.13:1.
   static Color relatedLineMarker(ColorScheme cs) =>
-      cs.primary.withValues(alpha: 0.5);
+      cs.primary.withValues(alpha: cs.isDark ? 0.5 : 0.7);
 
   /// פס בצד תחילת השורה לפסקה שתוקנה מקומית בסשן תיקון של תוסף.
   static Color correctedParagraphMarker(ColorScheme cs) => cs.tertiary;
@@ -171,6 +212,14 @@ class AppSurfaces {
   static Color searchHitCurrentBackground(ColorScheme cs) =>
       cs.isDark ? const Color(0xCC8E6200) : const Color(0xCCFFC157);
 
+  /// מילת חיפוש בעמוד PDF. נצבעת מעל הטקסט, ולכן שקופה יותר מ-[searchHit].
+  static Color pdfSearchHit(ColorScheme cs) =>
+      searchHit(cs).withValues(alpha: 0.35);
+
+  /// התוצאה הנוכחית בעמוד PDF, בגוון של [searchHitCurrentBackground].
+  static Color pdfSearchHitCurrent(ColorScheme cs) =>
+      searchHitCurrentBackground(cs).withValues(alpha: 0.5);
+
   /// רקע הסימון (?mark): השורה המסומנת, או הקטע המסומן בתוכה.
   static Color permanentMark(ColorScheme cs) =>
       cs.isDark ? const Color(0xCC4A4300) : const Color(0xCCFBED87);
@@ -181,6 +230,10 @@ class AppSurfaces {
   /// רקע זמני לשורת ספר שהודגשה (מעבר מקישור/חיפוש/תוכן עניינים).
   static Color highlightedLineBackground(ColorScheme cs) =>
       cs.secondaryContainer.withValues(alpha: 0.4);
+
+  /// רקע עדין לשורה הנבחרת בפסקה רציפה, בגוון סמן הבחירה שבשוליים.
+  static Color selectedReaderLine(ColorScheme cs) =>
+      cs.primary.withValues(alpha: 0.08);
 
   /// רקע הדגשה לשורה שמעליה מרחפים בגרירה (drag target).
   ///
@@ -228,10 +281,14 @@ class AppSurfaces {
       cs.surfaceContainerHighest.withValues(alpha: isHovering ? 0.95 : 0.8);
 
   /// אגודל הסקרולבר המותאם — בולט בזמן גרירה, מעומעם במנוחה.
+  ///
+  /// במנוחה בהיר 65% ובכהה 50% מ-`onSurfaceVariant`: רכיב ממשק שמגיע ל-3:1 מול
+  /// הקריאה, הלוח והכרטיס בכל 14 הזרעים (הנמוך ביותר 3.19 בבהיר, 3.37 בכהה).
+  /// ב-40% היה 1.93:1 בבהיר ו-2.66:1 בכהה.
   static Color scrollbarThumb(ColorScheme cs, {required bool isDragging}) =>
       isDragging
       ? cs.primary.withValues(alpha: 0.8)
-      : cs.onSurfaceVariant.withValues(alpha: 0.4);
+      : cs.onSurfaceVariant.withValues(alpha: cs.isDark ? 0.5 : 0.65);
 
   /// רקע מתג קומפקטי בסגנון גלולה (מתגי דיאלוג החיפוש) — מודגש כשדלוק.
   static Color togglePill(ColorScheme cs, {required bool active}) => active

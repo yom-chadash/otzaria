@@ -53,6 +53,7 @@ class _DelayedEngine implements SearchEngine {
     required Map<int, List<String>> alternativeWords,
     required Map<String, Map<String, bool>> searchOptions,
     bool? anyOrder,
+    bool? boldOnly,
     int? cancelRequestId,
   }) {
     patternRequests++;
@@ -126,7 +127,8 @@ class _FileSystem implements FileSystemData {
   }) async => false;
 
   @override
-  Future<Library> getLibrary() async => Library(categories: []);
+  Future<Library> getLibrary({bool sharePendingReaderMetadata = false}) async =>
+      Library(categories: []);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

@@ -16,7 +16,6 @@ import 'package:otzaria/plugins/models/plugin_permission_grant.dart';
 import 'package:otzaria/plugins/services/plugin_installer_service.dart';
 import 'package:otzaria/plugins/services/plugin_install_report_service.dart';
 import 'package:otzaria/core/ui_snack.dart';
-import 'package:otzaria/widgets/controls/custom_switch.dart';
 
 // ────────────────────────────────────────────────
 // Fakes & helpers
@@ -114,6 +113,7 @@ Future<void> _openDialog(
   Map<String, bool> previousGrantedPermissions = const {},
   PluginInstallReportContext? reportContext,
   bool isOfflineMode = false,
+  bool requireNewInstallation = false,
   double screenHeight = 900,
 }) async {
   // רוחב 1400 מדמה דסקטופ — הדיאלוג מקבל width = 1400 * 0.5 = 700px,
@@ -144,6 +144,7 @@ Future<void> _openDialog(
                       previousGrantedPermissions: previousGrantedPermissions,
                       reportContext: reportContext,
                       isOfflineMode: isOfflineMode,
+                      requireNewInstallation: requireNewInstallation,
                     ),
                   ),
                 ),
@@ -163,6 +164,24 @@ Future<void> _openDialog(
 // ────────────────────────────────────────────────
 
 void main() {
+  testWidgets('אישור חבילה מקומית שומר על הדרישה למזהה פנוי', (tester) async {
+    final bloc = _TestableBloc(processEvents: false);
+    addTearDown(bloc.close);
+    await _openDialog(
+      tester,
+      bloc,
+      _manifest(),
+      requireNewInstallation: true,
+    );
+
+    await tester.tap(find.text('התקן'));
+    await tester.pumpAndSettle();
+
+    final event = bloc.capturedEvents.whereType<ConfirmPluginInstall>().single;
+    expect(event.tempDirPath, '/tmp/t');
+    expect(event.requireNewInstallation, isTrue);
+  });
+
   late _TestableBloc bloc;
 
   setUp(() {
@@ -473,8 +492,8 @@ void main() {
       of: find.text('מניעת כיבוי התוסף ברקע'),
       matching: find.byType(ListTile),
     );
-    final sw = tester.widget<CustomSwitch>(
-      find.descendant(of: rowFinder, matching: find.byType(CustomSwitch)),
+    final sw = tester.widget<Switch>(
+      find.descendant(of: rowFinder, matching: find.byType(Switch)),
     );
     expect(sw.value, isFalse);
   });
@@ -520,8 +539,8 @@ void main() {
       of: find.text('הוספת רכיבים לתוכנה'),
       matching: find.byType(ListTile),
     );
-    final sw = tester.widget<CustomSwitch>(
-      find.descendant(of: rowFinder, matching: find.byType(CustomSwitch)),
+    final sw = tester.widget<Switch>(
+      find.descendant(of: rowFinder, matching: find.byType(Switch)),
     );
     expect(sw.value, isFalse);
   });
@@ -541,8 +560,8 @@ void main() {
       matching: find.byType(ListTile),
     );
     expect(rowFinder, findsOneWidget);
-    final sw = tester.widget<CustomSwitch>(
-      find.descendant(of: rowFinder, matching: find.byType(CustomSwitch)),
+    final sw = tester.widget<Switch>(
+      find.descendant(of: rowFinder, matching: find.byType(Switch)),
     );
     expect(sw.value, isFalse);
   });
@@ -559,8 +578,8 @@ void main() {
       matching: find.byType(ListTile),
     );
     expect(rowFinder, findsOneWidget);
-    final sw = tester.widget<CustomSwitch>(
-      find.descendant(of: rowFinder, matching: find.byType(CustomSwitch)),
+    final sw = tester.widget<Switch>(
+      find.descendant(of: rowFinder, matching: find.byType(Switch)),
     );
     expect(sw.value, isTrue);
   });
@@ -579,8 +598,8 @@ void main() {
       matching: find.byType(ListTile),
     );
     expect(rowFinder, findsOneWidget);
-    final sw = tester.widget<CustomSwitch>(
-      find.descendant(of: rowFinder, matching: find.byType(CustomSwitch)),
+    final sw = tester.widget<Switch>(
+      find.descendant(of: rowFinder, matching: find.byType(Switch)),
     );
     expect(sw.value, isTrue);
   });
@@ -600,8 +619,8 @@ void main() {
       matching: find.byType(ListTile),
     );
     expect(rowFinder, findsOneWidget);
-    final sw = tester.widget<CustomSwitch>(
-      find.descendant(of: rowFinder, matching: find.byType(CustomSwitch)),
+    final sw = tester.widget<Switch>(
+      find.descendant(of: rowFinder, matching: find.byType(Switch)),
     );
     expect(sw.value, isFalse);
   });
@@ -732,8 +751,8 @@ void main() {
       of: find.text('צפייה בהערות'),
       matching: find.byType(ListTile),
     );
-    final sw = tester.widget<CustomSwitch>(
-      find.descendant(of: rowFinder, matching: find.byType(CustomSwitch)),
+    final sw = tester.widget<Switch>(
+      find.descendant(of: rowFinder, matching: find.byType(Switch)),
     );
     expect(sw.value, isFalse);
   });
@@ -785,8 +804,8 @@ void main() {
         of: find.text('גישה לאינטרנט'),
         matching: find.byType(ListTile),
       );
-      final sw = tester.widget<CustomSwitch>(
-        find.descendant(of: rowFinder, matching: find.byType(CustomSwitch)),
+      final sw = tester.widget<Switch>(
+        find.descendant(of: rowFinder, matching: find.byType(Switch)),
       );
       expect(sw.value, isFalse);
       expect(sw.onChanged, isNull);

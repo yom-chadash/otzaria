@@ -5,15 +5,20 @@ import 'package:flutter/foundation.dart' show FlutterError;
 import 'package:otzaria/pdf_book/models/pdf_reading_location.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
+import 'package:otzaria/data/data_providers/book_composite_key.dart';
 import 'package:otzaria/data/data_providers/file_system_data_provider.dart';
+import 'package:otzaria/data/data_providers/library_provider.dart';
+import 'package:otzaria/data/data_providers/library_provider_manager.dart';
 import 'package:otzaria/core/pre_close_registry.dart';
 import 'package:otzaria/models/book_source.dart';
 import 'package:otzaria/models/books.dart';
+import 'package:otzaria/utils/text/text_highlight_range.dart';
 import 'package:otzaria/models/links.dart';
 import 'package:otzaria/personal_notes/models/pdf_note_anchor.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/tabs/bloc/tabs_bloc.dart';
 import 'package:otzaria/tabs/bloc/tabs_event.dart';
+import 'package:otzaria/tabs/bloc/tabs_state.dart';
 import 'package:otzaria/tabs/models/combined_tab.dart';
 import 'package:otzaria/tabs/models/commentators_tab.dart';
 import 'package:otzaria/tabs/models/pdf_commentators_tab.dart';
@@ -25,6 +30,7 @@ import 'package:otzaria/tabs/models/text_tab.dart';
 import 'package:otzaria/tabs/tabs_repository.dart';
 import 'package:otzaria/text_book/bloc/text_book_bloc.dart';
 import 'package:otzaria/text_book/bloc/text_book_event.dart';
+import 'package:otzaria/text_book/utils/reading_position.dart';
 import 'package:otzaria/text_book/bloc/text_book_state.dart';
 import 'package:otzaria/data/repository/text_book_repository.dart';
 import 'package:otzaria_search_engine/otzaria_search_engine.dart'
@@ -38,6 +44,122 @@ import '../../plugins/services/plugin_text_reader_registry_test.dart' as reader;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('חזרה לכרטיסייה האחרונה שנצפתה', () {
+    late TabsBloc bloc;
+
+    setUp(() async {
+      await Settings.init(cacheProvider: _MemoryCacheProvider());
+      bloc = _newBloc(_FakeTabsRepository());
+    });
+
+    tearDown(() => _closeBlocAndAllowDeferredDispose(bloc));
+
+    Future<void> dispatch(
+      TabsEvent event,
+      bool Function(TabsState) reached,
+    ) async {
+      final changed = bloc.stream.firstWhere(reached);
+      bloc.add(event);
+      await changed;
+    }
+
+    Future<List<TextBookTab>> addThree() async {
+      final tabs = [
+        for (var i = 0; i < 3; i++) _createTextTab('$i', categoryId: i),
+      ];
+      for (final tab in tabs) {
+        await dispatch(AddTab(tab), (s) => identical(s.currentTab, tab));
+      }
+      await dispatch(const SetCurrentTab(0), (s) => s.currentTabIndex == 0);
+      await dispatch(const SetCurrentTab(2), (s) => s.currentTabIndex == 2);
+      return tabs;
+    }
+
+    Future<void> goBackTo(OpenedTab expected) => dispatch(
+      NavigateToLastViewedTab(),
+      (s) => identical(s.currentTab, expected),
+    );
+
+    test('A → C → A → C בלי לסגור כרטיסיות', () async {
+      final tabs = await addThree();
+
+      await goBackTo(tabs.first);
+      await goBackTo(tabs.last);
+
+      expect(bloc.state.tabs, orderedEquals(tabs));
+    });
+
+    test('הסדר החדש אינו משנה את זהות הכרטיסייה הקודמת', () async {
+      final tabs = await addThree();
+      await dispatch(MoveTab(tabs.last, 0), (s) => s.currentTabIndex == 0);
+
+      await goBackTo(tabs.first);
+
+      expect(bloc.state.currentTabIndex, 1);
+    });
+
+    test('כרטיסייה שנסגרה מדולגת לטובת האחרונה שעדיין פתוחה', () async {
+      final tabs = await addThree();
+      await dispatch(RemoveTab(tabs.first), (s) => s.tabs.length == 2);
+
+      await goBackTo(tabs[1]);
+
+      expect(bloc.state.tabs, hasLength(2));
+    });
+
+    test('פתיחה ברקע אינה בחירה חדשה', () async {
+      final tabs = await addThree();
+      final background = _createTextTab('רקע', categoryId: 4);
+      await dispatch(
+        AddTab(background, index: 0, inBackground: true),
+        (s) => s.tabs.length == 4,
+      );
+
+      await goBackTo(tabs.first);
+    });
+
+    test('שני עותקים של אותו ספר מזוהים לפי המופע', () async {
+      final first = _createTextTab('ספר', categoryId: 1);
+      final copy = OpenedTab.from(first);
+      await dispatch(AddTab(first), (s) => s.tabs.length == 1);
+      await dispatch(AddTab(copy), (s) => s.tabs.length == 2);
+
+      await goBackTo(first);
+      await goBackTo(copy);
+
+      expect(bloc.state.tabs, hasLength(2));
+    });
+
+    test('החלפת מופע ברקע שומרת את זמן הצפייה', () async {
+      final tabs = await addThree();
+      final refreshed = _createTextTab('0', categoryId: 0);
+      await dispatch(
+        ReplaceTab(oldTab: tabs.first, newTab: refreshed),
+        (s) => identical(s.tabs.first, refreshed),
+      );
+
+      await goBackTo(refreshed);
+      await goBackTo(tabs.last);
+    });
+
+    for (final count in [0, 1, 3]) {
+      test('ללא כרטיסייה קודמת שנצפתה אין מעבר ($count פתוחות)', () async {
+        final tabs = [
+          for (var i = 0; i < count; i++) _createTextTab('$i', categoryId: i),
+        ];
+        if (tabs.isNotEmpty) {
+          await dispatch(ReplaceAllTabs(tabs, 0), (s) => s.tabs.isNotEmpty);
+        }
+        final previous = bloc.state;
+
+        bloc.add(NavigateToLastViewedTab());
+        await Future<void>.delayed(Duration.zero);
+
+        expect(bloc.state, same(previous));
+      });
+    }
+  });
 
   for (final replacement in ['resolve', 'swap', 'closePane', 'remap']) {
     for (final viewed in [false, true]) {
@@ -414,6 +536,208 @@ void main() {
       await _closeBlocAndAllowDeferredDispose(bloc);
     });
 
+    for (final split in [false, true]) {
+      test('פתיחת כל המפרשים ממחזרת את המקור (פיצול: $split)', () async {
+        final bloc = _newBloc(_FakeTabsRepository());
+        final recorder = _RecordingTextBookBloc(loaded: !split);
+        final book = TextBook(title: 'ספר א', categoryId: 1);
+        final existing = TextBookTab(
+          book: book,
+          index: 0,
+          blocOverride: recorder,
+        );
+        final other = _createTextTab('ספר ב', categoryId: 2);
+        final topLevel = split
+            ? CombinedTab(rightTab: other, leftTab: existing)
+            : existing;
+        bloc.add(AddTab(topLevel));
+        bloc.add(AddTab(_createTextTab('ספר ג', categoryId: 3)));
+        await bloc.stream.firstWhere((s) => s.tabs.length == 2);
+
+        final selection = split ? <String>[] : ['מפרש א', 'מפרש ב'];
+        final focused = bloc.stream.firstWhere(
+          (s) => identical(s.currentTab, topLevel),
+        );
+        bloc.add(
+          OpenOrFocusTab(
+            TextBookTab(
+              book: book,
+              index: 2,
+              linkSelectedLine: 2,
+              commentators: selection,
+              openCommentaryPane: true,
+            ),
+            navigateToPositionIfReused: true,
+          ),
+        );
+        await focused;
+
+        expect(bloc.state.tabs, hasLength(2));
+        if (split) expect(bloc.state.rawActivePane, same(existing));
+        expect(
+          recorder.received.whereType<SelectLineWhenVisible>().single.line,
+          2,
+        );
+        expect(
+          recorder.received.whereType<UpdateCommentators>().single.commentators,
+          selection,
+        );
+        expect(existing.openCommentaryPane, isTrue);
+        existing.commentaryPaneRequest.value = false;
+        recorder.received.clear();
+        final leave = bloc.stream.firstWhere((s) => s.currentTabIndex == 1);
+        bloc.add(const SetCurrentTab(1));
+        await leave;
+        final returnToSource = bloc.stream.firstWhere(
+          (s) => identical(s.currentTab, topLevel),
+        );
+        bloc.add(
+          OpenOrFocusTab(
+            TextBookTab(book: book, index: 2, linkSelectedLine: 2),
+            navigateToPositionIfReused: true,
+          ),
+        );
+        await returnToSource;
+        expect(recorder.received.whereType<UpdateCommentators>(), isEmpty);
+        expect(existing.openCommentaryPane, isFalse);
+        expect(existing.commentators, selection);
+        await _closeBlocAndAllowDeferredDispose(bloc);
+      });
+    }
+
+    for (final (name, line) in [('בחירה', 12), ('ביטול בחירה ממתינה', null)]) {
+      test('ניווט בטאב פתוח מעביר $name', () async {
+        final bloc = _newBloc(_FakeTabsRepository());
+        final recorder = _RecordingTextBookBloc(loaded: true);
+        final existingTab = TextBookTab(
+          book: TextBook(title: 'ספר א', categoryId: 1),
+          index: 0,
+          blocOverride: recorder,
+        );
+
+        bloc.add(AddTab(existingTab));
+        bloc.add(AddTab(_createTextTab('ספר ב', index: 0, categoryId: 2)));
+        await bloc.stream.firstWhere((s) => s.tabs.length == 2);
+
+        bloc.add(
+          OpenOrFocusTab(
+            TextBookTab(
+              book: TextBook(title: 'ספר א', categoryId: 1),
+              index: 12,
+              linkSelectedLine: line,
+            ),
+            navigateToPositionIfReused: true,
+          ),
+        );
+        await bloc.stream.firstWhere(
+          (s) => s.tabs.length == 2 && s.currentTabIndex == 0,
+        );
+
+        expect(
+          recorder.received.whereType<SelectLineWhenVisible>().map(
+            (e) => e.line,
+          ),
+          [line],
+        );
+
+        await _closeBlocAndAllowDeferredDispose(bloc);
+      });
+    }
+
+    test('פתיחה חוזרת של יעד בבלי בוחרת את השורה בטאב טקסט חלופי', () async {
+      final bloc = _newBloc(_FakeTabsRepository());
+      final recorder = _RecordingTextBookBloc(loaded: true);
+      final book = TextBook(title: 'ברכות', categoryId: 1);
+      const key = 'talmud-bavli-pdf:berakhot.pdf|0';
+      final existing = TextBookTab(
+        book: book,
+        index: 40,
+        dedupeKey: key,
+        blocOverride: recorder,
+      );
+      bloc.add(AddTab(existing));
+      bloc.add(AddTab(_createTextTab('ספר ב', categoryId: 2)));
+      await bloc.stream.firstWhere((s) => s.tabs.length == 2);
+
+      final fallback = TextBookTab(
+        book: book,
+        index: 0,
+        dedupeKey: key,
+        linkSelectedLine: 0,
+      );
+      bloc.add(
+        OpenOrFocusTab(
+          ResolvingTab(
+            fallbackTab: fallback,
+            dedupeKey: key,
+            resolve: () async => throw StateError('Unexpected resolution'),
+          ),
+        ),
+      );
+      await bloc.stream.firstWhere((s) => identical(s.currentTab, existing));
+
+      expect(existing.index, 0);
+      expect(
+        recorder.received.whereType<SelectLineWhenVisible>().single.line,
+        0,
+      );
+      expect(bloc.state.tabs, hasLength(2));
+      await _closeBlocAndAllowDeferredDispose(bloc);
+    });
+
+    test('סימניה בטאב פתוח מבקשת הדגשה רק אחרי שפורסם יעד הגלילה, '
+        'וההדגשה ממתינה להופעת השורה (issue #4455)', () async {
+      final bloc = _newBloc(_FakeTabsRepository());
+      final recorder = _RecordingTextBookBloc(loaded: true);
+      final existingTab = TextBookTab(
+        book: TextBook(title: 'ספר א', categoryId: 1),
+        index: 0,
+        blocOverride: recorder,
+      );
+      ReadingPosition? positionAtRequest;
+      recorder.onAdd = (event) {
+        if (event is HighlightLineWhenVisible) {
+          positionAtRequest = existingTab.lines.position.value;
+        }
+      };
+
+      bloc.add(AddTab(existingTab));
+      bloc.add(AddTab(_createTextTab('ספר ב', index: 0, categoryId: 2)));
+      await bloc.stream.firstWhere((s) => s.tabs.length == 2);
+
+      bloc.add(
+        OpenOrFocusTab(
+          TextBookTab(
+            book: TextBook(title: 'ספר א', categoryId: 1),
+            index: 12,
+          )..highlightLineWhenVisible(12),
+          navigateToPositionIfReused: true,
+        ),
+      );
+      await bloc.stream.firstWhere(
+        (s) => s.tabs.length == 2 && s.currentTabIndex == 0,
+      );
+
+      expect(
+        recorder.received.whereType<HighlightLineWhenVisible>().map(
+          (e) => e.line,
+        ),
+        [12],
+      );
+      expect(recorder.received.whereType<HighlightLine>(), isEmpty);
+      expect(
+        recorder.received
+            .whereType<HighlightLineWhenVisible>()
+            .single
+            .navigationEpoch,
+        existingTab.lines.navigationEpoch.value,
+      );
+      expect(positionAtRequest?.isTarget, isTrue);
+      expect(positionAtRequest?.topLine, 12);
+
+      await _closeBlocAndAllowDeferredDispose(bloc);
+    });
+
     test('טאב טקסט שטרם נטען מקבל את החיפוש רק כשהוא מגיע ל-Loaded', () async {
       // טאב ששוחזר ולא נצפה עדיין נשאר ב-TextBookInitial, ושם UpdateSearchText
       // נזרק בשקט — כל התצורה הייתה נעלמת.
@@ -602,6 +926,86 @@ void main() {
         await _closeBlocAndAllowDeferredDispose(bloc);
       },
     );
+
+    // #5748: כמה סעיפים בשורה אחת — הטאב הקיים מגיע לסמן שבתוך השורה.
+    test('טאב קיים מנווט למקום בתוך שורת היעד', () async {
+      final bloc = _newBloc(_FakeTabsRepository());
+      final existingTab = TextBookTab(
+        book: TextBook(title: 'ספר א', categoryId: 1),
+        index: 0,
+        blocOverride: _RecordingTextBookBloc(
+          loaded: true,
+          content: const ['', '[סעיף א] אלף בית [סעיף ו] גימל'],
+        ),
+      );
+
+      bloc.add(AddTab(existingTab));
+      await bloc.stream.firstWhere((s) => s.tabs.length == 1);
+
+      bloc.add(
+        OpenOrFocusTab(
+          TextBookTab(
+            book: TextBook(title: 'ספר א', categoryId: 1),
+            index: 1,
+            markerReference: 'ספר א סימן שח סעיף ו',
+          ),
+          navigateToPositionIfReused: true,
+        ),
+      );
+      await pumpEventQueue();
+
+      expect(bloc.state.tabs, hasLength(1));
+      final anchor = existingTab.lines.captureAnchor()!;
+      expect(anchor.line, 1);
+      expect(anchor.intraLineFraction, greaterThan(0.4));
+
+      await _closeBlocAndAllowDeferredDispose(bloc);
+    });
+
+    test('פתיחת תוצאת חיפוש בטאב קיים גוללת להתאמה המלאה', () async {
+      if (!await tryInitSearchEngine()) {
+        markTestSkipped(searchEngineSkipReason);
+        return;
+      }
+      const query = 'אלף בית גימל';
+      const line = 'פתיחה בית גימל תוכן נוסף אלף בית גימל סוף';
+      final bloc = _newBloc(_FakeTabsRepository());
+      addTearDown(() => _closeBlocAndAllowDeferredDispose(bloc));
+      final book = TextBook(title: 'ספר א', categoryId: 1);
+      final existingTab = TextBookTab(
+        book: book,
+        index: 0,
+        blocOverride: _RecordingTextBookBloc(
+          loaded: true,
+          content: const ['', line],
+        ),
+      )..currentTitle.value = 'פרק א';
+
+      bloc.add(AddTab(existingTab));
+      await bloc.stream.firstWhere((s) => s.tabs.length == 1);
+      bloc.add(
+        OpenOrFocusTab(
+          TextBookTab(
+            book: book,
+            index: 1,
+            searchText: query,
+            searchOrigin: InBookSearchOrigin.globalResult,
+            initialSearchResultLines: const {1},
+            searchMode: SearchMode.advanced,
+            matchPolicy: const SearchMatchPolicy(
+              proximityScope: SearchScope.sameParagraph,
+            ),
+          ),
+          targetTitle: 'ספר א, פרק א',
+        ),
+      );
+      await pumpEventQueue();
+
+      expect(bloc.state.tabs, [existingTab]);
+      final anchor = existingTab.lines.captureAnchor()!;
+      expect(anchor.line, 1);
+      expect(anchor.intraLineFraction, line.indexOf(query) / line.length);
+    });
 
     // #2587: סעיף בשו"ע אינו בתוכן העניינים, ולכן כותרת הטאב זהה לכותרת היעד.
     group('טאב פתוח באותה כותרת עם יעד בשורה אחרת', () {
@@ -1330,6 +1734,117 @@ void main() {
       await _closeBlocAndAllowDeferredDispose(bloc);
     });
 
+    test('רענון כותרת משאיר פתיחת טאב שעדיין פותרת יעד', () {
+      final repo = _FakeTabsRepository();
+      final manager = LibraryProviderManager.instance;
+      addTearDown(manager.resetForTesting);
+      final resolving = ResolvingTab(
+        fallbackTab: _createTextTab('שות באר מרדכי', categoryId: 7),
+        resolve: () async => _createTextTab('יעד מקורי', categoryId: 8),
+      );
+      addTearDown(resolving.dispose);
+      final provider = _CatalogProvider();
+      final key = BookCompositeKey.create(
+        title: 'שו״ת באר מרדכי',
+        categoryId: 7,
+      );
+      manager.seedMappingsForTesting(
+        mapping: {key: provider},
+        providers: [provider],
+        bookIds: {key: 7458},
+      );
+
+      expect(repo.refreshCatalogTitles([resolving]).single, same(resolving));
+    });
+
+    test('רענון כותרת שומר גם טאב שנוסף בזמן הכתיבה', () async {
+      final repo = _BlockedFirstSaveRepository();
+      final bloc = _newBloc(repo);
+      final manager = LibraryProviderManager.instance;
+      addTearDown(manager.resetForTesting);
+      try {
+        final restored = _createTextTab('שות באר מרדכי', categoryId: 7);
+        bloc.add(AddTab(restored));
+        await repo.firstSaveStarted.future;
+
+        final provider = _CatalogProvider();
+        manager.seedMappingsForTesting(
+          mapping: {
+            BookCompositeKey.create(title: 'שו״ת באר מרדכי', categoryId: 7):
+                provider,
+          },
+          providers: [provider],
+          bookIds: {
+            BookCompositeKey.create(title: 'שו״ת באר מרדכי', categoryId: 7):
+                7458,
+          },
+        );
+        final refreshed = bloc.stream.firstWhere(
+          (s) => !identical(s.tabs.single, restored),
+        );
+        bloc.add(const RefreshCatalogTitles());
+        await refreshed;
+        final added = bloc.stream.firstWhere((s) => s.tabs.length == 2);
+        bloc.add(AddTab(_createTextTab('נוסף במקביל', categoryId: 8)));
+        await added;
+        repo.releaseFirstSave.complete();
+        await pumpEventQueue();
+
+        expect(repo._tabsJson.map((tab) => tab['book']['title']), [
+          'שו״ת באר מרדכי',
+          'נוסף במקביל',
+        ]);
+      } finally {
+        if (!repo.releaseFirstSave.isCompleted) {
+          repo.releaseFirstSave.complete();
+        }
+        await _closeBlocAndAllowDeferredDispose(bloc);
+      }
+    });
+
+    test(
+      'RefreshCatalogTitles מעדכן טאב ששוחזר לפני בניית הקטלוג (#2766)',
+      () async {
+        final repo = _FakeTabsRepository();
+        final bloc = _newBloc(repo);
+        final restored = TextBookTab(
+          book: TextBook(title: 'שות באר מרדכי', categoryId: 7),
+          index: 3,
+        );
+        bloc.add(AddTab(restored));
+        await bloc.stream.firstWhere((s) => s.tabs.length == 1);
+
+        final provider = _CatalogProvider();
+        LibraryProviderManager.instance.seedMappingsForTesting(
+          mapping: {
+            BookCompositeKey.create(title: 'שו״ת באר מרדכי', categoryId: 7):
+                provider,
+          },
+          providers: [provider],
+          bookIds: {
+            BookCompositeKey.create(title: 'שו״ת באר מרדכי', categoryId: 7):
+                7458,
+          },
+        );
+        addTearDown(LibraryProviderManager.instance.resetForTesting);
+
+        bloc.add(const RefreshCatalogTitles());
+        final state = await bloc.stream.firstWhere(
+          (s) => !identical(s.tabs.single, restored),
+        );
+        final refreshed = state.tabs.single as TextBookTab;
+
+        expect(refreshed.book.title, 'שו״ת באר מרדכי');
+        expect(refreshed.title, 'שו״ת באר מרדכי');
+        expect(refreshed.index, 3);
+        bloc.add(const SaveTabs());
+        await pumpEventQueue();
+        expect(repo._tabsJson.single['book']['title'], 'שו״ת באר מרדכי');
+
+        await _closeBlocAndAllowDeferredDispose(bloc);
+      },
+    );
+
     test(
       'remapBookPathsAwaitable ממתין לסיום המיפוי (זיכרון + שמירה)',
       () async {
@@ -1700,6 +2215,22 @@ void main() {
       expect(await restoreAll(bloc, 3), ['א', 'ב', 'ג', 'ד']);
       await _closeBlocAndAllowDeferredDispose(bloc);
     });
+
+    test(
+      'CloseOtherTabs משאיר כרטיסיות מוצמדות, כמו CloseAllTabs (#4950)',
+      () async {
+        final (bloc, tabs) = await openFour();
+        tabs[0].isPinned = true;
+
+        bloc.add(CloseOtherTabs(tabs[2]));
+        await bloc.stream.firstWhere((s) => s.tabs.length < 4);
+
+        expect(bloc.state.tabs.map((t) => t.title), ['א', 'ג']);
+        expect(bloc.state.currentTab, same(tabs[2]));
+        expect(await restoreAll(bloc, 2), ['א', 'ב', 'ג', 'ד']);
+        await _closeBlocAndAllowDeferredDispose(bloc);
+      },
+    );
 
     test('AdoptTab ושחזור סדרתי מחזירים את הסדר המקורי', () async {
       final (bloc, _) = await openFour();
@@ -2203,8 +2734,7 @@ void main() {
       expect(
         cloned.pinpointHighlightSectionIndex,
         7,
-        reason:
-            'בעת clone או side-by-side חייבים לשמר את הסעיף שעליו הוחלה ההדגשה, אחרת ההדגשה תיעלם או תופיע בסעיף שגוי.',
+        reason: 'בעת clone או side-by-side חייבים לשמר את הסעיף שעליו הוחלה ההדגשה, אחרת ההדגשה תיעלם או תופיע בסעיף שגוי.',
       );
 
       original.dispose();
@@ -2228,8 +2758,7 @@ void main() {
       expect(
         clonedState.showPageShapeView,
         isTrue,
-        reason:
-            'טאב בשולחן עבודה לא-פעיל נשאר ב-TextBookInitial; בלי קריאת הערכים ממנו צורת הדף מתאפסת בכל החלפת שולחן עבודה.',
+        reason: 'טאב בשולחן עבודה לא-פעיל נשאר ב-TextBookInitial; בלי קריאת הערכים ממנו צורת הדף מתאפסת בכל החלפת שולחן עבודה.',
       );
       expect(clonedState.splitedView, isFalse);
       expect(clonedState.showLeftPane, isTrue);
@@ -2271,8 +2800,7 @@ void main() {
       expect(
         () => tab.openNotesTabNotifier.addListener(() {}),
         throwsA(isA<FlutterError>()),
-        reason:
-            'ה-notifier נוסף בסטייט של הטאב וחייב להשתחרר יחד איתו כדי לא להשאיר מאזינים דולפים.',
+        reason: 'ה-notifier נוסף בסטייט של הטאב וחייב להשתחרר יחד איתו כדי לא להשאיר מאזינים דולפים.',
       );
     });
   });
@@ -2281,6 +2809,85 @@ void main() {
     setUp(() async {
       await Settings.init(cacheProvider: _MemoryCacheProvider());
     });
+
+    for (final loadedBeforeOpen in [true, false]) {
+      test(
+        'קישור טווח ממוחזר ושומר את גבולותיו (loaded=$loadedBeforeOpen)',
+        () async {
+          final tabs = _newBloc(_FakeTabsRepository());
+          addTearDown(() => _closeBlocAndAllowDeferredDispose(tabs));
+          final book = TextBook(id: 42, title: 'ספר טווח');
+          final content = Completer<String>();
+          final reader = TextBookBloc(
+            repository: _PinpointFakeTextBookRepository(
+              pendingContent: content.future,
+            ),
+            initialState: TextBookInitial.named(book, 0, false, const []),
+          );
+          reader.add(
+            const LoadContent(
+              fontSize: 18,
+              showSplitView: false,
+              removeNikud: false,
+              loadCommentators: false,
+            ),
+          );
+          if (loadedBeforeOpen) {
+            content.complete('לפני ראשון\nאמצע\nאחרון סוף');
+            await reader.stream.firstWhere((state) => state is TextBookLoaded);
+          }
+          final existing = TextBookTab(
+            book: book,
+            index: 0,
+            blocOverride: reader,
+          );
+          tabs.add(AddTab(existing));
+          await tabs.stream.firstWhere((state) => state.tabs.length == 1);
+          const range = TextHighlightRange(
+            startLine: 0,
+            endLine: 2,
+            startOffset: 5,
+            endOffset: 5,
+          );
+          final updated = reader.stream.firstWhere(
+            (state) => state is TextBookLoaded && state.highlightRange == range,
+          );
+          tabs.add(
+            OpenOrFocusTab(
+              TextBookTab(
+                book: book,
+                index: 0,
+                highlightText: 'ראשון\nאמצע\nאחרון',
+                permanentHighlightLine: 0,
+                highlightRange: range,
+              ),
+            ),
+          );
+          if (!loadedBeforeOpen) {
+            await Future<void>.delayed(Duration.zero);
+            content.complete('לפני ראשון\nאמצע\nאחרון סוף');
+          }
+          await updated.timeout(const Duration(seconds: 5));
+          expect(tabs.state.tabs.single, same(existing));
+          expect((reader.state as TextBookLoaded).highlightRange, range);
+          final saved = existing.toJson();
+          final restored = TextBookTab.fromJson(saved);
+          expect(restored.highlightRange, range);
+          restored.dispose();
+          final cleared = reader.stream.firstWhere(
+            (state) => state is TextBookLoaded && state.highlightRange == null,
+          );
+          reader.add(
+            const ApplyMarkHighlight(
+              highlightText: 'ישן',
+              permanentHighlightLine: 1,
+            ),
+          );
+          await cleared.timeout(const Duration(seconds: 5));
+          expect((reader.state as TextBookLoaded).highlightText, 'ישן');
+        },
+      );
+    }
 
     test(
       'מחיל ApplyMarkHighlight על ה-bloc של הטאב הקיים במקום לפתוח טאב חדש',
@@ -2479,9 +3086,9 @@ void main() {
         initialIndex: 2,
         content: ['שורה', 'שורה', longLine].join('\n'),
       );
-      final loaded =
-          await existingBloc.stream.firstWhere((s) => s is TextBookLoaded)
-              as TextBookLoaded;
+      final loaded = await existingBloc.stream.firstWhere(
+        (s) => s is TextBookLoaded,
+      ) as TextBookLoaded;
       expect(loaded.searchWholeWord, isFalse);
       final existingTab = TextBookTab(
         book: TextBook(id: 42, title: 'בראשית'),
@@ -3130,24 +3737,28 @@ class _RecordingTextBookBloc extends Bloc<TextBookEvent, TextBookState>
     implements TextBookBloc {
   /// [loaded] — ה-bloc מתחיל ב-TextBookLoaded. נדרש לכל מסלול שמותנה בטעינה:
   /// ב-TextBookInitial המטפלים ב-TextBookBloc יוצאים מיד.
-  _RecordingTextBookBloc({bool loaded = false})
-    : super(
-        loaded
-            ? _loadedState()
-            : TextBookInitial.named(
-                TextBook(title: 'ספר א'),
-                0,
-                false,
-                const [],
-              ),
-      ) {
+  _RecordingTextBookBloc({
+    bool loaded = false,
+    List<String> content = const ['שורה'],
+  }) : super(
+         loaded
+             ? _loadedState(content)
+             : TextBookInitial.named(
+                 TextBook(title: 'ספר א'),
+                 0,
+                 false,
+                 const [],
+               ),
+       ) {
     on<TextBookEvent>((event, emit) {});
   }
 
-  static TextBookLoaded _loadedState() => TextBookLoaded(
+  static TextBookLoaded _loadedState([
+    List<String> content = const ['שורה'],
+  ]) => TextBookLoaded(
     book: TextBook(title: 'ספר א'),
     showLeftPane: false,
-    content: const ['שורה'],
+    content: content,
     fontSize: 20,
     showSplitView: false,
     activeCommentators: const [],
@@ -3158,7 +3769,6 @@ class _RecordingTextBookBloc extends Bloc<TextBookEvent, TextBookState>
     tableOfContents: const [],
     removeNikud: false,
     visibleIndices: const [0],
-    pinLeftPane: false,
     searchText: '',
   );
 
@@ -3167,9 +3777,13 @@ class _RecordingTextBookBloc extends Bloc<TextBookEvent, TextBookState>
 
   final List<TextBookEvent> received = [];
 
+  /// נקרא ברגע שהאירוע נשלח, לבדיקת המצב שסביבו.
+  void Function(TextBookEvent event)? onAdd;
+
   @override
   void add(TextBookEvent event) {
     received.add(event);
+    onAdd?.call(event);
     super.add(event);
   }
 
@@ -3224,6 +3838,11 @@ Future<void> _closeBlocAndAllowDeferredDispose(TabsBloc bloc) async {
   await _afterDeferredDispose();
 }
 
+class _CatalogProvider implements LibraryProvider {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _FakeTabsRepository extends TabsRepository {
   List<Map<String, dynamic>> _tabsJson = const [];
   int _currentTabIndex = 0;
@@ -3249,6 +3868,20 @@ class _FakeTabsRepository extends TabsRepository {
     int currentTabIndex,
   ) async {
     _currentTabIndex = currentTabIndex;
+  }
+}
+
+class _BlockedFirstSaveRepository extends _FakeTabsRepository {
+  final firstSaveStarted = Completer<void>();
+  final releaseFirstSave = Completer<void>();
+
+  @override
+  Future<void> saveTabs(List<OpenedTab> tabs, int currentTabIndex) async {
+    if (!firstSaveStarted.isCompleted) {
+      firstSaveStarted.complete();
+      await releaseFirstSave.future;
+    }
+    await super.saveTabs(tabs, currentTabIndex);
   }
 }
 

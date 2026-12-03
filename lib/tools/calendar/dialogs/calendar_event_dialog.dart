@@ -20,6 +20,8 @@ import 'package:otzaria/theme/calendar_event_colors.dart';
 import 'package:otzaria/widgets/dialogs/dialogs_exports.dart';
 import 'package:otzaria/widgets/misc/app_menu_exports.dart';
 import 'package:otzaria/widgets/controls/action_buttons.dart';
+import 'package:otzaria/widgets/controls/segmented_control.dart';
+import 'package:otzaria/widgets/controls/app_color_swatch.dart';
 import 'package:otzaria/widgets/text/rtl_text_field.dart';
 import 'package:otzaria/widgets/dialogs/app_dialog_frame.dart';
 
@@ -86,6 +88,9 @@ class CalendarEventDialogResult {
   final int? colorIndex;
   final bool colorChanged;
 
+  /// [CustomEvent.leapAdarMonth]; null כשהאירוע אינו שנתי עברי באדר.
+  final int? leapAdarMonth;
+
   const CalendarEventDialogResult({
     required this.title,
     required this.description,
@@ -99,6 +104,7 @@ class CalendarEventDialogResult {
     required this.endGregorianDate,
     required this.colorIndex,
     required this.colorChanged,
+    this.leapAdarMonth,
   });
 }
 
@@ -151,6 +157,10 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
   DateTime? _selectedEndDate;
   int? _selectedColorIndex;
   bool _colorChanged = false;
+  int? _leapAdarMonth;
+
+  /// הערכים בפתיחה: יציאה כשהם השתנו שואלת לפני הסגירה (DD-08).
+  late final Object _initialValues;
 
   @override
   void initState() {
@@ -176,6 +186,7 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
     _selectedEndTime = ev?.endTime;
     _selectedEndDate = ev?.endGregorianDate;
     _selectedColorIndex = ev?.displayColorIndex;
+    _leapAdarMonth = ev?.leapAdarMonth;
 
     _dateShowHebrew = calendarDefaultShowHebrew(widget.state.calendarType);
     _dateController = TextEditingController(
@@ -192,6 +203,30 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
     _notificationMinutes =
         ev?.notificationMinutes ?? _smartDefaultNotification();
     _userOverrodeNotification = ev?.notificationMinutes != null;
+    _initialValues = _currentValues();
+  }
+
+  Object _currentValues() => (
+    _titleController.text,
+    _descriptionController.text,
+    _yearsController.text,
+    _selectedDate,
+    _selectedRecurrenceType,
+    _recurForever,
+    _selectedTime,
+    _selectedEndTime,
+    _notificationMinutes,
+    _selectedEndDate,
+    _selectedColorIndex,
+    _leapAdarMonth,
+  );
+
+  Future<void> _requestDismiss() async {
+    if (_currentValues() != _initialValues &&
+        await confirmDiscardChanges(context) != true) {
+      return;
+    }
+    if (mounted) Navigator.of(context).pop();
   }
 
   @override
@@ -416,7 +451,7 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
   }) async {
     DateTime tempDate = initialDate;
     bool showHebrew = calendarDefaultShowHebrew(widget.state.calendarType);
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showDialogUntilTornDown<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setInnerState) => AppDialog.twoActions(
@@ -519,7 +554,7 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
     String unit = 'ימים';
     final quantityCtrl = TextEditingController(text: '1');
 
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showDialogUntilTornDown<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setInnerState) => AppDialog.twoActions(
@@ -622,6 +657,13 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
       return;
     }
 
+    if (_showsLeapAdarChoice &&
+        _effectiveLeapAdarMonth == JewishDate.ADAR_II &&
+        _selectedJewishDate.getJewishDayOfMonth() == 30) {
+      UiSnack.showError(ToolsMessages.eventAdarIIDay30);
+      return;
+    }
+
     int? recurringYears;
     if (_selectedRecurrenceType != RecurrenceType.none && !_recurForever) {
       recurringYears = int.tryParse(_yearsController.text.trim());
@@ -673,6 +715,9 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
       }
     }
 
+    final leapAdarMonth = widget.existingEvent == null
+        ? _effectiveLeapAdarMonth
+        : _leapAdarMonth;
     Navigator.of(context).pop(
       CalendarEventDialogResult(
         title: _titleController.text.trim(),
@@ -689,9 +734,18 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
         endGregorianDate: endDate,
         colorIndex: _selectedColorIndex,
         colorChanged: _colorChanged,
+        leapAdarMonth: _showsLeapAdarChoice ? leapAdarMonth : null,
       ),
     );
   }
+
+  /// אירוע שנתי עברי באדר: בשנה מעוברת יש לבחור באיזה אדר הוא חל.
+  bool get _showsLeapAdarChoice =>
+      _selectedRecurrenceType == RecurrenceType.annualHebrew &&
+      _selectedJewishDate.getJewishMonth() >= JewishDate.ADAR;
+
+  int get _effectiveLeapAdarMonth =>
+      _leapAdarMonth ?? _selectedJewishDate.getJewishMonth();
 
   String _colorSubtitle() => CalendarEventColors.labelOf(_selectedColorIndex);
 
@@ -731,7 +785,7 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
 
   /// מובייל: דיאלוג בחירת צבע.
   Future<void> _pickColorWithDialog() async {
-    await showDialog<void>(
+    await showDialogUntilTornDown<void>(
       context: context,
       builder: (dialogCtx) => AppDialog.singleAction(
         title: 'בחירת צבע',
@@ -748,10 +802,10 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
     final brightness = Theme.of(context).brightness;
     return Wrap(
       children: [
-        _ColorSwatch(
+        AppColorSwatch(
           color: null,
           selected: _selectedColorIndex == null,
-          tooltip: CalendarEventColors.noColorLabel,
+          label: CalendarEventColors.noColorLabel,
           onTap: () {
             setState(() {
               _selectedColorIndex = null;
@@ -761,10 +815,10 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
           },
         ),
         for (int i = 0; i < CalendarEventColors.count; i++)
-          _ColorSwatch(
+          AppColorSwatch(
             color: CalendarEventColors.colorForIndex(i, brightness),
             selected: _selectedColorIndex == i,
-            tooltip: CalendarEventColors.nameOf(i),
+            label: CalendarEventColors.labelOf(i),
             onTap: () {
               setState(() {
                 _selectedColorIndex = i;
@@ -1032,10 +1086,11 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
           : FluentIcons.calendar_add_24_regular,
       onConfirm: _submit,
       handleEnterKey: true,
+      onDismissRequest: _requestDismiss,
       actions: [
         ActionButton.neutral(
           text: 'ביטול',
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: () => Navigator.of(context).maybePop(),
         ),
         ActionButton.recommended(
           text: isEditMode ? 'שמור שינויים' : 'צור',
@@ -1165,6 +1220,18 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
                   if (value != null) _onRecurrenceTypeChanged(value);
                 },
               ),
+              if (_showsLeapAdarChoice)
+                SettingsSegmentedTile<int>(
+                  icon: FluentIcons.calendar_ltr_24_regular,
+                  title: 'בשנה מעוברת',
+                  subtitle: 'באיזה אדר האירוע יחול בשנה מעוברת',
+                  options: const [
+                    SegmentOption(value: JewishDate.ADAR, label: 'אדר א׳'),
+                    SegmentOption(value: JewishDate.ADAR_II, label: 'אדר ב׳'),
+                  ],
+                  currentValue: _effectiveLeapAdarMonth,
+                  onChanged: (value) => setState(() => _leapAdarMonth = value),
+                ),
               if (_selectedRecurrenceType == RecurrenceType.weekly)
                 Padding(
                   padding: const EdgeInsetsDirectional.symmetric(
@@ -1266,55 +1333,6 @@ class _CalendarEventDialogState extends State<CalendarEventDialog> {
           ),
           const SizedBox(height: 8),
         ],
-      ),
-    );
-  }
-}
-
-/// עיגול בחירת צבע יחיד בבורר הצבעים.
-class _ColorSwatch extends StatelessWidget {
-  final Color? color;
-  final bool selected;
-  final String? tooltip;
-  final VoidCallback onTap;
-
-  const _ColorSwatch({
-    required this.color,
-    required this.selected,
-    required this.tooltip,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Tooltip(
-      message: tooltip ?? '',
-      child: InkWell(
-        onTap: onTap,
-        // ui-lint: allow UIL-019 — עיגול צבע, רכיב עגול מטבעו (DESIGN_SYSTEM §2.3)
-        customBorder: const CircleBorder(),
-        // ריפוד סביב העיגול הנראה — מטרת לחיצה של 48dp לפחות
-        child: Container(
-          width: 32,
-          height: 32,
-          margin: const EdgeInsets.all(8),
-          decoration: BoxDecoration(
-            color: color ?? cs.surfaceContainerHighest,
-            shape: BoxShape.circle,
-            border: Border.all(
-              color: selected ? cs.primary : cs.outlineVariant,
-              width: selected ? 3 : 1,
-            ),
-          ),
-          child: color == null
-              ? Icon(
-                  FluentIcons.line_horizontal_1_24_regular,
-                  size: AppTokens.iconSM,
-                  color: cs.onSurfaceVariant,
-                )
-              : null,
-        ),
       ),
     );
   }
@@ -1714,7 +1732,7 @@ Future<CalendarEventDialogResult?> showCalendarEventDialog({
   CustomEvent? existingEvent,
   DateTime? specificDate,
 }) {
-  return showDialog<CalendarEventDialogResult>(
+  return showDialogUntilTornDown<CalendarEventDialogResult>(
     context: context,
     builder: (_) => CalendarEventDialog(
       state: state,

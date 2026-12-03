@@ -1,3 +1,4 @@
+import 'package:otzaria/indexing/models/pdf_indexing_progress.dart';
 import 'package:otzaria/indexing/models/indexing_resource_policy.dart';
 import 'package:otzaria/indexing/services/indexing_resource_sampler.dart';
 import 'package:otzaria/indexing/utils/indexing_yield.dart';
@@ -11,12 +12,15 @@ import 'package:otzaria/library/hidden/hidden_library_selection.dart';
 import 'package:otzaria/library/hidden/hidden_library_store.dart';
 import 'package:otzaria/indexing/models/index_update_mode.dart';
 import 'package:otzaria/indexing/models/pdf_index_setting.dart';
+import 'package:otzaria/utils/file/disk_free_space.dart';
+
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
+
 import 'package:flutter/foundation.dart' hide Category;
 import 'package:otzaria/core/app_paths.dart';
 import 'package:otzaria/core/info/personal_folders_info.dart';
@@ -32,12 +36,14 @@ import 'package:otzaria/find_ref/repository/reference_books_cache.dart';
 import 'package:otzaria/indexing/utils/book_facet_metadata_cache.dart';
 import 'package:otzaria/indexing/utils/indexing_crash_canary.dart';
 import 'package:otzaria/indexing/utils/pdf_extraction_prefetcher.dart';
+import 'package:otzaria/indexing/utils/pdf_indexing_document.dart';
 import 'package:otzaria/indexing/utils/pending_reindex_store.dart';
 import 'package:otzaria/indexing/repository/index_change_detector.dart';
 import 'package:otzaria/indexing/models/index_check_scope.dart';
 import 'package:otzaria/indexing/utils/book_source_hashes.dart';
 import 'package:otzaria/indexing/models/index_commit_policy.dart';
 import 'package:otzaria/indexing/models/indexing_run_result.dart';
+import 'package:otzaria/indexing/models/indexing_run_diagnostics.dart';
 import 'package:otzaria/attached_libraries/models/attached_library.dart';
 import 'package:otzaria/attached_libraries/repository/attached_library_registry.dart';
 import 'package:otzaria/models/book_source.dart';
@@ -153,8 +159,8 @@ class IndexingRepository {
   static IndexCommitPolicy Function() newCommitPolicy = IndexCommitPolicy.new;
 
   @visibleForTesting
-  static Future<BookSourceHashes> Function({Iterable<String> attachedSlugs})
-  loadSourceHashes = BookSourceHashes.load;
+  static Future<BookSourceHashes> Function(Iterable<Book> books)
+  loadSourceHashes = BookSourceHashes.loadForBooks;
 
   @visibleForTesting
   static Future<BigInt> Function({required List<int> text}) contentFingerprint =
@@ -194,12 +200,16 @@ class IndexingRepository {
   }
 
   @visibleForTesting
-  Future<void> prepareIndexingResources() async {
+  Future<void> prepareIndexingResources([
+    IndexingRunDiagnosticsCollector? diagnostics,
+  ]) async {
     _resources = await sampleResources();
-    await _applyResourcePolicy();
+    await _applyResourcePolicy(diagnostics);
   }
 
-  Future<void> _applyResourcePolicy() async {
+  Future<void> _applyResourcePolicy([
+    IndexingRunDiagnosticsCollector? diagnostics,
+  ]) async {
     final resources = _resources;
     if (resources == null) return;
     final mode = IndexingResourceMode.fromStorage(
@@ -213,6 +223,7 @@ class IndexingRepository {
     if (_tantivyDataProvider.isEconomyIndexing != economy) {
       await _tantivyDataProvider.setEconomyIndexing(economy);
     }
+    diagnostics?.recordResources(resources, mode);
   }
 
   Future<void> _waitWhilePaused() async {
@@ -262,8 +273,9 @@ class IndexingRepository {
       final RangeError rangeError
           when rangeError.invalidValue == -1 && rangeError.end == 3 =>
         IndexingFailureKind.pdfUnsupported,
-      // מ-PDF חורגת רק פתיחת המסמך (timeout של עמוד בודד מחזיר null), וקובץ
-      // ש-pdfium לא פותח תוך דקה לא ייפתח גם בניסיון הבא.
+      PdfIndexingWorkerTimeout _ => IndexingFailureKind.timeout,
+      PdfIndexingDocumentCloseFailure _ => IndexingFailureKind.unknown,
+      // קובץ ש-pdfium לא פותח תוך דקה מסווג כמסמך שאינו קריא.
       final TimeoutException _ when error is _PdfExtractionFailure =>
         IndexingFailureKind.unreadableDocument,
       final TimeoutException _ => IndexingFailureKind.timeout,
@@ -340,7 +352,7 @@ class IndexingRepository {
     return base + eraOrder.clamp(0, 31);
   }
 
-  @visibleForTesting
+  /// אותו סיווג משמש לאינדוקס ולסינון הערות לפי ממד ספרי היסוד.
   static int? foundationalTierForBook(Book book) {
     final categoryPath = book.categoryPath?.isNotEmpty == true
         ? book.categoryPath
@@ -507,6 +519,24 @@ class IndexingRepository {
     onFinalizing: onFinalizing,
   );
 
+  /// המקום הפנוי בכונן שהמנוע כותב אליו בפועל; -1 כשלא ידוע.
+  Future<int> indexDriveFreeBytes() async {
+    final path = _writableIndexPath;
+    if (path == null) return -1;
+    final freeBytes = await _readIndexDriveFreeBytes(path);
+    return _writableIndexPath == path ? freeBytes : -1;
+  }
+
+  String? get _writableIndexPath =>
+      _tantivyDataProvider.isInitialized.value &&
+          !_tantivyDataProvider.isTempFallback
+      ? _tantivyDataProvider.activeIndexPath
+      : null;
+
+  // בדיקות הנתיב ו-GetDiskFreeSpaceEx סינכרוניות ועלולות להמתין לכונן.
+  static Future<int> _readIndexDriveFreeBytes(String path) =>
+      Isolate.run(() async => (await getDiskSpaceInfo(path)).freeBytes);
+
   /// בדיקה ([check]) ← לולאה אחת לספרים חדשים ([books], null לכל הספרייה)
   /// ושהשתנו, שמסמכיהם הישנים נמחקים רגע לפני כתיבתם ← commit ואיחוד אחד.
   Future<IndexingRunResult> runIndexing(
@@ -517,6 +547,7 @@ class IndexingRepository {
     bool includePdfBooks = true,
     void Function(int processed, int total)? onScanProgress,
     void Function(int total)? onWorkListReady,
+    void Function(PdfIndexingProgress? progress)? onPdfProgress,
     void Function()? onActualIndexingStarted,
     required void Function(int processed, int total) onProgress,
     void Function()? onFinalizing,
@@ -529,10 +560,12 @@ class IndexingRepository {
       );
     }
     final cancellationGeneration = _cancellationGeneration;
+    final diagnostics = IndexingRunDiagnosticsCollector();
     _runStarted();
     try {
-      return await _runIndexing(
+      final result = await _runIndexing(
         library,
+        diagnostics: diagnostics,
         cancellationGeneration: cancellationGeneration,
         books: books,
         changedBooks: changedBooks,
@@ -540,10 +573,26 @@ class IndexingRepository {
         includePdfBooks: includePdfBooks,
         onScanProgress: onScanProgress,
         onWorkListReady: onWorkListReady,
+        onPdfProgress: onPdfProgress,
         onActualIndexingStarted: onActualIndexingStarted,
         onProgress: onProgress,
         onFinalizing: onFinalizing,
       );
+      return result.cancelled
+          ? IndexingRunResult.cancelled(
+              processedBooks: result.processedBooks,
+              totalBooks: result.totalBooks,
+              indexedBooks: result.indexedBooks,
+              failures: result.failures,
+              diagnostics: diagnostics.snapshot(),
+            )
+          : IndexingRunResult.completed(
+              processedBooks: result.processedBooks,
+              totalBooks: result.totalBooks,
+              indexedBooks: result.indexedBooks,
+              failures: result.failures,
+              diagnostics: diagnostics.snapshot(),
+            );
     } finally {
       _runEnded();
     }
@@ -551,6 +600,7 @@ class IndexingRepository {
 
   Future<IndexingRunResult> _runIndexing(
     Library library, {
+    required IndexingRunDiagnosticsCollector diagnostics,
     required int cancellationGeneration,
     List<Book>? books,
     List<Book> changedBooks = const [],
@@ -558,6 +608,7 @@ class IndexingRepository {
     bool includePdfBooks = true,
     void Function(int processed, int total)? onScanProgress,
     void Function(int total)? onWorkListReady,
+    void Function(PdfIndexingProgress? progress)? onPdfProgress,
     void Function()? onActualIndexingStarted,
     required void Function(int processed, int total) onProgress,
     void Function()? onFinalizing,
@@ -606,7 +657,10 @@ class IndexingRepository {
       );
     }
 
-    await syncBookOrder(library);
+    await diagnostics.measure(
+      IndexingStage.preparation,
+      () => syncBookOrder(library),
+    );
     final libraryBooks = wholeLibrary
         ? scope
         : eligible(library.getIndexableBooks());
@@ -740,14 +794,17 @@ class IndexingRepository {
               book,
         ];
         final metadataChanged = <String>{};
-        final detected = await changeDetector.detectChanged(
-          candidates,
-          library: library,
-          isCancelled: () => !_tantivyDataProvider.isIndexing.value,
-          waitWhilePaused: _waitWhilePaused,
-          onMetadataOnlyChanged: (book) =>
-              metadataChanged.add(BookIdentity.indexedFilePath(book)),
-          onProgress: onScanProgress,
+        final detected = await diagnostics.measure(
+          IndexingStage.scan,
+          () => changeDetector.detectChanged(
+            candidates,
+            library: library,
+            isCancelled: () => !_tantivyDataProvider.isIndexing.value,
+            waitWhilePaused: _waitWhilePaused,
+            onMetadataOnlyChanged: (book) =>
+                metadataChanged.add(BookIdentity.indexedFilePath(book)),
+            onProgress: onScanProgress,
+          ),
         );
         if (detected == null || !_tantivyDataProvider.isIndexing.value) {
           return IndexingRunResult.cancelled(
@@ -798,7 +855,10 @@ class IndexingRepository {
       }
       final totalBooks = allBooks.length;
       final replacing = pending.isNotEmpty;
-      await prepareIndexingResources();
+      await diagnostics.measure(
+        IndexingStage.preparation,
+        () => prepareIndexingResources(diagnostics),
+      );
       if (!_tantivyDataProvider.isIndexing.value) {
         return IndexingRunResult.cancelled(
           processedBooks: 0,
@@ -820,6 +880,7 @@ class IndexingRepository {
             : null,
       );
       final canary = IndexingCrashCanary.current;
+      diagnostics.recoveryStarted = canary?.recovering ?? false;
       if (canary?.recovering ?? false) {
         // ספר שהוחלף נשאר באינדקס החתום בתוכנו הישן — אינו מעיד שלא קרס.
         canary!.forgetIndexed(
@@ -828,19 +889,24 @@ class IndexingRepository {
         );
       }
       prefetcher = PdfExtractionPrefetcher(
-        extract: extractPdfPagesGuarded,
-        maxInFlight: IndexingCrashCanary.current?.recovering ?? false
-            ? 0
-            : PdfExtractionPrefetcher.defaultMaxInFlight,
+        extract: (book) => diagnostics.measure(
+          IndexingStage.pdfExtraction,
+          () => extractPdfPagesGuarded(book, onProgress: onPdfProgress),
+        ),
+        canPrefetch: () => !(canary?.recovering ?? false),
       );
-      final sourceHashes = await loadSourceHashes(
-        attachedSlugs: [for (final book in allBooks) ?_attachedSlug(book)],
+      final sourceHashes = await diagnostics.measure(
+        IndexingStage.preparation,
+        () => loadSourceHashes(allBooks),
       );
-      await Future.wait([
-        GenerationCache.instance.warmUp(),
-        ReferenceBooksCache.instance.warmUp(),
-        BookFacetMetadataCache.instance.warmUp(),
-      ]);
+      await diagnostics.measure(
+        IndexingStage.preparation,
+        () => Future.wait([
+          GenerationCache.instance.warmUp(),
+          ReferenceBooksCache.instance.warmUp(),
+          BookFacetMetadataCache.instance.warmUp(),
+        ]),
+      );
 
       final totalStopwatch = Stopwatch()..start();
       final commitStopwatch = Stopwatch();
@@ -864,7 +930,7 @@ class IndexingRepository {
           cancelled = true;
           break;
         }
-        await _applyResourcePolicy();
+        await _applyResourcePolicy(diagnostics);
         await _waitWhilePaused();
         if (!_tantivyDataProvider.isIndexing.value) {
           cancelled = true;
@@ -897,10 +963,12 @@ class IndexingRepository {
           }
           try {
             await _dropReplacedDocs(replaceKeys, [readyBook]);
-            final droppedPages = await _indexPdfBook(
+            final pdfResult = await _indexPdfBook(
               readyBook,
+              diagnostics: diagnostics,
               sourceHashes: sourceHashes,
               preExtracted: ready.extraction,
+              onPdfProgress: onPdfProgress,
               onActualIndexingStarted: onFirstActualIndexing,
             );
             if (!_tantivyDataProvider.isIndexing.value) {
@@ -910,10 +978,14 @@ class IndexingRepository {
               cancelled = true;
               break bookLoop;
             }
-            _recordPartialPdfFailure(readyBook, droppedPages, failures);
+            _recordPartialPdfFailure(
+              readyBook,
+              pdfResult.droppedPages,
+              failures,
+            );
             _markWritten(BookIdentity.indexedFilePath(readyBook));
             actuallyIndexed++;
-            commitPolicy.recordBook();
+            commitPolicy.recordBook(docs: pdfResult.docs);
           } catch (e, stackTrace) {
             debugPrint('❌ שגיאה באינדוקס מוקדם של ${readyBook.title}: $e');
             errors++;
@@ -924,6 +996,7 @@ class IndexingRepository {
               failure,
               sourceHashes,
               failures,
+              diagnostics: diagnostics,
               replaceKeys: replaceKeys,
             );
             if (handled) {
@@ -958,6 +1031,7 @@ class IndexingRepository {
                 allBooks,
                 bookIndex,
                 libraryBatches,
+                diagnostics: diagnostics,
                 replaceKeys: replaceKeys,
                 sourceHashes: sourceHashes,
                 onActualIndexingStarted: onFirstActualIndexing,
@@ -976,6 +1050,7 @@ class IndexingRepository {
                 await _dropReplacedDocs(replaceKeys, [book]);
                 final docs = await _indexTextBook(
                   textBookForIndex,
+                  diagnostics: diagnostics,
                   sourceHashes: sourceHashes,
                   onActualIndexingStarted: onFirstActualIndexing,
                 );
@@ -1011,10 +1086,12 @@ class IndexingRepository {
                 shouldPrefetch: shouldPrefetch,
               );
               await _dropReplacedDocs(replaceKeys, [book]);
-              final droppedPages = await _indexPdfBook(
+              final pdfResult = await _indexPdfBook(
                 book,
+                diagnostics: diagnostics,
                 sourceHashes: sourceHashes,
                 preExtracted: preExtracted,
+                onPdfProgress: onPdfProgress,
                 onActualIndexingStarted: onFirstActualIndexing,
               );
               if (!_tantivyDataProvider.isIndexing.value) {
@@ -1022,10 +1099,10 @@ class IndexingRepository {
                 cancelled = true;
                 break;
               }
-              _recordPartialPdfFailure(book, droppedPages, failures);
+              _recordPartialPdfFailure(book, pdfResult.droppedPages, failures);
               _markWritten(BookIdentity.indexedFilePath(book));
               actuallyIndexed++;
-              commitPolicy.recordBook();
+              commitPolicy.recordBook(docs: pdfResult.docs);
               bookWasIndexed = true;
             } else {
               skipped++;
@@ -1037,7 +1114,7 @@ class IndexingRepository {
             commitStopwatch
               ..reset()
               ..start();
-            await _commitIndex();
+            await _commitIndex(diagnostics);
             debugPrint(
               '💾 commit אחרי ${commitPolicy.pendingBooks} ספרים '
               '(${commitPolicy.pendingDocs} מסמכים): '
@@ -1074,6 +1151,7 @@ class IndexingRepository {
             failure,
             sourceHashes,
             failures,
+            diagnostics: diagnostics,
             replaceKeys: replaceKeys,
           );
           if (handled) {
@@ -1107,12 +1185,15 @@ class IndexingRepository {
         commitStopwatch
           ..reset()
           ..start();
-        final index = await _commitIndex();
+        final index = await _commitIndex(diagnostics);
         debugPrint('💾 commit סופי: ${commitStopwatch.elapsedMilliseconds}ms');
         await savePendingAfterCommit();
         if (compact) {
           final optimizeStopwatch = Stopwatch()..start();
-          await optimizeIndexBestEffort(index.optimize);
+          await diagnostics.measure(
+            IndexingStage.optimize,
+            () => optimizeIndexBestEffort(index.optimize),
+          );
           debugPrint(
             '⚙️ optimize: ${optimizeStopwatch.elapsedMilliseconds}ms',
           );
@@ -1123,7 +1204,7 @@ class IndexingRepository {
         writeBufferDiscarded: writeBufferDiscarded,
       )) {
         // בלי commit בביטול, כל מה שאונדקס מאז ה-commit האחרון אבד.
-        await _commitIndex();
+        await _commitIndex(diagnostics);
         debugPrint('💾 commit אחרי ביטול: ${commitPolicy.pendingBooks} ספרים');
         await savePendingAfterCommit();
       }
@@ -1172,6 +1253,7 @@ class IndexingRepository {
   /// מחזיר את מספר המסמכים שנוספו (0 כשנכתב סמן ספר ריק).
   Future<int> _indexTextBook(
     TextBook book, {
+    required IndexingRunDiagnosticsCollector diagnostics,
     required BookSourceHashes sourceHashes,
     void Function()? onActualIndexingStarted,
   }) async {
@@ -1179,7 +1261,10 @@ class IndexingRepository {
     // גולמיים, בלי פענוח ל-String וקידוד חוזר על הגשר (~180ms/MB).
     await _beginBook(book);
     final loadStopwatch = Stopwatch()..start();
-    final source = await loadTextBookSource(book);
+    final source = await diagnostics.measure(
+      IndexingStage.sourceLoading,
+      () => loadTextBookSource(book),
+    );
     final bytes = source.bytes;
     final text = source.text;
     loadStopwatch.stop();
@@ -1213,17 +1298,26 @@ class IndexingRepository {
           ? source.dataUriLines
           : null;
       // קידוד String על גשר המנוע רץ על ה-UI isolate (337ms לספר של 18M תווים).
-      final payload = hasBytes ? bytes : await _utf8EncodeOffFrame(text!);
-      added = await engine.addTextBookBytes(
-        title: title,
-        topics: topics,
-        filePath: filePath,
-        text: payload,
-        sourceHash: _dbSourceHash(book, sourceHashes),
-        extraFacets: extraFacets,
-        textStorage: textStorage,
-        storedLines: storedLines,
+      final payload = hasBytes
+          ? bytes
+          : await diagnostics.measure(
+              IndexingStage.sourceLoading,
+              () => _utf8EncodeOffFrame(text!),
+            );
+      added = await diagnostics.measure(
+        IndexingStage.engine,
+        () => engine.addTextBookBytes(
+          title: title,
+          topics: topics,
+          filePath: filePath,
+          text: payload,
+          sourceHash: _dbSourceHash(book, sourceHashes),
+          extraFacets: extraFacets,
+          textStorage: textStorage,
+          storedLines: storedLines,
+        ),
       );
+      diagnostics.increment(IndexingCounter.documents, added);
       engineStopwatch.stop();
       final size = hasBytes
           ? '${bytes.length} בייטים'
@@ -1241,6 +1335,7 @@ class IndexingRepository {
       // אין תוכן ⇒ אין טביעת אצבע; במסלול המלא המנוע חותם אותה בעצמו.
       await _writeEmptyBookMarker(
         book,
+        diagnostics: diagnostics,
         sourceHashes: sourceHashes,
       );
     }
@@ -1313,6 +1408,7 @@ class IndexingRepository {
     List<Book> books,
     int start,
     _LibraryBatches batches, {
+    required IndexingRunDiagnosticsCollector diagnostics,
     required Set<String> replaceKeys,
     required BookSourceHashes sourceHashes,
     void Function()? onActualIndexingStarted,
@@ -1326,7 +1422,7 @@ class IndexingRepository {
       await _waitWhilePaused();
       await yieldToIndexingForeground();
       if (!_tantivyDataProvider.isIndexing.value) break;
-      await _applyResourcePolicy();
+      await _applyResourcePolicy(diagnostics);
       await _waitWhilePaused();
       if (!_tantivyDataProvider.isIndexing.value) break;
       final canary = IndexingCrashCanary.current;
@@ -1399,6 +1495,7 @@ class IndexingRepository {
         }
         break;
       } finally {
+        diagnostics.addTime(IndexingStage.engine, stopwatch.elapsed);
         _libraryBatchToken = null;
         _tantivyDataProvider.isIndexing.removeListener(cancelOnStop);
       }
@@ -1419,6 +1516,7 @@ class IndexingRepository {
             added.add(result.docs);
             indexedBooks++;
             docs += result.docs;
+            diagnostics.increment(IndexingCounter.documents, result.docs);
           case LibraryBookStatus.cancelled:
             cancelledBooks++;
           case LibraryBookStatus.missing ||
@@ -1440,14 +1538,29 @@ class IndexingRepository {
     return added;
   }
 
-  Future<int> _indexPdfBook(
+  Future<({int docs, int droppedPages})> _indexPdfBook(
     PdfBook book, {
+    required IndexingRunDiagnosticsCollector diagnostics,
     required BookSourceHashes sourceHashes,
     void Function()? onActualIndexingStarted,
     Future<PdfExtraction>? preExtracted,
+    void Function(PdfIndexingProgress? progress)? onPdfProgress,
   }) async {
     // חילוץ מוקדם וישיר שומרים שגיאות בתוצאה; חסימת קריסה חלה גם על OCR.
-    final extracted = await (preExtracted ?? extractPdfPagesGuarded(book));
+    final extracted =
+        await (preExtracted ??
+            diagnostics.measure(
+              IndexingStage.pdfExtraction,
+              () => extractPdfPagesGuarded(book, onProgress: onPdfProgress),
+            ));
+    if (preExtracted != null) {
+      diagnostics.increment(IndexingCounter.prefetchedPdfBooks);
+    }
+    diagnostics.increment(IndexingCounter.pdfPages, extracted.pages.length);
+    diagnostics.increment(
+      IndexingCounter.droppedPdfPages,
+      extracted.droppedPages,
+    );
     final pages = extracted.pages;
     final outline = extracted.outline;
     final openError = extracted.error;
@@ -1464,7 +1577,7 @@ class IndexingRepository {
       'ב-${extracted.extractMs}ms${preExtracted != null ? ' (prefetch)' : ''}',
     );
     if (!_tantivyDataProvider.isIndexing.value) {
-      return extracted.droppedPages;
+      return (docs: 0, droppedPages: extracted.droppedPages);
     }
 
     // המנוע מכריע אם ל-PDF יש טקסט שמיש: addPdfBookBytes מנרמל, מסנן זבל
@@ -1474,6 +1587,7 @@ class IndexingRepository {
       added = await _addPdfBookToEngine(
         book,
         pages,
+        diagnostics: diagnostics,
         sourceHashes: sourceHashes,
         onActualIndexingStarted: onActualIndexingStarted,
       );
@@ -1481,11 +1595,15 @@ class IndexingRepository {
 
     if (added == 0 && _tantivyDataProvider.isIndexing.value) {
       // אין שכבת טקסט שמישה (PDF סרוק) או שהפתיחה נכשלה — sidecar OCR.
-      final sidecarPages = await _loadPdfSidecar(book, outline);
+      final sidecarPages = await diagnostics.measure(
+        IndexingStage.sourceLoading,
+        () => _loadPdfSidecar(book, outline),
+      );
       if (sidecarPages.isNotEmpty) {
         added = await _addPdfBookToEngine(
           book,
           sidecarPages,
+          diagnostics: diagnostics,
           sourceHashes: sourceHashes,
           onActualIndexingStarted: onActualIndexingStarted,
         );
@@ -1512,10 +1630,11 @@ class IndexingRepository {
     if (added == 0) {
       await _writeEmptyBookMarker(
         book,
+        diagnostics: diagnostics,
         sourceHashes: sourceHashes,
       );
     }
-    return extracted.droppedPages;
+    return (docs: added == 0 ? 1 : added, droppedPages: extracted.droppedPages);
   }
 
   void _recordPartialPdfFailure(
@@ -1539,27 +1658,35 @@ class IndexingRepository {
   Future<int> _addPdfBookToEngine(
     PdfBook book,
     List<({String reference, String text, int pageIndex})> pages, {
+    required IndexingRunDiagnosticsCollector diagnostics,
     required BookSourceHashes sourceHashes,
     void Function()? onActualIndexingStarted,
   }) async {
     onActualIndexingStarted?.call();
     // FRB מקודד ומפענח את הארגומנטים על ה-UI thread; רשימת עמודים גדולה הקפיאה
     // אותו (#3443). חוצץ בתים שנארז ב-isolate עובר כהעתקה אחת.
-    final packed = await _packPdfPagesOffFrame(pages);
+    final packed = await diagnostics.measure(
+      IndexingStage.sourceLoading,
+      () => _packPdfPagesOffFrame(pages),
+    );
     if (!_tantivyDataProvider.isIndexing.value) {
       return 0;
     }
     final engine = await _tantivyDataProvider.engine;
     final engineStopwatch = Stopwatch()..start();
-    final added = await engine.addPdfBookBytes(
-      title: book.title,
-      topics: _bookTopics(book),
-      filePath: BookIdentity.indexedFilePath(book),
-      extraFacets: _bookExtraFacets(book),
-      bytes: packed.bytes,
-      ends: packed.ends,
-      pageIndexes: packed.pageIndexes,
+    final added = await diagnostics.measure(
+      IndexingStage.engine,
+      () => engine.addPdfBookBytes(
+        title: book.title,
+        topics: _bookTopics(book),
+        filePath: BookIdentity.indexedFilePath(book),
+        extraFacets: _bookExtraFacets(book),
+        bytes: packed.bytes,
+        ends: packed.ends,
+        pageIndexes: packed.pageIndexes,
+      ),
     );
+    diagnostics.increment(IndexingCounter.documents, added);
     engineStopwatch.stop();
     debugPrint(
       '📄 "${book.title}": ${pages.length} עמודים → $added מסמכים | '
@@ -1602,6 +1729,7 @@ class IndexingRepository {
   /// הפעלה. בלי זה, מצב האינדוקס (שנקרא מהאינדקס) לעולם לא היה שלם.
   Future<void> _writeEmptyBookMarker(
     Book book, {
+    IndexingRunDiagnosticsCollector? diagnostics,
     required BookSourceHashes sourceHashes,
   }) async {
     if (!_tantivyDataProvider.isIndexing.value) {
@@ -1610,26 +1738,30 @@ class IndexingRepository {
     final index = await _tantivyDataProvider.engine;
     // add (ולא upsert): כל מסלולי הכתיבה מדלגים על ספר שכבר מאונדקס
     // (isBookIndexed), כך שהספר כאן תמיד חדש ואין מה למחוק.
-    await index.addDocumentsBatch(
-      docs: [
-        DocumentInput(
-          ordinal: 0,
-          title: book.title,
-          reference: '',
-          topics: _bookTopics(book),
-          text: '',
-          segment: BigInt.zero,
-          isPdf: book is PdfBook,
-          filePath: BookIdentity.indexedFilePath(book),
-          extraFacets: _bookExtraFacets(book),
-          sourceHash: _dbSourceHash(book, sourceHashes),
-          // טביעת הטקסט הריק: כך ספר שנשאר ריק נמצא תואם בבדיקה הבאה.
-          textHash: book is PdfBook
-              ? null
-              : await contentFingerprint(text: const []),
-        ),
-      ],
-    );
+    final stopwatch = Stopwatch()..start();
+    try {
+      await index.addDocumentsBatch(
+        docs: [
+          DocumentInput(
+            ordinal: 0,
+            title: book.title,
+            reference: '',
+            topics: _bookTopics(book),
+            text: '',
+            segment: BigInt.zero,
+            isPdf: book is PdfBook,
+            filePath: BookIdentity.indexedFilePath(book),
+            extraFacets: _bookExtraFacets(book),
+            sourceHash: _dbSourceHash(book, sourceHashes),
+            // טביעת הטקסט הריק: כך ספר שנשאר ריק נמצא תואם בבדיקה הבאה.
+            textHash: await contentFingerprint(text: const []),
+          ),
+        ],
+      );
+      diagnostics?.increment(IndexingCounter.documents);
+    } finally {
+      diagnostics?.addTime(IndexingStage.engine, stopwatch.elapsed);
+    }
   }
 
   /// כשל קבוע מקבל סמן ריק באינדקס, אחרת הספר "חסר" לנצח ומפעיל ריצת
@@ -1639,6 +1771,7 @@ class IndexingRepository {
     IndexingFailure failure,
     BookSourceHashes sourceHashes,
     List<IndexingFailure> failures, {
+    IndexingRunDiagnosticsCollector? diagnostics,
     Set<String> replaceKeys = const {},
   }) async {
     if (failure.isRetryable) return false;
@@ -1648,6 +1781,7 @@ class IndexingRepository {
       await _dropReplacedDocs(replaceKeys, [book]);
       await _writeEmptyBookMarker(
         book,
+        diagnostics: diagnostics,
         sourceHashes: sourceHashes,
       );
     } catch (error, stackTrace) {
@@ -1734,13 +1868,16 @@ class IndexingRepository {
   /// נשמרת בתוצאה (הקורא מכריע בין sidecar להפצתה), ומשך החילוץ נמדד כאן —
   /// כך גם חילוץ שרץ מראש (prefetch) מדווח את זמנו האמיתי.
   @visibleForTesting
-  Future<PdfExtraction> extractPdfPagesGuarded(PdfBook book) async {
+  Future<PdfExtraction> extractPdfPagesGuarded(
+    PdfBook book, {
+    void Function(PdfIndexingProgress? progress)? onProgress,
+  }) async {
     final stopwatch = Stopwatch()..start();
     try {
       await _beginBook(book);
       // pdfium של האינדוקס ממתין בתור ה-worker לכל עבודה אחרת (הקורא קודם).
       final extracted = await Pdfrx.runAsBackgroundWork(
-        () => _extractPdfPages(book),
+        () => _extractPdfPages(book, onProgress: onProgress),
       );
       return (
         pages: extracted.pages,
@@ -1759,6 +1896,8 @@ class IndexingRepository {
         extractMs: stopwatch.elapsedMilliseconds,
         droppedPages: 0,
       );
+    } finally {
+      onProgress?.call(null);
     }
   }
 
@@ -1771,21 +1910,45 @@ class IndexingRepository {
       int droppedPages,
     })
   >
-  _extractPdfPages(PdfBook book) async {
+  _extractPdfPages(
+    PdfBook book, {
+    void Function(PdfIndexingProgress? progress)? onProgress,
+  }) async {
     const empty = (
       pages: <({String reference, String text, int pageIndex})>[],
       outline: <PdfOutlineNode>[],
       droppedPages: 0,
     );
+    final generation = _cancellationGeneration;
+    bool isCancelled() =>
+        !_tantivyDataProvider.isIndexing.value ||
+        generation != _cancellationGeneration;
     final file = File(book.path);
-    if (!await file.exists()) return empty;
+    if (!await file.exists() || isCancelled()) return empty;
 
     // הקורא קודם — טאב שממתין לעמוד היעד לא יחכה בתור מאחורי האינדוקס.
     await PdfViewerActivity.instance.waitUntilIdle();
-    final document = await PdfFontFallback.openFile(
-      book.path,
-    ).timeout(const Duration(seconds: 60));
+    final document = await openIndexingPdf(
+      open: () => PdfFontFallback.openFile(book.path),
+      isCancelled: isCancelled,
+    );
+    if (document == null) return empty;
+    final textTokens = <PdfPageRenderCancellationToken>{};
+    final indexing = _tantivyDataProvider.isIndexing;
+    void cancelTextJobs() {
+      for (final token in textTokens) {
+        token.cancel();
+      }
+    }
+
+    void onIndexingChanged() {
+      if (isCancelled()) cancelTextJobs();
+    }
+
+    indexing.addListener(onIndexingChanged);
+    var extractionFailed = false;
     try {
+      if (isCancelled()) return empty;
       final outline = await document.loadOutline().timeout(
         const Duration(seconds: 15),
         onTimeout: () => <PdfOutlineNode>[],
@@ -1793,20 +1956,25 @@ class IndexingRepository {
 
       final extracted = await extractPageTextsWithRetry(
         pageCount: document.pages.length,
+        onProgress: onProgress,
         loadPageText: (i) async {
-          final text = await document.pages[i].loadText().timeout(
-            const Duration(seconds: 5),
-            onTimeout: () => null,
-          );
-          return text?.fullText;
+          if (isCancelled()) return null;
+          final page = document.pages[i];
+          final token = page.createCancellationToken();
+          textTokens.add(token);
+          try {
+            return (await page.loadTextCancellable(token))?.fullText;
+          } finally {
+            textTokens.remove(token);
+          }
         },
         beforeEachPage: () async {
-          if (!_tantivyDataProvider.isIndexing.value) return false;
+          if (isCancelled()) return false;
           await PdfViewerActivity.instance.waitUntilIdle();
-          return true;
+          return !isCancelled();
         },
       );
-      if (extracted == null) return empty;
+      if (extracted == null || isCancelled()) return empty;
 
       final references = PdfPageReferenceLookup(outline, book.title);
       final pages = <({String reference, String text, int pageIndex})>[];
@@ -1831,48 +1999,140 @@ class IndexingRepository {
         outline: outline,
         droppedPages: extracted.droppedPages,
       );
+    } catch (_) {
+      extractionFailed = true;
+      rethrow;
     } finally {
-      // בלי סגירה מפורשת המסמך נשאר פתוח ב-pdfium עד סוף התהליך: אין
-      // Finalizer על העטיפה, ו-FPDF_CloseDocument נקרא רק מ-dispose.
-      await document.dispose();
+      indexing.removeListener(onIndexingChanged);
+      try {
+        cancelTextJobs();
+      } finally {
+        try {
+          await closeIndexingPdf(document);
+        } catch (error) {
+          if (!extractionFailed) rethrow;
+          debugPrint('⚠️ סגירת PDF אחרי כשל חילוץ נכשלה: $error');
+        }
+      }
     }
   }
 
-  /// טקסט העמודים לפי אינדקס, בסדר עולה. עמוד שחרג מה-timeout (null) מנוסה
-  /// שוב פעם אחת בסוף הספר, כשה-worker של pdfium כבר פנוי.
-  ///
-  /// סדרתי בכוונה: כל קריאות pdfium מסורלות דרך worker יחיד, ותקיעה של עמוד
-  /// אחד מפילה את הטיימרים של העמודים שממתינים אחריו בתור — הניסיון החוזר
-  /// מחזיר אותם. מחזיר null כשה-[beforeEachPage] ביטל את האינדוקס.
+  /// טקסט העמודים לפי אינדקס. אחרי timeout ממתינים שוב לאותה עבודה בסוף
+  /// הספר; null שהתקבל מהעבודה עצמה מאפשר ניסיון חילוץ חדש.
   @visibleForTesting
   static Future<({Map<int, String> texts, int droppedPages})?>
   extractPageTextsWithRetry({
     required int pageCount,
     required Future<String?> Function(int pageIndex) loadPageText,
     required Future<bool> Function() beforeEachPage,
+    Duration pageTimeout = const Duration(seconds: 5),
+    int maxPendingPages = 4,
+    Duration Function()? progressElapsed,
+    void Function(PdfIndexingProgress? progress)? onProgress,
   }) async {
-    final texts = SplayTreeMap<int, String>();
-    final timedOut = <int>[];
-    for (int i = 0; i < pageCount; i++) {
-      if (!await beforeEachPage()) return null;
-      final text = await loadPageText(i);
-      if (text == null) {
-        timedOut.add(i);
-      } else {
-        texts[i] = text;
+    if (maxPendingPages < 1) {
+      throw ArgumentError.value(maxPendingPages, 'maxPendingPages');
+    }
+    final progressClock = onProgress == null || progressElapsed != null
+        ? null
+        : (Stopwatch()..start());
+    const progressIntervalMicros = 250 * Duration.microsecondsPerMillisecond;
+    var lastReportMicros = 0;
+    var phase = PdfIndexingPhase.extraction;
+    var phaseTotal = pageCount;
+    void report(int processed, {bool force = false}) {
+      if (onProgress == null) return;
+      final elapsedMicros =
+          progressElapsed?.call().inMicroseconds ??
+          progressClock!.elapsedMicroseconds;
+      if (force || elapsedMicros - lastReportMicros >= progressIntervalMicros) {
+        onProgress(
+          PdfIndexingProgress(
+            processed: processed,
+            total: phaseTotal,
+            phase: phase,
+          ),
+        );
+        lastReportMicros = elapsedMicros;
       }
     }
 
-    var droppedPages = 0;
-    for (final i in timedOut) {
-      if (!await beforeEachPage()) return null;
-      final text = await loadPageText(i);
+    report(0, force: true);
+    final pending = <int, Future<String?>>{};
+    // Future<String> דוחה null ב-timeout גם כשהמשתנה הוא Future<String?>.
+    final deadline = Object();
+    Future<String?> load(int index) async {
+      final future = pending[index] ??= loadPageText(index);
+      try {
+        final text = await future.timeout(
+          pageTimeout,
+          onTimeout: () => throw deadline,
+        );
+        pending.remove(index);
+        return text;
+      } catch (error) {
+        if (identical(error, deadline)) return null;
+        rethrow;
+      }
+    }
+
+    final texts = SplayTreeMap<int, String>();
+    Future<bool> beforeLoad(int index) async {
+      if (!await beforeEachPage()) return false;
+      if (pending.containsKey(index) || pending.length < maxPendingPages) {
+        return true;
+      }
+      final oldest = pending.keys.first;
+      final text = await load(oldest);
+      if (!await beforeEachPage()) return false;
+      if (pending.containsKey(oldest)) {
+        throw PdfIndexingWorkerTimeout(
+          'PDF indexing: page queue stalled',
+          pageTimeout,
+        );
+      }
+      if (text != null) texts[oldest] = text;
+      return true;
+    }
+
+    final retryPages = <int>[];
+    for (int i = 0; i < pageCount; i++) {
+      if (!await beforeLoad(i)) return null;
+      final text = await load(i);
       if (text == null) {
-        droppedPages++;
+        retryPages.add(i);
       } else {
         texts[i] = text;
       }
+      if (i + 1 < pageCount) report(i + 1);
     }
+
+    report(pageCount, force: true);
+    retryPages.removeWhere(texts.containsKey);
+    if (retryPages.isNotEmpty) {
+      phase = PdfIndexingPhase.retry;
+      phaseTotal = retryPages.length;
+      report(0, force: true);
+    }
+    var retried = 0;
+    for (final i in retryPages) {
+      if (!texts.containsKey(i)) {
+        if (!await beforeLoad(i)) return null;
+        final reusingPending = pending.containsKey(i);
+        var text = await load(i);
+        if (reusingPending && text == null && !pending.containsKey(i)) {
+          if (!await beforeLoad(i)) return null;
+          text = await load(i);
+        }
+        if (text != null) texts[i] = text;
+      }
+      retried++;
+      if (retried < phaseTotal) report(retried);
+    }
+    if (retryPages.isNotEmpty) report(retried, force: true);
+    final droppedPages = retryPages
+        .where((index) => !texts.containsKey(index))
+        .length;
     return (texts: texts, droppedPages: droppedPages);
   }
 
@@ -1968,7 +2228,13 @@ class IndexingRepository {
   /// השורות (0-based, לפי `\n`) ש-[stripDataUrisForIndex] מסיר מהן data URI.
   /// המנוע שומר את הטקסט המנוקה שלהן באינדקס במקום לקרוא מהמסד את התמונה.
   @visibleForTesting
-  static Uint32List dataUriLineOrdinals(Uint8List bytes) {
+  static Uint32List dataUriLineOrdinals(Uint8List bytes) =>
+      Uint32List.fromList(_scanDataUriBytes(bytes));
+
+  static List<int> _scanDataUriBytes(
+    Uint8List bytes, {
+    void Function(int start, int end)? onSpan,
+  }) {
     final lines = <int>[];
     var line = 0;
     var i = 0;
@@ -1986,16 +2252,16 @@ class IndexingRepository {
         while (end < bytes.length && _isDataUriChar(bytes[end])) {
           end++;
         }
-        if (end - i - 5 >= _minDataUriPayload &&
-            (lines.isEmpty || lines.last != line)) {
-          lines.add(line);
+        if (end - i - 5 >= _minDataUriPayload) {
+          if (lines.isEmpty || lines.last != line) lines.add(line);
+          onSpan?.call(i, end);
         }
         i = end;
         continue;
       }
       i++;
     }
-    return Uint32List.fromList(lines);
+    return lines;
   }
 
   static bool _isDataUriChar(int c) =>
@@ -2010,9 +2276,7 @@ class IndexingRepository {
       c == 0x2E || // .
       c == 0x2D; // -
 
-  /// מעל הסף הזה (בייטים או תווים) עבודת ה-data URI מפסיקה לרוץ ברצף על
-  /// ה-thread שמצייר פריימים. נמדד על ספר מצויר (226MiB): סריקה + פענוח +
-  /// בנייה מחדש = 1.4 שניות. מתחת לסף הכול יחד הוא מילישניות בודדות.
+  /// מעל הסף הזה עבודת ה-data URI נפרסת למנות או עוברת ל-isolate.
   static const int _dataUriOffFrameThreshold = 1 << 20;
 
   /// מנת הסריקה. נמדד 0.72ms/MiB, ולכן 4MiB ≈ 4.4ms — בתוך תקציב פריים גם
@@ -2021,7 +2285,7 @@ class IndexingRepository {
 
   /// זהה ל-[bytesContainDataUriScheme] + [stripDataUrisForIndex], בלי לחסום
   /// פריים בספר גדול: הסריקה נפרסת למנות על ה-thread הקורא, ורק כשנמצא
-  /// `data:` הפענוח והבנייה מחדש עוברים ל-isolate. [bytes] נשמר רק כשהוא
+  /// `data:` הניקוי ופענוח הטקסט הנותר עוברים ל-isolate. [bytes] נשמר רק כשהוא
   /// נקי; אחרת [text] מחזיק את המקור המנוקה, ו-[dataUriLines] את
   /// [dataUriLineOrdinals] שלו (null כשאין).
   ///
@@ -2053,11 +2317,33 @@ class IndexingRepository {
   static ({String text, Uint32List? lines}) _stripDataUriBytes(
     Uint8List bytes,
   ) {
-    final lines = dataUriLineOrdinals(bytes);
-    return (
-      text: stripDataUrisForIndex(utf8.decode(bytes, allowMalformed: true)),
-      lines: lines.isEmpty ? null : lines,
+    const decoder = Utf8Decoder(allowMalformed: true);
+    final text = StringBuffer();
+    var copiedUpTo = 0;
+
+    void decodeRetained(int end) {
+      // המפענח מדלג על BOM בתחילת כל מקטע; רק BOM בתחילת המקור מושמט.
+      if (copiedUpTo != 0 &&
+          end - copiedUpTo >= 3 &&
+          bytes[copiedUpTo] == 0xef &&
+          bytes[copiedUpTo + 1] == 0xbb &&
+          bytes[copiedUpTo + 2] == 0xbf) {
+        text.writeCharCode(0xfeff);
+      }
+      text.write(decoder.convert(bytes, copiedUpTo, end));
+    }
+
+    final lines = _scanDataUriBytes(
+      bytes,
+      onSpan: (start, end) {
+        // פענוח נפרד בכל צד של ה-URI שומר על התנהגות ב-UTF-8 פגום.
+        decodeRetained(start);
+        copiedUpTo = end;
+      },
     );
+    if (lines.isEmpty) return (text: decoder.convert(bytes), lines: null);
+    decodeRetained(bytes.length);
+    return (text: text.toString(), lines: Uint32List.fromList(lines));
   }
 
   /// המנות חופפות ב-4 בייטים — בלי החפיפה `data:` שיושב על תפר בין מנות
@@ -2245,9 +2531,16 @@ class IndexingRepository {
   }
 
   /// commit לאינדקס ורישום הספרים שנחתמו בקנרית הקריסות.
-  Future<SearchEngine> _commitIndex() async {
+  Future<SearchEngine> _commitIndex([
+    IndexingRunDiagnosticsCollector? diagnostics,
+  ]) async {
     final index = await _tantivyDataProvider.engine;
-    await index.commit();
+    final stopwatch = Stopwatch()..start();
+    try {
+      await index.commit();
+    } finally {
+      diagnostics?.addTime(IndexingStage.commit, stopwatch.elapsed);
+    }
     IndexingCrashCanary.current?.committed(
       _tantivyDataProvider.indexedFilePaths,
     );
@@ -2267,17 +2560,8 @@ class IndexingRepository {
 
   /// חותם התוכן של המסד לספר שנקרא מהמסד (רשמי או מצורף); null לכל השאר.
   static BigInt? _dbSourceHash(Book book, BookSourceHashes hashes) {
-    final id = book.id;
-    if (book is! TextBook || id == null) return null;
-    if (book.filePath?.trim().isNotEmpty ?? false) return null;
-    final key = BookIdentity.indexedFilePath(book);
-    final fromDb = switch (book.source) {
-      OfficialBookSource() => key == BookIdentity.officialBookKey(id),
-      AttachedBookSource(:final slug) =>
-        key == BookIdentity.attachedBookKey(slug, id),
-      _ => false,
-    };
-    return fromDb ? hashes.forSource(book.source, id) : null;
+    final id = BookSourceHashes.sourceBookId(book);
+    return id == null ? null : hashes.forSource(book.source, id);
   }
 
   /// סדר הקטלוג והדורות של כל ספר בר-אינדוקס בעץ [library], לפי מפתח האינדקס.
@@ -2287,41 +2571,70 @@ class IndexingRepository {
     if (cached != null && identical(cached.library, library)) {
       return cached.entries;
     }
+    // הבנייה מוותרת על השליטה במהלכה; קורא מקביל מצטרף אליה במקום לבנות שוב.
+    final pending = _pendingOrder;
+    if (pending != null && identical(pending.library, library)) {
+      return pending.entries;
+    }
+    final entries = _buildBookOrder(library);
+    final building = _pendingOrder = (library: library, entries: entries);
+    try {
+      return await entries;
+    } finally {
+      if (identical(_pendingOrder, building)) _pendingOrder = null;
+    }
+  }
+
+  static Future<List<BookOrderEntry>> _buildBookOrder(Library library) async {
+    final generation = _orderGeneration;
     await Future.wait([
       GenerationCache.instance.warmUp(),
       ReferenceBooksCache.instance.warmUp(),
     ]);
-    final positions = SearchCatalogueOrderHelper.buildKeyOrderMap<String>(
-      library,
-      keyOf: (book) => BookIdentity.keyOf(book as Book),
-    );
-    final entries = <String, BookOrderEntry>{};
-    for (final book in SearchCatalogueOrderHelper.buildOrderedKeys<Book>(
+    final orderedBooks = SearchCatalogueOrderHelper.buildOrderedKeys<Book>(
       library,
       keyOf: (book) => book as Book,
-    )) {
+    );
+    final positions = <String, int>{};
+    final entries = <String, BookOrderEntry>{};
+    final slice = Stopwatch()..start();
+    for (var index = 0; index < orderedBooks.length; index++) {
+      // לולאה אחת על כל הספרייה תוקעת את ה-UI שניות (#5065).
+      if (slice.elapsedMilliseconds >= 8) {
+        await Future<void>.delayed(Duration.zero);
+        slice.reset();
+      }
+      final book = orderedBooks[index];
+      final identity = BookIdentity.keyOf(book);
+      final position = positions.putIfAbsent(identity, () => index);
       if (!isIndexableBook(book)) continue;
-      final key = BookIdentity.indexedFilePath(book);
+      final key = BookIdentity.indexedFilePath(book, catalogueKey: identity);
       entries[key] ??= BookOrderEntry(
         filePath: key,
-        catalogueOrder: _catalogueOrderOf(BookIdentity.keyOf(book), positions),
+        catalogueOrder: _catalogueOrderOf(identity, position),
         generationOrder: chronologicalOrderForBook(book),
       );
     }
+    final result = entries.values.toList();
+    if (generation != _orderGeneration) return result;
     _bookOrderRanks = {
       for (final entry in entries.values) entry.filePath: entry.catalogueOrder,
     };
-    final result = entries.values.toList();
     _lastOrder = (library: library, entries: result);
     return result;
   }
 
   // אותו עץ נבנה פעם אחת לטעינה: הדחיפה בטעינה וריצות האינדוקס שאחריה חולקות אותו.
   static ({Library library, List<BookOrderEntry> entries})? _lastOrder;
+  static ({Library library, Future<List<BookOrderEntry>> entries})?
+  _pendingOrder;
+  static int _orderGeneration = 0;
 
   /// נקרא בכל טעינת ספרייה בכל חלון; הסדר נבנה מחדש כשיידרש.
   static void invalidateBookOrder() {
+    _orderGeneration++;
     _lastOrder = null;
+    _pendingOrder = null;
     _bookOrderRanks = null;
   }
 
@@ -2330,8 +2643,7 @@ class IndexingRepository {
   static const _personalOrderBase = 1 << 23;
   static const _maxCatalogueOrder = 0xFFFFFFFF;
 
-  static int _catalogueOrderOf(String key, Map<String, int> positions) {
-    final position = positions[key]!;
+  static int _catalogueOrderOf(String key, int position) {
     if (!key.startsWith('uid:')) return position;
     final id = int.tryParse(key.substring(4));
     if (id == null || id < 0 || 'uid:$id' != key) return position;
@@ -2340,6 +2652,9 @@ class IndexingRepository {
   }
 
   static Map<String, int>? _bookOrderRanks;
+
+  Future<void> _bookOrderWrites = Future<void>.value();
+  ({SearchEngine engine, List<BookOrderEntry> entries})? _sentBookOrder;
 
   /// מיקום כל ספר במיפוי הסדר — כפי שהמנוע ממיין בסדר הקטלוג.
   static Future<Map<String, int>> bookOrderRanks() async {
@@ -2355,10 +2670,25 @@ class IndexingRepository {
 
   /// מעדכן במנוע את מיפוי הסדר; מיון התוצאות משתנה בלי אינדוקס מחדש.
   Future<void> syncBookOrder(Library library) async {
+    final generation = _orderGeneration;
     try {
       final entries = await buildBookOrder(library);
-      final engine = await _tantivyDataProvider.engine;
-      await engine.setBookOrder(entries: entries);
+      // כתיבה שכבר הועברה למנוע אינה ניתנת לביטול. סדר חדש נשלח אחריה.
+      final write = _bookOrderWrites.then((_) async {
+        if (generation != _orderGeneration) return;
+        final engine = await _tantivyDataProvider.engine;
+        if (generation != _orderGeneration) return;
+        final sent = _sentBookOrder;
+        if (sent != null &&
+            identical(sent.engine, engine) &&
+            identical(sent.entries, entries)) {
+          return;
+        }
+        await engine.setBookOrder(entries: entries);
+        _sentBookOrder = (engine: engine, entries: entries);
+      });
+      _bookOrderWrites = write.then<void>((_) {}, onError: (Object _) {});
+      await write;
     } catch (e) {
       debugPrint('⚠️ עדכון סדר הספרים במנוע נכשל: $e');
     }
@@ -2432,7 +2762,7 @@ class IndexingRepository {
     final text = source.text;
     final bytes =
         source.bytes ??
-        (text == null || text.isEmpty ? null : utf8.encode(text));
+        (text == null || text.isEmpty ? null : await _utf8EncodeOffFrame(text));
     if (bytes != null && bytes.isNotEmpty) {
       return contentFingerprint(text: bytes);
     }
@@ -2896,12 +3226,7 @@ class StampChangeDetector implements IndexChangeDetector {
     ]);
     final sourceHashes =
         await (_loadSourceHashes?.call(indexed) ??
-            IndexingRepository.loadSourceHashes(
-              attachedSlugs: [
-                for (final book in indexed)
-                  ?IndexingRepository._attachedSlug(book),
-              ],
-            ));
+            IndexingRepository.loadSourceHashes(indexed));
 
     final total = indexed.length;
     onProgress?.call(0, total);
@@ -2917,7 +3242,11 @@ class StampChangeDetector implements IndexChangeDetector {
         topics: _repository._bookTopics(book),
         extraFacets: _repository._bookExtraFacets(book),
       );
-      if (stamp.metadataHash == BigInt.zero || stamp.metadataHash != metadata) {
+      // חותם אפס מזהה PDF שאונדקס בשורות וצריך להיכתב מחדש בעמודים.
+      if (book is PdfBook && stamp.textHash == BigInt.zero) {
+        changed.add(book);
+      } else if (stamp.metadataHash == BigInt.zero ||
+          stamp.metadataHash != metadata) {
         changed.add(book);
         final sourceHash = IndexingRepository._dbSourceHash(book, sourceHashes);
         if (sourceHash == null ||

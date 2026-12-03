@@ -16,6 +16,7 @@ import 'package:otzaria/app_scope/process_duties.dart';
 import 'package:otzaria/core/windowing/app_window_keys.dart';
 import 'package:otzaria/core/windowing/app_window_scope.dart';
 import 'package:otzaria/core/startup_timeline.dart';
+import 'package:otzaria/core/window_persistence.dart';
 import 'package:otzaria/core/windowing/runner_window_channel.dart';
 import 'package:otzaria/core/windowing/window_opener.dart';
 import 'package:otzaria/widgets/misc/rtl_icon.dart';
@@ -131,9 +132,9 @@ import 'package:otzaria/plugins/bloc/plugin_system_state.dart';
 import 'package:otzaria/plugins/models/installed_plugin.dart';
 import 'package:otzaria/plugins/models/plugin_install_decision.dart';
 import 'package:otzaria/plugins/utils/plugin_icon_resolver.dart';
-import 'package:otzaria/plugins/bridge/plugin_bridge_adapter.dart'
-    show buildThemePayloadFromScheme;
-import 'package:otzaria/theme/app_theme_data.dart' show AppThemeData;
+import 'package:otzaria/plugins/utils/platform_brightness_listener.dart';
+import 'package:otzaria/plugins/utils/plugin_fullscreen_event_forwarder.dart';
+import 'package:otzaria/plugins/utils/plugin_theme_changed_payload.dart';
 import 'package:otzaria/core/sequential_dialog_queue.dart';
 import 'package:otzaria/app_scope/external_activation_service.dart';
 import 'package:otzaria/core/external_uri_router.dart';
@@ -156,10 +157,12 @@ import 'package:otzaria/utils/navigation/open_book.dart';
 import 'package:otzaria/utils/file/open_in_file_manager.dart';
 import 'package:kosher_dart/kosher_dart.dart' show Daf;
 import 'package:otzaria/theme/app_tokens.dart';
+import 'package:otzaria/widgets/layout/chrome_auto_hide.dart';
 import 'package:otzaria/tools/calendar/helpers/calendar_date_helpers.dart'
     show getDafYomi, formatAmud;
 import 'package:otzaria/tools/calendar/helpers/daf_yomi_navigation.dart'
     show openDafYomiBook;
+import 'package:otzaria/widgets/dialogs/dialog_teardown.dart';
 
 /// פריט מאוחד לסרגל הניווט הראשי — מייצג תוסף או כלי-מובנה שהוצמד לסרגל.
 ///
@@ -313,6 +316,9 @@ bool shouldResyncMainPage({
 
 final _mainWindowScreenKeys = Expando<GlobalKey<MainWindowScreenState>>();
 
+/// רוחב חלונית הכלים: ארבע קוביות בשורה; הריפוד בתוך פאנל הכלים.
+const double _kToolsLauncherWidth = 440;
+
 extension MainWindowScreenKeyX on AppWindowKeys {
   /// מפתח המסך הראשי של החלון. נוצר בגישה הראשונה וקבוע לחיי ה-[AppWindowKeys].
   GlobalKey<MainWindowScreenState> get mainWindowScreen =>
@@ -321,6 +327,12 @@ extension MainWindowScreenKeyX on AppWindowKeys {
 
 class MainWindowScreenState extends State<MainWindowScreen>
     with TickerProviderStateMixin {
+  /// הסתרת הסרגלים בגלילה בטלפון (סרגל הקורא והסרגל התחתון).
+  final _chromeAutoHide = ChromeAutoHideController();
+
+  /// המסך, הכרטיסיה והחלונית שבהם הסרגלים הוסתרו.
+  Object? _chromeAutoHideKey;
+
   /// מפתחות החלון — נשלפים פעם אחת, כדי שיהיו זמינים גם מ-callback-ים מאוחרים.
   late final AppWindowKeys _windowKeys = AppWindowKeys.of(context);
 
@@ -396,6 +408,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
   bool _revealStarted = false;
   bool _hasScheduledSplashReveal = false;
   Timer? _splashFailsafeTimer;
+  StreamSubscription<Object?>? _splashReadinessSubscription;
   bool _isShowingStartupManualReindexDialog = false;
   // בקשות רענון שממתינות להחלטת אינדוקס (עדכון ספרייה, otzaria://library/
   // reindex). המזהה נישא ב-RefreshLibrary ומדווח ב-completedRefreshRequestIds
@@ -414,9 +427,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
   bool _tourOverlayInsertScheduled = false;
   bool _tourOpenedOverflowMenu = false;
   late Screen _lastScreen;
-  Screen _screenBeforeSettings = Screen.library;
-  // עוקב אחר מצב ההגדרות הקודם לצורך dispatch ספציפי
-  SettingsState? _prevSettingsState;
+  late SettingsState _prevSettingsState;
   late IndexUpdateMode _indexUpdateMode;
   // עוקב אחר מצב הלוח הקודם לצורך dispatch ספציפי
   CalendarState? _prevCalendarState;
@@ -679,7 +690,8 @@ class MainWindowScreenState extends State<MainWindowScreen>
     StartupTimeline.instance.markOnce('mainScreenInit');
     _role = AppWindowScope.roleOf(context);
     _duties = ProcessDuties.of(context);
-    _indexUpdateMode = context.read<SettingsBloc>().state.indexUpdateMode;
+    _prevSettingsState = context.read<SettingsBloc>().state;
+    _indexUpdateMode = _prevSettingsState.indexUpdateMode;
     // מאזין לזרם סטטי בלבד: המאגר הסמנטי לא נוצר עד שמשתמשים בו.
     _semanticWorkStatusSub = SemanticSearchRepository.sharedAvailabilityChanges
         .listen((availability) {
@@ -876,31 +888,50 @@ class MainWindowScreenState extends State<MainWindowScreen>
         pendingPane.bloc.state is! TextBookLoaded &&
         pendingPane.bloc.state is! TextBookError;
 
-    if (!shouldWaitForBook) {
+    if (shouldWaitForBook) {
+      StartupTimeline.instance.mark('waitingForActiveBook');
+      _revealWhen(
+        pendingPane.bloc.stream,
+        (state) => state is TextBookLoaded || state is TextBookError,
+        'activeBookLoaded',
+      );
+      return;
+    }
+
+    final libraryBloc = context.read<LibraryBloc>();
+    if (_role.isPrimaryView &&
+        WindowPersistence.splashMode &&
+        navigationState.currentScreen == Screen.library &&
+        !navigationState.isLibraryEmpty &&
+        libraryBloc.state.isLoading) {
+      StartupTimeline.instance.mark('waitingForLibrary');
+      _revealWhen(
+        libraryBloc.stream,
+        (state) => !state.isLoading,
+        'libraryLoaded',
+      );
+    } else {
       StartupTimeline.instance.mark(
         'reveal:immediate:${pendingPane?.runtimeType ?? currentTab.runtimeType}',
       );
       _revealMainWindowOnce();
-      return;
     }
+  }
 
-    StartupTimeline.instance.mark('waitingForActiveBook');
-    final bloc = pendingPane.bloc;
-    late final StreamSubscription<TextBookState> sub;
-    var done = false;
+  /// חושף כשמצב ב-[states] עונה על [isReady], כשהזרם נסגר או בשגיאה.
+  void _revealWhen<S>(
+    Stream<S> states,
+    bool Function(S state) isReady,
+    String readyMark,
+  ) {
     void finish() {
-      if (done) return;
-      done = true;
-      sub.cancel();
-      StartupTimeline.instance.mark('activeBookLoaded');
+      StartupTimeline.instance.mark(readyMark);
       _revealMainWindowOnce();
     }
 
-    sub = bloc.stream.listen(
+    _splashReadinessSubscription = states.listen(
       (state) {
-        if (state is TextBookLoaded || state is TextBookError) {
-          finish();
-        }
+        if (isReady(state)) finish();
       },
       onDone: finish,
       onError: (_) => finish(),
@@ -914,6 +945,8 @@ class MainWindowScreenState extends State<MainWindowScreen>
     _revealStarted = true;
     _splashFailsafeTimer?.cancel();
     _splashFailsafeTimer = null;
+    _splashReadinessSubscription?.cancel();
+    _splashReadinessSubscription = null;
 
     if (!mounted) {
       _initialContentReady = true;
@@ -1411,8 +1444,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
       final result = await showTwoActionsDialog(
         context: context,
         title: 'נדרש איפוס אינדקס',
-        content:
-            'האינדקס הקיים אינו מעודכן ביחס לשינויים האחרונים בחיפוש. עד שתבצע איפוס ואינדוקס מחדש, ייתכן שחלק מיכולות החיפוש לא יעבדו כראוי.',
+        content: 'האינדקס הקיים אינו מעודכן ביחס לשינויים האחרונים בחיפוש. עד שתבצע איפוס ואינדוקס מחדש, ייתכן שחלק מיכולות החיפוש לא יעבדו כראוי.',
         cancelText: 'אחר כך',
         confirmText: 'אפס ועדכן',
       );
@@ -1452,7 +1484,10 @@ class MainWindowScreenState extends State<MainWindowScreen>
     await service.start();
   }
 
-  Future<bool> _handleExternalActivationUriString(String uriString) async {
+  Future<bool> _handleExternalActivationUriString(
+    String uriString, {
+    bool fromSourceWindow = false,
+  }) async {
     if (!mounted) {
       return false;
     }
@@ -1475,10 +1510,16 @@ class MainWindowScreenState extends State<MainWindowScreen>
         return false;
       }
 
-      if (externalActionRaisesWindow(
-        action,
-        canOpenWindows: RunnerWindowChannel.canOpenWindows,
-      )) {
+      // קישור פנימי לכרטיס כבר התקבל בחלון שבו נלחץ.
+      final isLocalCard =
+          fromSourceWindow &&
+          action is OpenSettingsTabAction &&
+          action.cardId != null;
+      if (!isLocalCard &&
+          externalActionRaisesWindow(
+            action,
+            canOpenWindows: RunnerWindowChannel.canOpenWindows,
+          )) {
         await _bringWindowToFront();
       }
       if (!mounted) return false;
@@ -1495,7 +1536,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
   /// ניתן לקרוא לפונקציה זו דרך [MainWindowScreenKeyX.mainWindowScreen]. מחזיר `true` אם הקישור
   /// טופל בהצלחה — שדה החיפוש בספרייה משתמש בערך הזה כדי להחליט אם לנקות.
   Future<bool> handleInternalDeepLink(String uriString) =>
-      _handleExternalActivationUriString(uriString);
+      _handleExternalActivationUriString(uriString, fromSourceWindow: true);
 
   Future<void> _bringWindowToFront() async {
     if (kIsWeb) return;
@@ -1534,7 +1575,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
         );
         return;
       }
-      final handled = await showDialog<bool>(
+      final handled = await showDialogUntilTornDown<bool>(
         context: context,
         builder: (_) => BlocProvider.value(
           value: bloc,
@@ -1543,6 +1584,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
             tempDirPath: state.tempDirPath,
             previousVersion: state.previousVersion,
             previousGrantedPermissions: state.previousGrantedPermissions,
+            requireNewInstallation: state.requireNewInstallation,
             reportContext: state.reportContext,
             isOfflineMode: isOfflineMode,
           ),
@@ -1559,7 +1601,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
         );
       }
     } else if (state is PluginSystemDevInstallRequiresPermissions) {
-      final handled = await showDialog<bool>(
+      final handled = await showDialogUntilTornDown<bool>(
         context: context,
         builder: (_) => PluginInstallScreen(
           manifest: state.manifest,
@@ -1749,10 +1791,16 @@ class MainWindowScreenState extends State<MainWindowScreen>
         );
         return true;
       case OpenHistoryAction():
-        showDialog(context: context, builder: (_) => const HistoryDialog());
+        showDialogUntilTornDown(
+          context: context,
+          builder: (_) => const HistoryDialog(),
+        );
         return true;
       case OpenBookmarksAction():
-        showDialog(context: context, builder: (_) => const BookmarksDialog());
+        showDialogUntilTornDown(
+          context: context,
+          builder: (_) => const BookmarksDialog(),
+        );
         return true;
       case ShowInfoAction():
         return await _showInfoReport(action);
@@ -1765,15 +1813,13 @@ class MainWindowScreenState extends State<MainWindowScreen>
       case OpenDonationAction():
         _showDonation();
         return true;
-      case OpenSettingsTabAction(:final tab):
+      case OpenSettingsTabAction(:final tab, :final cardId):
         context.read<NavigationBloc>().add(
           const NavigateToScreen(Screen.settings),
         );
         if (tab != null) {
-          // ה-controller נוצר ב-initState ומועבר ל-MySettingsScreen דרך ה-build.
-          // קריאה ישירה לאחר ה-NavigateToScreen מספיקה כי ה-controller מאזין
-          // ל-ChangeNotifier — והמסך מגיב בקריאה הבאה ל-build.
-          _settingsScreenController.openTab(tab);
+          // הבקר שייך לחלון המקור ושומר את היעד גם לפני שמסך ההגדרות נבנה.
+          _settingsScreenController.openTab(tab, cardId: cardId);
         }
         return true;
     }
@@ -1926,6 +1972,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
 
   @override
   void dispose() {
+    _chromeAutoHide.dispose();
     _startupWorkGate.markStartupIndexingSettled();
     _startupRefreshWait.cancel();
     _indexingDeferral.clear();
@@ -1946,6 +1993,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
       appWindowListener?.onWindowResizeOccurred = null;
     }
     _splashFailsafeTimer?.cancel();
+    _splashReadinessSubscription?.cancel();
     _pluginInstallDialogQueue.clear();
     _externalActivationService
       ?..detachWindow(_handleExternalActivationUriString)
@@ -2012,6 +2060,20 @@ class MainWindowScreenState extends State<MainWindowScreen>
   }
 
   DateTime? _lastBackPressAt;
+
+  /// מעבר למסך או לכרטיסיה אחרים מציג את הסרגלים שהוסתרו בגלילה.
+  void _showChromeOnNewPage(
+    Screen screen,
+    (OpenedTab?, OpenedTab?) tabAndPane,
+  ) {
+    final key = (screen, tabAndPane);
+    if (key == _chromeAutoHideKey) return;
+    _chromeAutoHideKey = key;
+    if (_chromeAutoHide.visible) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _chromeAutoHide.show();
+    });
+  }
 
   /// מקש Back באנדרואיד: סוגר פאנל פתוח, חוזר לספרייה, ורק לחיצה
   /// כפולה בספרייה יוצאת מהאפליקציה.
@@ -2197,8 +2259,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
     isOpen: _isToolsLauncherOpen,
     onClose: _closeToolsLauncher,
     alignment: AlignmentDirectional.centerStart,
-    // רחב מספיק לארבע קוביות; הריפוד נמצא בתוך פאנל הכלים.
-    width: 440,
+    width: _kToolsLauncherWidth,
     contentPadding: EdgeInsets.zero,
     deferChildBuildOnOpen: true,
     child: ToolsLauncherPanel(
@@ -2331,9 +2392,6 @@ class MainWindowScreenState extends State<MainWindowScreen>
       if (state.currentScreen != Screen.reading) {
         context.read<FocusRepository>().cancelPendingTabContentFocus();
         PluginRuntimeDispatcher.instance.cancelPendingKeyboardFocus();
-      }
-      if (state.currentScreen == Screen.settings) {
-        _screenBeforeSettings = _lastScreen;
       }
       _lastScreen = state.currentScreen;
     }
@@ -3063,7 +3121,11 @@ class MainWindowScreenState extends State<MainWindowScreen>
   /// theme.changed לתוספים. ה-MaterialApp מתעדכן רק ב-frame הבא, כך
   /// ש-Theme.of(context) עדיין מחזיר את הצבעים הישנים. לכן ה-payload נבנה
   /// דטרמיניסטית מתוך [settings] (שכבר עדכני) ולא מ-Theme.
-  void _dispatchThemeChanged(SettingsState settings, AppDensity density) {
+  void _dispatchThemeChanged(
+    SettingsState settings,
+    AppDensity density, {
+    int? viewId,
+  }) {
     _pluginThemeDensity = density;
     final brightness = settings.followSystemTheme
         ? WidgetsBinding.instance.platformDispatcher.platformBrightness
@@ -3072,11 +3134,12 @@ class MainWindowScreenState extends State<MainWindowScreen>
     final seed = isDark ? settings.darkSeedColor : settings.seedColor;
     PluginRuntimeDispatcher.instance.dispatchEvent(
       'theme.changed',
-      buildThemePayloadFromScheme(
-        AppThemeData.createColorScheme(seed, brightness),
-        isDark: isDark,
+      buildThemeChangedPayload(
+        seed: seed,
+        brightness: brightness,
         density: density,
       ),
+      viewId: viewId,
     );
   }
 
@@ -3086,6 +3149,18 @@ class MainWindowScreenState extends State<MainWindowScreen>
   void _onEffectiveDensityChanged(AppDensity density) {
     if (density == _pluginThemeDensity) return;
     _dispatchThemeChanged(context.read<SettingsBloc>().state, density);
+  }
+
+  /// המערכת החליפה בהיר/כהה. רק ב"עקוב אחר המערכת" ה-MaterialApp מתחלף בלי
+  /// שההגדרות השתנו, ולכן theme.changed לא נשלח מ-[BlocListener] של ההגדרות.
+  void _onPlatformBrightnessChanged(Brightness _, int viewId) {
+    final settings = context.read<SettingsBloc>().state;
+    if (!settings.followSystemTheme) return;
+    _dispatchThemeChanged(
+      settings,
+      _pluginThemeDensity ?? AppDensity.of(context),
+      viewId: viewId,
+    );
   }
 
   @override
@@ -3099,8 +3174,19 @@ class MainWindowScreenState extends State<MainWindowScreen>
         listeners: [
           BlocListener<NavigationBloc, NavigationState>(
             listenWhen: (previous, current) =>
-                previous.currentScreen != current.currentScreen,
+                previous.currentScreen != current.currentScreen ||
+                (!previous.isLibraryEmpty && current.isLibraryEmpty),
             listener: (context, state) {
+              if (_lastScreen == Screen.library &&
+                  _splashReadinessSubscription != null &&
+                  (state.currentScreen != Screen.library ||
+                      state.isLibraryEmpty)) {
+                _splashReadinessSubscription?.cancel();
+                _splashReadinessSubscription = null;
+                _hasScheduledSplashReveal = false;
+                _scheduleSplashReveal();
+              }
+              if (state.currentScreen == _lastScreen) return;
               PluginRuntimeDispatcher.instance.dispatchEvent(
                 'navigation.changed',
                 {'screen': state.currentScreen.name},
@@ -3199,6 +3285,9 @@ class MainWindowScreenState extends State<MainWindowScreen>
                       DropOrphanedIndexEntries(library),
                     );
                     if (state.error == null) {
+                      context.read<TabsBloc>().add(
+                        const RefreshCatalogTitles(),
+                      );
                       unawaited(
                         PersonalNotesUserBookKeys()
                             .assignPending(library)
@@ -3322,7 +3411,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
             listener: (context, state) {
               final cubit = context.read<WorkStatusCubit>();
               if (state is IndexingInProgress &&
-                  (state.isCreatingIndex || state.isScanning)) {
+                  shouldShowIndexingWorkStatus(state)) {
                 final indexingBloc = context.read<IndexingBloc>();
                 cubit.upsert(
                   indexingWorkStatusItem(
@@ -3412,7 +3501,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
                   previous.settingsLanguageCode != current.settingsLanguageCode;
             },
             listener: (context, current) {
-              final previous = _prevSettingsState ?? SettingsState.initial();
+              final previous = _prevSettingsState;
               _prevSettingsState = current;
 
               // --- settings.changed: one event per changed key (allowlist only) ---
@@ -3797,9 +3886,6 @@ class MainWindowScreenState extends State<MainWindowScreen>
               child: MySettingsScreen(
                 key: _settingsScreenKey,
                 controller: _settingsScreenController,
-                onDesktopBack: () => this.context.read<NavigationBloc>().add(
-                  NavigateToScreen(_screenBeforeSettings),
-                ),
               ),
             );
 
@@ -3842,6 +3928,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
               child: KeyboardShortcuts(
                 onFindRefRequested: () => _handleFindRefOpen(context),
                 onNewSearchRequested: () => _handleSearchTabOpen(context),
+                settingsController: _settingsScreenController,
                 child: MyUpdatWidget(
                   child: PopScope(
                     canPop: !Platform.isAndroid,
@@ -3938,58 +4025,83 @@ class MainWindowScreenState extends State<MainWindowScreen>
                                     // מידה 0 ולא הוצאה מהעץ — החלפת Row/Column
                                     // הורסת את ה-PageView וכל מסך (כולל WebView
                                     // של תוסף פתוח) נבנה מאפס בכל שינוי כיוון.
-                                    return ChromeDirectionality(
-                                      child: Column(
-                                        children: [
-                                          Expanded(
-                                            child: Row(
-                                              children: [
-                                                SizedBox(
-                                                  width: showRail
-                                                      ? railWidth
-                                                      : 0,
-                                                  child: !showRail
-                                                      ? null
-                                                      : Column(
-                                                          children: [
-                                                            Expanded(
-                                                              child: _buildNavRail(
-                                                                context,
-                                                                state,
-                                                                compact:
-                                                                    isCompactRail,
-                                                              ),
-                                                            ),
-                                                          ],
-                                                        ),
-                                                ),
-                                                SizedBox(
-                                                  width: showRail ? 1 : 0,
-                                                  child: !showRail
-                                                      ? null
-                                                      // "לבן": קו האזורים (#2850).
-                                                      : VerticalDivider(
-                                                          thickness: 1,
-                                                          width: 1,
-                                                          color:
-                                                              AppSurfaces.regionBorder(
-                                                                context,
-                                                              ),
-                                                        ),
-                                                ),
-                                                Expanded(
-                                                  child: RepaintBoundary(
-                                                    child: pageView,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
+                                    _showChromeOnNewPage(
+                                      state.currentScreen,
+                                      context.select(
+                                        (TabsBloc bloc) => (
+                                          bloc.state.currentTab,
+                                          bloc.state.activePane,
+                                        ),
+                                      ),
+                                    );
+                                    return ChromeAutoHideScope(
+                                      controller: _chromeAutoHide,
+                                      // טלפון בלבד: יש סרגל תחתון. לא עם קורא
+                                      // מסך, שבו הסרגל המוסתר היה נעלם ממנו.
+                                      enabled:
+                                          !isLandscape &&
+                                          !isImmersive &&
+                                          !MediaQuery.accessibleNavigationOf(
+                                            context,
                                           ),
-                                          // ילד עוקב ל-pageView — הוספה/הסרה שלו
-                                          // אינה מזיזה את הסלוטים שלפניו.
-                                          if (!isLandscape && !isImmersive)
-                                            _buildBottomNavBar(state),
-                                        ],
+                                      child: ChromeDirectionality(
+                                        child: Column(
+                                          children: [
+                                            Expanded(
+                                              child: Row(
+                                                children: [
+                                                  SizedBox(
+                                                    width: showRail
+                                                        ? railWidth
+                                                        : 0,
+                                                    child: !showRail
+                                                        ? null
+                                                        : Column(
+                                                            children: [
+                                                              Expanded(
+                                                                child: _buildNavRail(
+                                                                  context,
+                                                                  state,
+                                                                  compact:
+                                                                      isCompactRail,
+                                                                ),
+                                                              ),
+                                                            ],
+                                                          ),
+                                                  ),
+                                                  SizedBox(
+                                                    width: showRail ? 1 : 0,
+                                                    child: !showRail
+                                                        ? null
+                                                        // "לבן": קו האזורים (#2850).
+                                                        : VerticalDivider(
+                                                            thickness: 1,
+                                                            width: 1,
+                                                            color:
+                                                                AppSurfaces.regionBorder(
+                                                                  context,
+                                                                ),
+                                                          ),
+                                                  ),
+                                                  Expanded(
+                                                    child: RepaintBoundary(
+                                                      child: pageView,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            // ילד עוקב ל-pageView — הוספה/הסרה שלו
+                                            // אינה מזיזה את הסלוטים שלפניו.
+                                            if (!isLandscape && !isImmersive)
+                                              ChromeAutoHide(
+                                                keepBottomInset: true,
+                                                child: _buildBottomNavBar(
+                                                  state,
+                                                ),
+                                              ),
+                                          ],
+                                        ),
                                       ),
                                     );
                                   },
@@ -4015,7 +4127,6 @@ class MainWindowScreenState extends State<MainWindowScreen>
                             onClose: _toggleReadingSettingsPanel,
                             deferChildBuildOnOpen: true,
                             preserveChildStateOnClose: true,
-                            width: 400,
                             title: context.settingsText('הגדרות תצוגת הספרים'),
                             child: const Expanded(
                               child: ReadingSettingsPanel(),
@@ -4046,7 +4157,13 @@ class MainWindowScreenState extends State<MainWindowScreen>
             // בהגדרות.
             child: AppDensityListener(
               onChanged: _onEffectiveDensityChanged,
-              child: content,
+              child: PlatformBrightnessListener(
+                onChanged: _onPlatformBrightnessChanged,
+                child: PluginFullscreenEventForwarder(
+                  dispatch: PluginRuntimeDispatcher.instance.dispatchEvent,
+                  child: content,
+                ),
+              ),
             ),
           ),
         ),
@@ -4121,7 +4238,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
     final focusRepository = FocusRepository.of(context);
     setState(() => _isSearchOpen = true);
 
-    showDialog(
+    showDialogUntilTornDown(
       context: context,
       builder: (context) => SearchDialog(existingTab: existingTab),
     ).then((_) {
@@ -4156,9 +4273,8 @@ class MainWindowScreenState extends State<MainWindowScreen>
     final focusRepository = FocusRepository.of(context);
     setState(() => _isFindRefOpen = true);
 
-    showDialog(
+    showDialogUntilTornDown(
       context: context,
-      useRootNavigator: true,
       barrierColor: transparentBarrier ? Colors.transparent : null,
       builder: (context) => FindRefDialog(),
     ).then((_) {

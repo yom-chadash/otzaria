@@ -1,10 +1,16 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:otzaria/core/app_paths.dart';
 import 'package:otzaria/data/data_providers/file_system_data_provider.dart';
 import 'package:otzaria/data/repository/text_book_repository.dart';
 import 'package:otzaria/history/bloc/history_bloc.dart';
 import 'package:otzaria/history/bloc/history_state.dart';
+import 'package:otzaria/models/book_source.dart';
 import 'package:otzaria/models/books.dart';
+import 'package:otzaria/utils/text/text_highlight_range.dart';
 import 'package:otzaria/models/links.dart';
 import 'package:otzaria/navigation/bloc/navigation_bloc.dart';
 import 'package:otzaria/pdf_book/bloc/pdf_book_bloc.dart';
@@ -20,8 +26,10 @@ import 'package:otzaria/tabs/models/text_tab.dart';
 import 'package:otzaria/text_book/bloc/text_book_bloc.dart';
 import 'package:otzaria/text_book/bloc/text_book_event.dart';
 import 'package:otzaria/text_book/bloc/text_book_state.dart';
+import 'package:otzaria/text_book/models/book_notes.dart';
 import 'package:otzaria/text_book/utils/reading_position.dart';
 import 'package:otzaria/utils/navigation/book_open_coordinator.dart';
+import 'package:otzaria/workspaces/bloc/workspace_event.dart';
 import 'package:pdfrx/pdfrx.dart';
 
 import '../../helpers/memory_settings_cache.dart';
@@ -63,6 +71,12 @@ void main() {
           spacingValues: const {'0-1': '2'},
           commentators: ['רש"י'],
           highlightText: 'מקור',
+          highlightRange: const TextHighlightRange(
+            startLine: 1,
+            endLine: 3,
+            startOffset: 2,
+            endOffset: 4,
+          ),
           permanentHighlightLine: 1,
           initialSearchResultLines: loaded ? {99} : results,
           pinpointHighlight: 'מקור',
@@ -93,6 +107,15 @@ void main() {
           });
           expect(copy.spacingValues, {'0-1': '2'});
           expect(copy.highlightText, loaded ? 'מעודכן' : 'מקור');
+          expect(
+            copy.highlightRange,
+            TextHighlightRange(
+              startLine: loaded ? 7 : 1,
+              endLine: loaded ? 9 : 3,
+              startOffset: 2,
+              endOffset: 4,
+            ),
+          );
           expect(copy.permanentHighlightLine, loaded ? 7 : 1);
           expect(copy.initialSearchResultLines, results);
           expect(copy.pinpointHighlight, loaded ? 'מעודכן' : 'מקור');
@@ -112,6 +135,213 @@ void main() {
       });
     }
   }
+
+  test('restored tabs retain independent commentator selections (#4560)', () {
+    final book = TextBook(title: 'Shared book');
+    for (final selection in <List<String>>[
+      ['First'],
+      ['Second'],
+      <String>[],
+    ]) {
+      final tab = TextBookTab(book: book, index: 0, commentators: selection);
+      addTearDown(tab.dispose);
+      final restored = TextBookTab.fromJson(tab.toJson());
+      addTearDown(restored.dispose);
+
+      final state = restored.blocState as TextBookInitial;
+      expect(state.commentators, selection);
+      expect(state.hasExplicitCommentators, isTrue);
+    }
+
+    final fresh = TextBookTab(book: book, index: 0);
+    addTearDown(fresh.dispose);
+    expect(fresh.toJson().containsKey('hasExplicitCommentators'), isFalse);
+    expect(
+      (fresh.blocState as TextBookInitial).hasExplicitCommentators,
+      isFalse,
+    );
+    final legacy = fresh.toJson()..remove('commentators');
+    for (final saved in [
+      legacy,
+      {...legacy, 'commentators': null},
+      {...legacy, 'commentators': <String>[]},
+      {...legacy, 'commentators': 'invalid'},
+      {
+        ...legacy,
+        'commentators': [1, 'First'],
+      },
+    ]) {
+      final restored = TextBookTab.fromJson(saved);
+      addTearDown(restored.dispose);
+      expect(
+        (restored.blocState as TextBookInitial).hasExplicitCommentators,
+        isFalse,
+        reason: '$saved',
+      );
+    }
+  });
+
+  test('שחזור שולחן עבודה שומר בחירה בכל טאב גם אחרי טעינת המפרשים', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'commentator_tabs_',
+    );
+    AppPaths.debugOverrideDataRootPath(directory.path);
+    addTearDown(() async {
+      await PerBookSettings.settle();
+      AppPaths.debugOverrideDataRootPath(null);
+      await directory.delete(recursive: true);
+    });
+    final book = TextBook(
+      title: 'ספר בדיקה',
+      source: BookSource.official,
+    );
+    const ownChoices = <List<String>>[
+      ['ראשונים'],
+      ['אחרונים'],
+      [],
+    ];
+    const savedPerBook = ['מפרש ברירת מחדל'];
+    await TextBookPerBookSettings.mutate(
+      book,
+      (current) => (current ?? TextBookPerBookSettings()).copyWith(
+        activeCommentators: savedPerBook,
+      ),
+    );
+
+    final tabs = [
+      for (final selection in ownChoices)
+        TextBookTab(
+          book: book,
+          index: 0,
+          commentators: selection,
+          openLeftPane: selection == ownChoices.first,
+        ),
+      TextBookTab(book: book, index: 0),
+    ];
+    final snapshot = UpdateCurrentWorkspaceTabs(
+      sourceWorkspaceId: 'workspace',
+      tabs: tabs,
+      activeTabIndex: 0,
+    );
+    for (final tab in tabs) {
+      tab.dispose();
+    }
+    final restored = snapshot.restoreTabs().cast<TextBookTab>();
+    final repository = _DelayedCommentatorRepository([
+      for (final choice in ownChoices) ...choice,
+      ...savedPerBook,
+    ]);
+    final blocs = [
+      for (final tab in restored)
+        TextBookBloc(
+          repository: repository,
+          initialState: tab.blocState as TextBookInitial,
+        ),
+    ];
+    addTearDown(() async {
+      for (final bloc in blocs) {
+        await bloc.close();
+      }
+      for (final tab in restored) {
+        tab.dispose();
+      }
+    });
+
+    final initialLoads = [
+      for (final bloc in blocs)
+        bloc.stream.firstWhere((s) => s is TextBookLoaded),
+    ];
+    for (final bloc in blocs) {
+      bloc.add(
+        const LoadContent(
+          fontSize: 20,
+          showSplitView: false,
+          removeNikud: false,
+        ),
+      );
+    }
+    await Future.wait(initialLoads);
+    final pending = TextBookTab(book: book, index: 0, blocOverride: blocs.last);
+    addTearDown(pending.dispose);
+    final pendingSnapshot = pending.toJson();
+
+    final completedLoads = [
+      for (final bloc in blocs)
+        bloc.stream.firstWhere(
+          (s) => s is TextBookLoaded && s.commentatorsLoaded && !s.linksLoading,
+        ),
+    ];
+    repository.ready.complete();
+    final results = (await Future.wait(completedLoads)).cast<TextBookLoaded>();
+    expect(
+      results.map((state) => state.activeCommentators),
+      [...ownChoices, savedPerBook],
+    );
+    expect(results.first.showLeftPane, isTrue);
+    final restoredPending = TextBookTab.fromJson(pendingSnapshot);
+    addTearDown(restoredPending.dispose);
+    expect(
+      (restoredPending.blocState as TextBookInitial).hasExplicitCommentators,
+      isFalse,
+    );
+  });
+
+  test('רענון הגדרות שומר בחירת מפרשים שנעשתה בזמן הטעינה', () async {
+    final book = TextBook(title: 'ספר אישי', source: BookSource.user);
+    final reloadStarted = Completer<void>();
+    final reloadNotes = Completer<BookNotes>();
+    var notesLoads = 0;
+    final bloc = TextBookBloc(
+      repository: _Repository(),
+      initialState: TextBookInitial.named(book, 0, false, ['מפרש ראשון']),
+      bookNotesLoader: (_) {
+        if (++notesLoads == 1) return Future.value(BookNotes.empty);
+        reloadStarted.complete();
+        return reloadNotes.future;
+      },
+    );
+    final tab = TextBookTab(book: book, index: 0, blocOverride: bloc);
+    addTearDown(tab.dispose);
+
+    final loaded = bloc.stream.firstWhere((state) => state is TextBookLoaded);
+    bloc.add(
+      const LoadContent(
+        fontSize: 20,
+        showSplitView: true,
+        removeNikud: false,
+        loadCommentators: false,
+      ),
+    );
+    await loaded;
+
+    final reloaded = bloc.stream.firstWhere(
+      (state) => state is TextBookLoaded && state.fontSize == 22,
+    );
+    bloc.add(
+      const LoadContent(
+        fontSize: 22,
+        showSplitView: true,
+        removeNikud: false,
+        preserveState: true,
+        loadCommentators: false,
+      ),
+    );
+    await reloadStarted.future;
+    final userSelection = bloc.stream.firstWhere(
+      (state) => state is TextBookLoaded && state.activeCommentators.isEmpty,
+    );
+    bloc.add(const UpdateCommentators([]));
+    await userSelection;
+    reloadNotes.complete(BookNotes.empty);
+
+    expect((await reloaded as TextBookLoaded).activeCommentators, isEmpty);
+    final restored = TextBookTab.fromJson(tab.toJson());
+    addTearDown(restored.dispose);
+    expect(
+      (restored.blocState as TextBookInitial).hasExplicitCommentators,
+      isTrue,
+    );
+  });
 
   test('snapshot לוכד יעד קריאה נוכחי בלי לטעון את הטאב', () async {
     final tab = TextBookTab(
@@ -158,10 +388,10 @@ void main() {
     });
   }
 
-  test('חלונית צפה פתוחה נשמרת סגורה, ונעוצה נשמרת פתוחה (issue #3212)', () {
-    for (final pinned in [false, true]) {
+  test('חלונית פתוחה נשמרת פתוחה, וסגורה נשמרת סגורה', () {
+    for (final open in [false, true]) {
       final state = (_state('loaded', null) as TextBookLoaded).copyWith(
-        pinLeftPane: pinned,
+        showLeftPane: open,
       );
       final tab = TextBookTab(
         book: TextBook(title: 'בראשית'),
@@ -172,26 +402,26 @@ void main() {
       final restored = TextBookTab.fromJson(tab.toJson());
       addTearDown(restored.dispose);
 
-      expect(restored.blocState.showLeftPane, pinned, reason: '$pinned');
+      expect(restored.blocState.showLeftPane, open, reason: '$open');
     }
   });
 
-  test('PDF: חלונית צפה פתוחה נשמרת סגורה (issue #3212)', () {
-    for (final pinned in [false, true]) {
+  test('PDF: חלונית פתוחה נשמרת פתוחה, וסגורה נשמרת סגורה', () {
+    for (final open in [false, true]) {
       final tab = PdfBookTab(
         book: PdfBook(title: 'ספר', path: '/a.pdf'),
         pageNumber: 1,
-        openLeftPane: true,
-      )..pinLeftPane.value = pinned;
+        openLeftPane: open,
+      );
       addTearDown(tab.dispose);
       final restored = PdfBookTab.fromJson(tab.toJson());
       addTearDown(restored.dispose);
 
-      expect(restored.showLeftPane.value, pinned, reason: '$pinned');
+      expect(restored.showLeftPane.value, open, reason: '$open');
     }
   });
 
-  test('PDF: חלונית נעוצה נשמרת שוב גם בטאב שלא הוצג', () {
+  test('PDF: חלונית פתוחה נשמרת שוב גם בטאב שלא הוצג', () {
     final restored = PdfBookTab.fromJson({
       'path': '/a.pdf',
       'book': PdfBook(title: 'ספר', path: '/a.pdf').toJson(),
@@ -219,13 +449,11 @@ void main() {
           removeNikud: false,
           loadCommentators: false,
           preserveState: bloc.state is TextBookLoaded,
-          screenWidth: wide,
         ),
       );
       return await bloc.stream.firstWhere(
-            (s) => s is TextBookLoaded && s.fontSize == fontSize,
-          )
-          as TextBookLoaded;
+        (s) => s is TextBookLoaded && s.fontSize == fontSize,
+      ) as TextBookLoaded;
     }
 
     Future<PdfBookLoaded> loadPdf(PdfBookTab tab) async {
@@ -243,16 +471,15 @@ void main() {
         DocumentReady(
           documentRef: _DocumentRef(),
           totalPages: 5,
-          screenWidth: wide,
         ),
       );
       return await bloc.stream.firstWhere((s) => s is PdfBookLoaded)
           as PdfBookLoaded;
     }
 
-    test('טקסט: שאילתה שנשארה אינה פותחת ונועצת חלונית שנשמרה סגורה', () async {
+    test('טקסט: שאילתה שנשארה אינה פותחת חלונית שנשמרה סגורה', () async {
       for (final query in ['מקור', '']) {
-        for (final pinned in [false, true]) {
+        for (final open in [false, true]) {
           final saved = TextBookTab(
             book: TextBook(title: 'בראשית'),
             index: 0,
@@ -260,7 +487,7 @@ void main() {
               (_state('loaded', null) as TextBookLoaded).copyWith(
                 searchText: query,
                 searchMode: SearchMode.exact,
-                pinLeftPane: pinned,
+                showLeftPane: open,
               ),
             ),
           );
@@ -278,9 +505,9 @@ void main() {
             final loaded = await loadText(bloc, fontSize);
             expect(loaded.searchText, query);
             expect(
-              [loaded.showLeftPane, loaded.pinLeftPane],
-              [pinned, pinned],
-              reason: 'query="$query" pinned=$pinned fontSize=$fontSize',
+              loaded.showLeftPane,
+              open,
+              reason: 'query="$query" open=$open fontSize=$fontSize',
             );
           }
         }
@@ -295,19 +522,19 @@ void main() {
       );
       addTearDown(bloc.close);
       final opened = await loadText(bloc, 18);
-      expect([opened.showLeftPane, opened.pinLeftPane], [true, true]);
+      expect(opened.showLeftPane, isTrue);
     });
 
     test('PDF: שאילתה שנשארה אינה פותחת חלונית שנשמרה סגורה', () async {
       final book = PdfBook(title: 'ספר', path: '/a.pdf');
       for (final query in ['בדיקה', '']) {
-        for (final pinned in [false, true]) {
+        for (final open in [false, true]) {
           final saved = PdfBookTab(
             book: book,
             pageNumber: 1,
-            openLeftPane: true,
+            openLeftPane: open,
             searchText: query,
-          )..pinLeftPane.value = pinned;
+          );
           addTearDown(saved.dispose);
           final restored = PdfBookTab.fromJson(saved.toJson());
           addTearDown(restored.dispose);
@@ -315,13 +542,9 @@ void main() {
           final loaded = await loadPdf(restored);
           expect(loaded.searchText, query);
           expect(
-            [
-              loaded.showLeftPane,
-              restored.showLeftPane.value,
-              restored.pinLeftPane.value,
-            ],
-            [pinned, pinned, pinned],
-            reason: 'query="$query" pinned=$pinned',
+            [loaded.showLeftPane, restored.showLeftPane.value],
+            [open, open],
+            reason: 'query="$query" open=$open',
           );
         }
       }
@@ -531,7 +754,6 @@ TextBookState _state(String phase, Set<int>? results) {
       removeNikud: false,
       visibleIndices: const [12],
       selectedIndex: 12,
-      pinLeftPane: true,
       searchText: 'מעודכן',
       searchOptions: const {
         'מעודכן_0': {'ראשי תיבות': true},
@@ -543,6 +765,12 @@ TextBookState _state(String phase, Set<int>? results) {
       searchMode: SearchMode.advanced,
       searchDistance: 4,
       highlightText: 'מעודכן',
+      highlightRange: const TextHighlightRange(
+        startLine: 7,
+        endLine: 9,
+        startOffset: 2,
+        endOffset: 4,
+      ),
       permanentHighlightLine: 7,
       searchResultLines: results,
       pinpointHighlightText: 'מעודכן',
@@ -620,4 +848,24 @@ class _Repository extends TextBookRepository {
   @override
   Future<List<String>> getAvailableCommentators(TextBook book) async =>
       const [];
+}
+
+class _DelayedCommentatorRepository extends _Repository {
+  _DelayedCommentatorRepository(this.commentators);
+
+  final List<String> commentators;
+  final ready = Completer<void>();
+
+  @override
+  Future<({List<String> all, Set<String> rare})> getCommentatorsWithRarity(
+    TextBook book,
+  ) async {
+    await ready.future;
+    return (all: commentators, rare: const <String>{});
+  }
+
+  @override
+  Future<Map<String, BookSource>> getExternalCommentatorSources(
+    TextBook book,
+  ) async => const {};
 }

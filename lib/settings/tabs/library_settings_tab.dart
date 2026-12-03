@@ -1,7 +1,11 @@
 import 'package:otzaria/indexing/models/indexing_resource_policy.dart';
+
 import 'dart:async';
+
 import 'package:flutter/material.dart';
+
 import 'dart:io';
+
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -132,7 +136,15 @@ class LibrarySettingsTab extends StatefulWidget {
       subtitle: 'צירוף קובצי מסד בפורמט של ספריית אוצריא',
       tab: SettingsTab.library,
       cardId: 'library.attached_libraries',
-      keywords: ['מסד', 'מסדים', 'db', 'צירוף', 'ייבוא', 'ספרים אישיים'],
+      keywords: [
+        'מסד',
+        'מסדים',
+        'db',
+        'צירוף',
+        'הוספה',
+        'ייבוא',
+        'ספרים אישיים',
+      ],
     ),
     SettingsSearchEntry(
       id: 'library.android_storage',
@@ -375,7 +387,7 @@ class _LibrarySettingsTabState extends State<LibrarySettingsTab> {
     final size = OrphanLibraryService.formatBytes(orphan.sizeBytes);
     final confirmed = await showWarningDialog(
       context: context,
-      title: context.settingsText('מחיקת עותק ספרייה ישן'),
+      title: context.settingsText('למחוק את עותק הספרייה הישן?'),
       content: context.settingsText(
         'העותק הישן בנתיב {path} יימחק לצמיתות ויתפנו {size}. הספרייה הפעילה לא תושפע.',
         args: {'path': orphan.path, 'size': size},
@@ -439,6 +451,7 @@ class _LibrarySettingsTabState extends State<LibrarySettingsTab> {
     return SettingsPathTile(
       icon: FluentIcons.folder_24_regular,
       title: context.settingsText('מיקום הספרייה והאינדקס'),
+      directoryPurpose: 'library.location',
       currentPath: rootPath,
       placeholder: context.settingsText('בחר מיקום עבור מאגר הספרים'),
       onFolderChanged: (root) async {
@@ -475,6 +488,7 @@ class _LibrarySettingsTabState extends State<LibrarySettingsTab> {
     return SettingsPathTile(
       icon: FluentIcons.folder_24_regular,
       title: context.settingsText('מיקום ספרי היברובוקס'),
+      directoryPurpose: 'hebrewbooks.location',
       currentPath: pathStr,
       placeholder: context.settingsText(
         'במידה וקיימים ברשותך ספרים ממאגר זה',
@@ -488,6 +502,7 @@ class _LibrarySettingsTabState extends State<LibrarySettingsTab> {
         if (mounted) setState(() {});
       },
       requestChangeLocation: makeChangeLocationCallback(
+        directoryPurpose: 'hebrewbooks.location',
         currentPath: pathStr,
         folderName: _hebrewBooksFolderName,
         onPathChanged: (newPath) async {
@@ -731,6 +746,7 @@ class _LibrarySettingsTabState extends State<LibrarySettingsTab> {
             context.read<SettingsBloc>().add(UpdateIndexingResourceMode(mode)),
       ),
       BlocBuilder<IndexingBloc, IndexingState>(
+        buildWhen: IndexingInProgress.bookProgressChanged,
         builder: (context, indexingState) {
           final processed = indexingState.booksProcessed ?? 0;
           final total = indexingState.totalBooks ?? 0;

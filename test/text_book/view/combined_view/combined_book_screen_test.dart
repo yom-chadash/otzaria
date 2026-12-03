@@ -2,10 +2,13 @@ import 'package:flutter/gestures.dart';
 import 'package:otzaria/text_book/models/book_notes.dart';
 import 'package:otzaria/book_common/utils/commentators_menu.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show SelectedContent;
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:otzaria/models/book_source.dart';
 import 'package:otzaria/models/books.dart';
+import 'package:otzaria/models/link_types.dart';
 import 'package:otzaria/models/links.dart';
 import 'package:otzaria/data/sqlite/sqlite3_api.dart' show sqlite3;
 import 'package:otzaria/plugins/repository/plugin_correction_draft_repository.dart';
@@ -34,8 +37,11 @@ import 'package:otzaria/widgets/misc/link_context_menu_entry.dart';
 import 'package:otzaria/widgets/misc/link_preview_overlay.dart';
 import 'package:otzaria/widgets/smart_text/smart_text_widget.dart';
 import 'package:otzaria/widgets/text/selection_copy_shortcuts.dart';
+
 import '../../../support/search_engine_test_init.dart';
+
 import 'package:otzaria/widgets/text/rtl_text_field.dart';
+
 import '../../../test_helpers/memory_cache_provider.dart';
 import '../../../test_helpers/activate_correction_paragraph.dart';
 import '../../../test_helpers/stub_personal_notes_bloc.dart';
@@ -330,14 +336,13 @@ void main() {
           );
           await tester.pump();
           expect((await latestSnapshot())['revision'], 3);
-          for (final rejected in ['שתי\nפסקאות', '<b>תגית</b>']) {
+          for (final rejected in ['שתי\n<b>פסקאות</b>', '<b>תגית</b>']) {
             await tester.enterText(firstEditor, rejected);
             await tester.pump();
             expect(editor.controller!.text, 'עריכה ישירה אחרונה 😀ק');
             expect((await latestSnapshot())['revision'], 3);
           }
-          editor.controller!.text = 'הדבקה ידנית\nשאינה פסקה אחת';
-          editor.onChanged!(editor.controller!.text);
+          editor.controller!.text = 'הדבקה ידנית\n<i>עם תגית</i>';
           await tester.pump();
           expect(editor.controller!.text, 'עריכה ישירה אחרונה 😀ק');
           expect((await latestSnapshot())['revision'], 3);
@@ -631,6 +636,53 @@ void main() {
       expect(result.map((link) => link.path2), ['a.txt', 'b.txt']);
     });
 
+    test('איחוד ללא בחירה שומר סעיף שהפניה כללית מכסה', () {
+      const raw = '<b data-otzaria-tur-seif="true">[סעיף א]</b> גוף';
+      final section = Link(
+        heRef: 'מנחות, לו., ו',
+        index1: 1,
+        path2: 'מנחות',
+        index2: 1324,
+        anchorStart: 1,
+        anchorEnd: 7,
+        connectionType: LinkTypes.linker,
+      );
+
+      for (final (source, end, covers) in [
+        (1, 1325, true),
+        (2, 1325, false),
+        (1, 1323, false),
+      ]) {
+        final general = Link(
+          heRef: 'מנחות, לו., א',
+          heRefEnd: 'מנחות, לו., ז',
+          index1: source,
+          path2: 'מנחות',
+          index2: 1319,
+          index2End: end,
+          connectionType: LinkTypes.related,
+        );
+        expect(
+          general.fallbackDisplayReference,
+          section.fallbackDisplayReference,
+        );
+        for (final candidates in [
+          [general, section],
+          [section, general],
+        ]) {
+          final result = buildCombinedViewContextMenuLinksForParagraph(
+            linksByLine: {1: candidates},
+            paragraphIndex: 0,
+            sectionState: _loadedState().copyWith(content: const [raw, 'ב']),
+          );
+          expect(
+            result.single.index2,
+            covers ? section.index2 : general.index2,
+          );
+        }
+      }
+    });
+
     test('מחזירה רשימה ריקה כשאין קישורים לפסקה', () {
       final result = buildCombinedViewContextMenuLinksForParagraph(
         linksByLine: const <int, List<Link>>{},
@@ -642,6 +694,97 @@ void main() {
   });
 
   for (final pageShape in [false, true]) {
+    testWidgets('קישור לדף שומר את הסעיף הנבחר: צורת הדף=$pageShape', (
+      tester,
+    ) async {
+      const selected = 'גוף שני';
+      const firstPart =
+          '<b data-otzaria-tur-seif="true">[סעיף א]</b> גוף ראשון ';
+      const raw =
+          '$firstPart<b data-otzaria-tur-seif="true">[סעיף ב]</b> $selected';
+      Link section(String letter, int index, int start) => Link(
+        heRef: 'מנחות, לו., $letter',
+        path2: 'מנחות',
+        index1: 1,
+        index2: index,
+        connectionType: 'linker',
+        anchorStart: start,
+        anchorEnd: start + 6,
+      );
+      final first = section('א', 1319, 1);
+      final second = section('ו', 1324, '[סעיף א] גוף ראשון ['.length);
+      expect(first.fallbackDisplayReference, second.fallbackDisplayReference);
+      final loaded = _loadedState().copyWith(
+        content: const [raw],
+        linksByLine: {
+          1: [first, second],
+        },
+      );
+      final textBloc = _RecordingTextBookBloc(loaded);
+      final tab = TextBookTab(
+        book: loaded.book,
+        index: 0,
+        blocOverride: textBloc,
+      );
+      addTearDown(tab.dispose);
+      final notesBloc = StubPersonalNotesBloc(
+        const PersonalNotesState.initial(),
+      );
+      final settingsBloc = StubSettingsBloc(SettingsState.initial());
+      addTearDown(notesBloc.close);
+      addTearDown(settingsBloc.close);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MultiBlocProvider(
+            providers: [
+              BlocProvider<TextBookBloc>.value(value: textBloc),
+              BlocProvider<PersonalNotesBloc>.value(value: notesBloc),
+              BlocProvider<SettingsBloc>.value(value: settingsBloc),
+            ],
+            child: Scaffold(
+              body: pageShape
+                  ? SimpleTextViewer(
+                      content: loaded.content,
+                      fontSize: 18,
+                      openBookCallback: (_) {},
+                      isMainText: true,
+                    )
+                  : CombinedView(
+                      data: loaded.content,
+                      tab: tab,
+                      openBookCallback: (_) {},
+                      openLeftPaneTab: (_, {searchText}) {},
+                      textSize: 18,
+                      showCommentaryAsExpansionTiles: false,
+                    ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      tester
+          .widget<SelectableRegion>(find.byType(SelectableRegion).first)
+          .onSelectionChanged!(const SelectedContent(plainText: selected));
+      await tester.pump();
+
+      final region = find.byType(AppContextMenuRegion).first;
+      final context = tester.element(region);
+      final entries = tester
+          .widget<AppContextMenuRegion>(region)
+          .menuBuilder(context, tester.getCenter(region))
+          .singleWhere((entry) => entry.label == 'קישורים')
+          .childrenBuilder!();
+      final preview =
+          entries
+                  .where((entry) => entry.hoverPreviewBuilder != null)
+                  .single
+                  .hoverPreviewBuilder!(context)
+              as LinkHoverPreviewContent;
+      expect(preview.link.index2, 1324);
+      expect(preview.link, same(second));
+    });
+
     for (final notesTabActive in [false, true]) {
       testWidgets(
         'ריחוף מציג רק הערות העוגן: צורת הדף=$pageShape, חלונית פתוחה=$notesTabActive',
@@ -1224,6 +1367,102 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final pageShape in [false, true]) {
+    final view = pageShape ? 'צורת הדף' : 'הקורא המשולב';
+    testWidgets('ציטוט מיובא ב$view נפתח במיקום המדויק גם אחרי קישור קיים', (
+      tester,
+    ) async {
+      const rawLine = 'ראשון 😀 &amp; אחרון';
+      final existing = Link(
+        heRef: 'קישור קודם',
+        index1: 1,
+        path2: 'ספר קודם',
+        index2: 1,
+        connectionType: LinkTypes.reference,
+        start: 0,
+        end: 5,
+      );
+      final citation = Link(
+        heRef: 'ציטוט',
+        index1: 1,
+        path2: 'ספר יעד',
+        index2: 3,
+        targetCategoryId: 7,
+        targetSource: BookSource.attached('test-source'),
+        connectionType: LinkTypes.linker,
+        anchorStart: rawLine.indexOf('&amp;'),
+        anchorEnd: rawLine.length,
+        anchorOffsetsAreRaw: true,
+      );
+      final links = [existing, citation];
+      final state = _loadedState().copyWith(
+        content: const [rawLine],
+        links: links,
+        linksByLine: {1: links},
+      );
+      final textBookBloc = _RecordingTextBookBloc(state);
+      final notes = StubPersonalNotesBloc(const PersonalNotesState.initial());
+      final settings = StubSettingsBloc(SettingsState.initial());
+      final tab = TextBookTab(book: state.book, index: 0);
+      final opened = <TextBookTab>[];
+      addTearDown(textBookBloc.close);
+      addTearDown(notes.close);
+      addTearDown(settings.close);
+      addTearDown(tab.dispose);
+      var linksPaneOpen = false;
+
+      await tester.pumpWidget(
+        MultiBlocProvider(
+          providers: [
+            BlocProvider<TextBookBloc>.value(value: textBookBloc),
+            BlocProvider<PersonalNotesBloc>.value(value: notes),
+            BlocProvider<SettingsBloc>.value(value: settings),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: pageShape
+                  ? SimpleTextViewer(
+                      content: const [rawLine],
+                      isMainText: true,
+                      fontSize: 18,
+                      openBookCallback: (tab) => opened.add(tab as TextBookTab),
+                    )
+                  : CombinedView(
+                      data: const [rawLine],
+                      openBookCallback: (tab) => opened.add(tab as TextBookTab),
+                      openLeftPaneTab: (_, {searchText}) {},
+                      onOpenLinksPane: () => linksPaneOpen = true,
+                      textSize: 18,
+                      showCommentaryAsExpansionTiles: false,
+                      tab: tab,
+                    ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      const url = 'otzaria://anchor?ref=0_0&range=1';
+      final text = tester
+          .widgetList<SmartTextWidget>(find.byType(SmartTextWidget))
+          .firstWhere(
+            (widget) => widget.text.contains('אחרון'),
+          );
+      expect(text.text, contains('otzaria://inline-link'));
+      expect(text.text, contains('href="$url">&amp; אחרון</a>'));
+      text.onAnchorTap!(url);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+
+      final target = opened.single;
+      addTearDown(target.dispose);
+      expect(target.book.title, 'ספר יעד');
+      expect(target.book.source, citation.targetSource);
+      expect(target.book.categoryId, 7);
+      expect(target.index, 2);
+      expect(linksPaneOpen, isFalse);
+    });
+  }
+
   testWidgets('כניסה חוזרת לעוגן הפעיל אינה בונה מחדש את הפופאפ', (
     tester,
   ) async {
@@ -1632,7 +1871,6 @@ TextBookLoaded _loadedState() {
     removeNikud: false,
     visibleIndices: const [0],
     selectedIndex: null,
-    pinLeftPane: false,
     searchText: '',
   );
 }

@@ -6,6 +6,7 @@ import 'package:logging/logging.dart';
 import 'package:otzaria/theme/theme_exports.dart';
 import 'package:otzaria/widgets/layout/meta_chip.dart';
 import 'package:otzaria/widgets/widgets_exports.dart';
+
 import '../models/book_model.dart';
 import '../models/progress_model.dart';
 import '../providers/shamor_zachor_progress_provider.dart';
@@ -40,6 +41,7 @@ class _BookCardWidgetState extends State<BookCardWidget> {
 
   List<ProgressColumn> _columns = kDefaultProgressColumns;
   double _learnProgress = 0.0;
+  int _totalItems = 0;
   bool _isCompleted = false;
   List<double> _cycleProgress = const [];
   bool _isInitialized = false;
@@ -94,7 +96,8 @@ class _BookCardWidgetState extends State<BookCardWidget> {
       final double newLearnProgress;
       final bool newIsCompleted;
 
-      final bookId = widget.bookDetails.id;
+      final bookDetails = pp.bookDetailsForTracking(widget.bookDetails);
+      final bookId = bookDetails.id;
       if (bookId == null) {
         return;
       }
@@ -103,10 +106,11 @@ class _BookCardWidgetState extends State<BookCardWidget> {
       final cycleTotals = List<int>.filled(columns.length, 0);
       final cycleCompleted = List<int>.filled(columns.length, 0);
 
-      for (final item in widget.bookDetails.learnableItems) {
+      for (final item in bookDetails.learnableItems) {
         final progress = pp.getProgressForItemById(
           bookId,
           item.absoluteIndex,
+          bookDetails: bookDetails,
         );
 
         for (int index = 0; index < columns.length; index++) {
@@ -140,9 +144,11 @@ class _BookCardWidgetState extends State<BookCardWidget> {
       if (newLearnProgress != _learnProgress ||
           newIsCompleted != _isCompleted ||
           !_sameProgress(_cycleProgress, newCycleProgress) ||
-          !_sameColumns(_columns, columns)) {
+          !_sameColumns(_columns, columns) ||
+          _totalItems != bookDetails.totalLearnableItems) {
         setState(() {
           _columns = columns;
+          _totalItems = bookDetails.totalLearnableItems;
           _learnProgress = newLearnProgress;
           _isCompleted = newIsCompleted;
           _cycleProgress = newCycleProgress;
@@ -307,8 +313,8 @@ class _BookCardWidgetState extends State<BookCardWidget> {
         if (currentIndex != null) ...[
           const SizedBox(height: AppTokens.spaceSM),
           Text(
-            '${(_cycleProgress[currentIndex] * widget.bookDetails.totalLearnableItems).round()}'
-            ' מתוך ${widget.bookDetails.totalLearnableItems}',
+            '${(_cycleProgress[currentIndex] * _totalItems).round()}'
+            ' מתוך $_totalItems',
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: AppTokens.fontSM,
@@ -321,7 +327,7 @@ class _BookCardWidgetState extends State<BookCardWidget> {
   }
 
   Widget _buildProgressInfo(BuildContext context, double learnProgress) {
-    final totalItems = widget.bookDetails.totalLearnableItems;
+    final totalItems = _totalItems;
     final completedItems = (learnProgress * totalItems).round();
     final progressPercentage = (learnProgress * 100).round();
     return Column(
@@ -426,69 +432,66 @@ class _CycleRing extends StatelessWidget {
             ? constraints.maxWidth - 4
             : _size;
         final showLabel = !completed || constraints.maxWidth >= _labelMinWidth;
-        return Tooltip(
-          message: label,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SizedBox(
-                width: size,
-                height: size,
-                child: completed
-                    ? DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: cs.primaryContainer,
-                          shape: BoxShape.circle,
-                        ),
-                        child: Icon(
-                          FluentIcons.checkmark_24_regular,
-                          size: 20,
-                          color: cs.onPrimaryContainer,
-                        ),
-                      )
-                    : Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          CircularProgressIndicator(
-                            value: progress,
-                            strokeWidth: 4,
-                            backgroundColor: cs.onSurface.withValues(
-                              alpha: 0.08,
-                            ),
-                          ),
-                          Center(
-                            child: Text(
-                              '${(progress * 100).round()}%',
-                              style: TextStyle(
-                                fontSize: AppTokens.fontSM - 2,
-                                fontWeight: FontWeight.w600,
-                                color: cs.onSurface,
-                              ),
-                            ),
-                          ),
-                        ],
+        // השם גלוי מתחת לטבעת — טולטיפ רק כשהוא מוסתר בכרטיס צר.
+        final ring = Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: size,
+              height: size,
+              child: completed
+                  ? DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: cs.primaryContainer,
+                        shape: BoxShape.circle,
                       ),
-              ),
-              if (showLabel) ...[
-                const SizedBox(height: AppTokens.spaceXS),
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    style: TextStyle(
-                      fontSize: AppTokens.fontSM,
-                      color: completed ? cs.onSurfaceVariant : cs.onSurface,
-                      fontWeight: completed
-                          ? FontWeight.normal
-                          : FontWeight.w600,
+                      child: Icon(
+                        FluentIcons.checkmark_24_regular,
+                        size: 20,
+                        color: cs.onPrimaryContainer,
+                      ),
+                    )
+                  : Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        CircularProgressIndicator(
+                          value: progress,
+                          strokeWidth: 4,
+                          backgroundColor: cs.onSurface.withValues(
+                            alpha: 0.08,
+                          ),
+                        ),
+                        Center(
+                          child: Text(
+                            '${(progress * 100).round()}%',
+                            style: TextStyle(
+                              fontSize: AppTokens.fontSM - 2,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
+            ),
+            if (showLabel) ...[
+              const SizedBox(height: AppTokens.spaceXS),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  style: TextStyle(
+                    fontSize: AppTokens.fontSM,
+                    color: completed ? cs.onSurfaceVariant : cs.onSurface,
+                    fontWeight: completed ? FontWeight.normal : FontWeight.w600,
                   ),
                 ),
-              ],
+              ),
             ],
-          ),
+          ],
         );
+        return showLabel ? ring : Tooltip(message: label, child: ring);
       },
     );
   }

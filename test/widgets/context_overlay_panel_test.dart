@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/widgets/layout/context_overlay_panel.dart';
 import 'package:otzaria/widgets/layout/floating_panel.dart';
 import 'package:otzaria/widgets/layout/resizable_drag_handle.dart';
+import 'package:otzaria/widgets/layout/side_pane_specs.dart';
 
 class _OverlayHarness extends StatefulWidget {
   final bool deferChildBuildOnOpen;
@@ -157,8 +158,7 @@ void main() {
         expect(
           contentRect.left - scrollbarRect.left,
           closeTo(16.0, 0.5),
-          reason:
-              'המרחק מקצה ה-Scrollbar לתוכן הוא 16px — הScrollbar לא חופף לתוכן',
+          reason: 'המרחק מקצה ה-Scrollbar לתוכן הוא 16px — הScrollbar לא חופף לתוכן',
         );
       },
     );
@@ -337,6 +337,28 @@ void main() {
         ),
       );
     }
+
+    testWidgets('ברירת המחדל: SidePaneSpecs.overlayPanelWidth (350)', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Stack(
+            children: [
+              const SizedBox.expand(),
+              ContextOverlayPanel(
+                isOpen: true,
+                onClose: () {},
+                child: const Text('תוכן'),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(SidePaneSpecs.overlayPanelWidth, 350);
+      expect(tester.getSize(find.byType(FloatingPanel)).width, 350);
+    });
 
     testWidgets('הרוחב מצומצם לרוחב החלון ונשמרים שוליים משני הצדדים', (
       tester,

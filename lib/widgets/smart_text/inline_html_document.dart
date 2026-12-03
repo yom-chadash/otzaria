@@ -25,7 +25,6 @@ import 'package:flutter_widget_from_html_core/flutter_widget_from_html_core.dart
         CssStyleSheetExtension,
         DomElementExtension;
 import 'package:html/dom.dart' as dom;
-import 'package:html/parser.dart' as html_parser;
 import 'package:otzaria/core/diagnostics/smart_text_render_stats.dart';
 import 'package:otzaria/theme/app_fonts.dart';
 import 'package:otzaria/widgets/smart_text/exact_line_height.dart';
@@ -171,10 +170,8 @@ class InlineHtmlDocument {
   }
 
   static InlineHtmlLine? _parseLineUncached(String html, TextStyle baseStyle) {
-    final List<dom.Node> nodes = html.contains('<') || html.contains('&')
-        ? parseWellFormedInlineHtml(html) ??
-              html_parser.parseFragment(html).nodes
-        : [dom.Text(html)];
+    final nodes = parseInlineHtmlNodes(html);
+    if (nodes == null) return null;
     final heading = _wholeLineHeading(nodes);
     if (heading != null) {
       final style = SimpleInlineHtml.headingStyleForTag(
@@ -1020,6 +1017,32 @@ class _InlineBuilder {
     for (var i = 0; i < bits.length; i++) {
       bits[i].index = i;
     }
+
+    // fwfh 0.18 דוחה BR עד שמגיע תוכן אחריו. BR סופי יחיד אינו טקסט,
+    // ולכן הרווח שלפניו נקטם כרגיל; סגנון אחר משאיר רק מדד שורה שקוף.
+    // כמה BR סופיים או שורה שכולה BR דורשים תיבות שורה נפרדות.
+    var trailingBreakIndex = -1;
+    var lastContentIndex = bits.length - 1;
+    for (; lastContentIndex >= 0; lastContentIndex--) {
+      final bit = bits[lastContentIndex];
+      if (bit.isBreak) {
+        if (trailingBreakIndex >= 0) return null;
+        trailingBreakIndex = lastContentIndex;
+      } else if (!bit.isWhitespace) {
+        break;
+      }
+    }
+    _Tree? trailingMetricTree;
+    if (trailingBreakIndex >= 0) {
+      if (lastContentIndex < 0) return null;
+      final breakTree = _resolverOwner(bits[trailingBreakIndex].tree);
+      final contentTree = _resolverOwner(bits[lastContentIndex].tree);
+      if (!identical(breakTree, contentTree)) trailingMetricTree = breakTree;
+    }
+    final flattenEnd = trailingBreakIndex >= 0
+        ? trailingBreakIndex
+        : bits.length;
+
     _Bit? nextNonWhitespace(_Bit bit) {
       for (var i = bit.index + 1; i < bits.length; i++) {
         if (!bits[i].isWhitespace) return bits[i];
@@ -1040,7 +1063,8 @@ class _InlineBuilder {
       strings = <_Str>[];
     }
 
-    for (final bit in bits) {
+    for (var i = 0; i < flattenEnd; i++) {
+      final bit = bits[i];
       final effective = _effectiveTree(bit, nextNonWhitespace);
       final tree = effective == null ? currentTree : _resolverOwner(effective);
       if (!identical(tree, currentTree)) saveSpan();
@@ -1056,13 +1080,16 @@ class _InlineBuilder {
 
     // הבנייה של fwfh רצה מהסוף: הספאן האחרון שאינו ריק הוא "האחרון".
     final texts = List<String?>.filled(spans.length, null);
-    var isLast = true;
+    var isLast = trailingMetricTree == null;
     for (var i = spans.length - 1; i >= 0; i--) {
       final text = _toText(
         spans[i].$2,
         nowrap: spans[i].$1.props.nowrap,
         isFirst: false,
-        isLast: isLast,
+        isLast:
+            isLast ||
+            (i == spans.length - 1 &&
+                identical(spans[i].$1, trailingMetricTree)),
       );
       if (text.isNotEmpty) {
         texts[i] = text;
@@ -1075,19 +1102,23 @@ class _InlineBuilder {
       isFirst: true,
       isLast: isLast,
     );
-    if (rootText.isEmpty && texts.every((text) => text == null)) {
-      // שורה שכולה `<br>`: fwfh מציג placeholder בגובה שורה.
-      final nonWhitespace = firstStrings.where((s) => !s.isWhitespace);
-      if (nonWhitespace.length == 1 && nonWhitespace.first.data == '\n') {
-        return null;
-      }
-    }
-
     final runs = <InlineRun>[];
     if (rootText.isNotEmpty) runs.add(InlineRun(rootText, null));
     for (var i = 0; i < spans.length; i++) {
       final text = texts[i];
       if (text != null) runs.add(_runFor(text, spans[i].$1.props));
+    }
+    if (trailingMetricTree != null) {
+      final metric = _runFor('\u200B', trailingMetricTree.props);
+      // כמו _addPendingLineMetrics: סגנון ה-BR משפיע על הגובה בלי קישור.
+      runs.add(
+        InlineRun(
+          metric.text,
+          metric.style,
+          colorRole: metric.colorRole,
+          decorationColorRole: metric.decorationColorRole,
+        ),
+      );
     }
     return runs;
   }

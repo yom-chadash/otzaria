@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+
 import 'package:otzaria/utils/file/file_picker_dialog_options.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/material.dart';
@@ -6,6 +8,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:path/path.dart' as p;
+import 'package:otzaria/attached_libraries/bloc/attached_libraries_bloc.dart'
+    show AttachedLibrariesBloc;
+import 'package:otzaria/attached_libraries/models/official_attached_library.dart';
+import 'package:otzaria/attached_libraries/repository/update/attached_library_update_service.dart';
+import 'package:otzaria/attached_libraries/repository/update/official_offline_package.dart'
+    show offlineArchiveNameOf;
 import 'package:otzaria/core/app_paths.dart';
 import 'package:otzaria/settings/l10n/settings_l10n_exports.dart';
 import 'package:otzaria/core/ui_snack.dart';
@@ -39,7 +47,7 @@ Future<bool> showLibrarySetupDialog({
   String? currentLibraryPath,
   String folderName = 'ספריית אוצריא',
 }) async {
-  final result = await showDialog<bool>(
+  final result = await showDialogUntilTornDown<bool>(
     context: context,
     barrierDismissible: false,
     builder: settingsDialogBuilder(
@@ -82,6 +90,21 @@ Future<List<({bool isRemovable, String root})>> _androidStorageChoices() async {
         (isRemovable: true, root: option.libraryRoot!),
   ];
 }
+
+/// מחליף בבדיקות את הורדת המסד הרשמי שמתחילה אחרי התקנת הספרייה.
+@visibleForTesting
+Future<void> Function(OfficialAttachedLibrary entry)? debugDownloadOfficial;
+
+/// מחליף בבדיקות את התקנת החבילה הלא-מקוונת של מסד רשמי.
+@visibleForTesting
+Future<OfficialPackageResult> Function(PackageFolder folder, String name)?
+debugImportOfficialPackage;
+
+/// המסד הרשמי שמוצע יחד עם הספרייה; null כשאינו פעיל.
+OfficialAttachedLibrary? get _companionOfficial => OfficialAttachedLibraries
+    .catalog
+    .where((entry) => entry.isActive && entry.offlinePackageName != null)
+    .firstOrNull;
 
 enum _LibraryAction { moveContents, useInPlace, download, chooseFolder }
 
@@ -161,9 +184,13 @@ class _LibrarySetupDialogContentState
     extends State<_LibrarySetupDialogContent> {
   _LibraryAction? _action;
   String? _targetRoot;
+  final _errorAnchor = GlobalKey();
 
   /// מה נמצא בתיקיית המקור שנבחרה (פעולת [_LibraryAction.chooseFolder]).
   LibraryFolderScan? _source;
+
+  /// "הורד גם את <המסד הרשמי>" — כבוי כברירת מחדל.
+  bool _alsoDownloadOfficial = false;
 
   /// תיקייה שנבחרה לשימוש במקומה, והאם נמצא בה seforim.db לא-דחוס. שימוש
   /// במקום דורש DB מוכן — גרסה דחוסה מחייבת חילוץ, כלומר ייבוא רגיל.
@@ -246,6 +273,7 @@ class _LibrarySetupDialogContentState
         linuxOptions: kModalLinuxOptions,
         dialogTitle: context.settingsText('בחר את תיקיית היעד לספרייה'),
       ),
+      directoryPurpose: 'library.setup-target',
     );
     if (path != null && mounted) setState(() => _targetRoot = path);
   }
@@ -265,6 +293,7 @@ class _LibrarySetupDialogContentState
             'בחר תיקייה המכילה את קבצי הספרייה',
           ),
         ),
+        directoryPurpose: 'library.setup-import',
       );
       folder = path == null ? null : DirectoryPackageFolder(path);
     }
@@ -297,6 +326,7 @@ class _LibrarySetupDialogContentState
         linuxOptions: kModalLinuxOptions,
         dialogTitle: context.settingsText('בחר את תיקיית הספרייה הקיימת'),
       ),
+      directoryPurpose: 'library.setup-existing',
     );
     if (folder == null || !mounted) return;
     final hasDb = await File(
@@ -402,9 +432,7 @@ class _LibrarySetupDialogContentState
     final packages = scan.packages;
     if (packages != null) {
       return context.settingsText(
-        packages.index == null
-            ? 'נמצאה ספרייה מקבצים שהורדו (גרסה {version})'
-            : 'נמצאה ספרייה מקבצים שהורדו (גרסה {version}), כולל אינדקס חיפוש מוכן',
+        packages.index == null ? 'נמצאה ספרייה מקבצים שהורדו (גרסה {version})' : 'נמצאה ספרייה מקבצים שהורדו (גרסה {version}), כולל אינדקס חיפוש מוכן',
         args: {'version': packages.version},
       );
     }
@@ -565,10 +593,64 @@ class _LibrarySetupDialogContentState
     }
   }
 
+  /// אחרי שהספרייה הותקנה: הורדת המסד הרשמי שסומן, או התקנת החבילה שלו
+  /// מתיקיית המקור. רץ ברקע — הדיאלוג נסגר בלי להמתין.
+  void _startOfficialInstall() {
+    final entry = _companionOfficial;
+    if (entry == null) return;
+    if (_action == _LibraryAction.download && _alsoDownloadOfficial) {
+      unawaited(
+        (debugDownloadOfficial ??
+                AttachedLibraryUpdateService.instance.downloadOfficial)(entry)
+            .catchError((Object e) {
+              debugPrint('[LibrarySetup] official download failed: $e');
+            }),
+      );
+      return;
+    }
+    final folder = _source?.source?.folder;
+    if (_action != _LibraryAction.chooseFolder || folder == null) return;
+    final name = entry.offlinePackageName!;
+    unawaited(
+      () async {
+        final files = await folder.list();
+        if (!files.any((file) => offlineArchiveNameOf(file.name) == name)) {
+          return;
+        }
+        final importer =
+            debugImportOfficialPackage ??
+            AttachedLibraryUpdateService
+                .instance
+                .importOfflinePackageFromFolder;
+        final result = await importer(folder, name);
+        final message = AttachedLibrariesBloc.packageMessage(result);
+        if (result == OfficialPackageResult.installed ||
+            result == OfficialPackageResult.alreadyInstalled) {
+          UiSnack.show(message);
+        } else {
+          UiSnack.showError(message);
+        }
+      }().catchError((Object e) {
+        debugPrint('[LibrarySetup] official package import failed: $e');
+      }),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return BlocConsumer<EmptyLibraryBloc, EmptyLibraryState>(
       listener: (context, state) async {
+        if (state is EmptyLibraryError && state.errorMessage != null) {
+          final bloc = context.read<EmptyLibraryBloc>();
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || !identical(bloc.state, state)) return;
+            final errorContext = _errorAnchor.currentContext;
+            if (errorContext != null) {
+              unawaited(Scrollable.ensureVisible(errorContext));
+            }
+          });
+          return;
+        }
         if (state is! EmptyLibraryDirectorySelected) return;
         // שימוש במקום אינו מעביר קבצים — הספרייה הישנה נשארת ואינה נמחקת,
         // והאינדקס נקבע לפי השורש של התיקייה שנבחרה.
@@ -597,6 +679,7 @@ class _LibrarySetupDialogContentState
           );
         }
         if (relocating) await _deleteOldAfterRelocation();
+        _startOfficialInstall();
         if (!context.mounted) return;
         final report = state.importReport;
         if (report != null && report.missing.isNotEmpty) {
@@ -615,10 +698,15 @@ class _LibrarySetupDialogContentState
             scrollable: true,
             icon: FluentIcons.checkmark_circle_24_regular,
             title: context.settingsText('הספרייה הותקנה'),
+            // ההתקנה כבר הצליחה: גם X ו-Escape מחזירים true.
+            onClose: close,
+            dismissResult: true,
             onConfirm: close,
             handleEnterKey: true,
             actions: [
-              ActionButton.recommended(
+              // הפוקוס נשאר בדיאלוג כשהגוף שלו מתחלף, כדי ש-Escape יגיע אליו.
+              ActionButton.neutral(
+                autofocus: true,
                 text: context.settingsText('סגור'),
                 onPressed: close,
               ),
@@ -773,12 +861,16 @@ class _LibrarySetupDialogContentState
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (state is EmptyLibraryError && state.errorMessage != null)
+          Semantics(
+            key: _errorAnchor,
+            liveRegion: true,
+            child: MoveContentsWarning(text: state.errorMessage!),
+          ),
         SettingsCard(
           title: context.settingsText('פעולה'),
           subtitle: context.settingsText(
-            _hasLibrary
-                ? 'בחר כיצד לעדכן או להעביר את הספרייה, ולאחר מכן אשר'
-                : 'בחר להוריד את הספרייה מהאינטרנט, להצביע על ספרייה קיימת או לייבא אותה',
+            _hasLibrary ? 'בחר כיצד לעדכן או להעביר את הספרייה, ולאחר מכן אשר' : 'בחר להוריד את הספרייה מהאינטרנט, להצביע על ספרייה קיימת או לייבא אותה',
           ),
           children: _hasLibrary
               ? [
@@ -794,17 +886,24 @@ class _LibrarySetupDialogContentState
                   if (_inPlaceSupported) useInPlaceOption,
                   // הורדה/ייבוא מחליפים את הספרייה הקיימת — מקובצים תחת
                   // מקטע נפרש כדי להבליט שהן פעולות מחיקה-והחלפה.
-                  ExpandableSection(
-                    title: context.settingsText('החלפת הספרייה בספרייה אחרת'),
-                    subtitle: context.settingsText(
-                      'הספרייה הקיימת תוחלף (עם גיבוי אוטומטי עד להצלחה)',
-                    ),
+                  ExpandableCard(
+                    wrapInCard: false,
                     isExpanded:
                         _replaceExpanded ||
                         downloadSelected ||
                         chooseFolderSelected,
-                    onTap: () =>
-                        setState(() => _replaceExpanded = !_replaceExpanded),
+                    header: ExpandableSettingsTile(
+                      title: context.settingsText('החלפת הספרייה בספרייה אחרת'),
+                      subtitle: context.settingsText(
+                        'הספרייה הקיימת תוחלף (עם גיבוי אוטומטי עד להצלחה)',
+                      ),
+                      isExpanded:
+                          _replaceExpanded ||
+                          downloadSelected ||
+                          chooseFolderSelected,
+                      onTap: () =>
+                          setState(() => _replaceExpanded = !_replaceExpanded),
+                    ),
                     children: [downloadOption, chooseFolderOption],
                   ),
                 ]
@@ -814,6 +913,24 @@ class _LibrarySetupDialogContentState
                   chooseFolderOption,
                 ],
         ),
+        if (downloadSelected && !_hasLibrary && _companionOfficial != null)
+          CheckboxListTile(
+            value: _alsoDownloadOfficial,
+            onChanged: (value) =>
+                setState(() => _alsoDownloadOfficial = value ?? false),
+            controlAffinity: ListTileControlAffinity.leading,
+            title: Text(
+              context.settingsText(
+                'הורד גם את {name}',
+                args: {'name': _companionOfficial!.displayName},
+              ),
+            ),
+            subtitle: Text(
+              context.settingsText(
+                'מסד ספרים רשמי נוסף. יותקן אחרי שהספרייה תותקן.',
+              ),
+            ),
+          ),
         if (chooseFolderSelected && source != null)
           _SourceComponents(
             found: _foundFiles(source),
@@ -843,8 +960,6 @@ class _LibrarySetupDialogContentState
               '"ניקוי מטמון" בהגדרות המכשיר ימחק ממנה את הספרייה.',
             ),
           ),
-        if (state is EmptyLibraryError && state.errorMessage != null)
-          MoveContentsWarning(text: state.errorMessage!),
         if (downloadSelected && downloadDisabled != null)
           MoveContentsWarning(text: downloadDisabled),
       ],

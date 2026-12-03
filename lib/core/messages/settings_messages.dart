@@ -26,6 +26,31 @@ abstract class SettingsMessages {
       'הספרייה הועברה, אך חלק מהקבצים הישנים לא נמחקו. ניתן למחוק אותם '
       'ידנית מהמיקום הישן.';
 
+  // ── תיקיות אישיות (custom_folders_bloc) ─────────────────────────────────
+
+  static String customFolderBooksChanged(int added, int updated) =>
+      '$added ספרים נוספו, $updated עודכנו';
+
+  static String customFolderFailedCount(int failed) => 'כשל: $failed';
+
+  static const String customFolderAddedNoNewBooks =
+      'התיקייה נוספה. לא נמצאו ספרים חדשים.';
+
+  static const String customFolderRemovedWithBooks =
+      'התיקייה והספרים הוסרו מהתוכנה.';
+
+  static const String customFolderRemovedKeptBooks =
+      'התיקייה הוסרה. הספרים נשארו בתוכנה.';
+
+  static const String customFolderContentRescanned =
+      'תוכן הספרים נסרק ועודכן.\nמעתה הספרים ייקראו ישירות מהקבצים.';
+
+  static String customFolderScanDone(int added, int updated) =>
+      'הסריקה הושלמה: $added ספרים נוספו, $updated עודכנו';
+
+  static const String customFolderScanNoNewBooks =
+      'הסריקה הושלמה. לא נמצאו ספרים חדשים.';
+
   // ── סיסמת מצב מוגן (safer_mode_password_dialog) ────────────────────────
 
   static const String passwordRequired = 'נא להזין סיסמה';
@@ -220,6 +245,10 @@ abstract class SettingsMessages {
   static const String perBookSettingsResetFailed =
       'איפוס ההגדרות האישיות של הספרים נכשל';
 
+  // ── איתור מותאם אישית (find_ref_personal_order_tile) ───────────────────
+
+  static const String findRefPersonalOrderReset = 'האיתור חזר לסדר הרגיל';
+
   // ── קטלוג חיצוני (external_catalog_settings_helper) ────────────────────
 
   static const String noCatalogNoExternalBooks =
@@ -261,6 +290,26 @@ abstract class SettingsMessages {
   static String attachedUpdateInstalled(String name, int version) =>
       'המסד "$name" עודכן לגרסה $version';
   static const String attachedLibrariesRescanned = 'המסדים נבדקו מחדש';
+  static String officialLibraryInstalled(String name) =>
+      'המסד הרשמי "$name" הותקן';
+  static String officialLibraryIntegrityMismatch(String name) =>
+      'המסד "$name" שונה מהגרסה הרשמית ולא יעודכן. נדרשת הורדה מלאה בהגדרות.';
+  static const String officialPackageInstalled = 'המסד הרשמי הותקן מהחבילה';
+  static const String officialPackageAlreadyInstalled =
+      'גרסה זו של המסד הרשמי כבר מותקנת';
+  static const String officialPackageNotPackage =
+      'הקובץ אינו חבילה לא-מקוונת של מסד רשמי';
+  static const String officialPackageBadSignature =
+      'החבילה אינה חתומה בחתימה הרשמית ולא הותקנה';
+  static const String officialPackageCorrupt =
+      'המסד שבחבילה פגום או שאינו תואם לחתימה, ולא הותקן';
+  static const String officialPackageOlder =
+      'החבילה מכילה גרסה ישנה מזו שמותקנת, ולא הותקנה';
+  static const String officialPackageNoSpace =
+      'אין מספיק מקום פנוי להתקנת המסד מהחבילה';
+  static const String officialPackageFailed = 'התקנת המסד מהחבילה נכשלה';
+  static String droppedOfficialPackageRejected(String file, String reason) =>
+      'החבילה $file לא הותקנה ונשארה במקומה: $reason';
   static String attachedLibraryError(Object error) =>
       'שגיאה בטיפול במסד: $error';
 

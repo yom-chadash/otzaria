@@ -111,17 +111,23 @@ class PendingReportStore {
     String? whereField,
     Object? equals,
     int? limit,
+    int? afterId,
   }) async {
+    if (afterId != null && afterId < 0) {
+      throw ArgumentError('Invalid queue cursor');
+    }
     final db = await _database.database;
     final rows = db.select(
       'SELECT id, kind, payload_json, created_at FROM pending_reports '
       'WHERE ${_kindPredicate(additionalKind)}'
       '${whereField == null ? '' : ' AND json_extract(payload_json, ?) = ?'}'
+      '${afterId == null ? '' : ' AND id > ?'}'
       ' ORDER BY id LIMIT ?',
       [
         kind,
         ?additionalKind,
         if (whereField != null) ...['\$.$whereField', equals],
+        ?afterId,
         limit ?? -1,
       ],
     );
@@ -291,12 +297,14 @@ class PendingReportStore {
     int id,
     Map<String, dynamic> payload, {
     String? kind,
+    String? expectedPayloadId,
   }) async {
     final db = await _database.database;
     db.execute(
       'UPDATE pending_reports SET payload_json = ?'
-      '${kind == null ? '' : ', kind = ?'} WHERE id = ?',
-      [jsonEncode(payload), ?kind, id],
+      '${kind == null ? '' : ', kind = ?'} WHERE id = ?'
+      '${expectedPayloadId == null ? '' : _payloadIdPredicate}',
+      [jsonEncode(payload), ?kind, id, ?expectedPayloadId],
     );
   }
 
@@ -309,14 +317,59 @@ class PendingReportStore {
     return rows.first.values.first as int;
   }
 
-  Future<void> deleteIds(Iterable<int> ids) async {
+  /// סופר את הדיווחים ומאתר רשומות להחלפה מאותה תמונת מצב, בלי להעביר תוכן.
+  Future<({int keptCount, List<int> matchingIds})> readHistorySummary(
+    String kind, {
+    ({String field, String value})? matchId,
+    String? rejectionField,
+  }) async {
+    final counted = rejectionField == null
+        ? 'COUNT(*)'
+        : 'COUNT(*) FILTER (WHERE json_extract(payload_json, ?) IS NULL)';
+    final matching = matchId == null
+        ? 'NULL'
+        : '''json_group_array(id) FILTER (
+          WHERE json_type(payload_json, ?) = 'text'
+            AND json_extract(payload_json, ?) = ?
+        )''';
+    final db = await _database.database;
+    final row = db.select(
+      'SELECT $counted AS kept_count, $matching AS matching_ids '
+      'FROM pending_reports WHERE kind = ?',
+      [
+        if (rejectionField != null) '\$.$rejectionField',
+        if (matchId != null) ...[
+          '\$.${matchId.field}',
+          '\$.${matchId.field}',
+          matchId.value,
+        ],
+        kind,
+      ],
+    ).single;
+    final ids = row['matching_ids'] as String?;
+    return (
+      keptCount: row['kept_count'] as int,
+      matchingIds: ids == null
+          ? const <int>[]
+          : (jsonDecode(ids) as List).cast<int>(),
+    );
+  }
+
+  static const _payloadIdPredicate =
+      " AND json_extract(payload_json, '\$.id') = ?";
+
+  Future<void> deleteIds(
+    Iterable<int> ids, {
+    String? expectedPayloadId,
+  }) async {
     final list = ids.toList();
     if (list.isEmpty) return;
     final db = await _database.database;
     final placeholders = List.filled(list.length, '?').join(',');
     db.execute(
-      'DELETE FROM pending_reports WHERE id IN ($placeholders)',
-      list,
+      'DELETE FROM pending_reports WHERE id IN ($placeholders)'
+      '${expectedPayloadId == null ? '' : _payloadIdPredicate}',
+      [...list, ?expectedPayloadId],
     );
   }
 

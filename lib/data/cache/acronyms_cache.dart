@@ -2,42 +2,12 @@ import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
 import 'package:otzaria/attached_libraries/repository/attached_library_registry.dart';
-import 'package:otzaria/data/cache/acronym_cache_data.dart';
+import 'package:otzaria/book_aliases/book_aliases.dart';
 import 'package:otzaria/data/data_providers/sqlite_data_provider.dart';
 import 'package:otzaria/find_ref/repository/find_ref_db_isolate.dart';
 import 'package:otzaria/migration/database/untrusted_database.dart';
 import 'package:otzaria/models/book_source.dart';
 import 'package:otzaria/utils/text/text_manipulation.dart';
-
-/// קבוצת-על ממוינת של מזהי ספרים שכינוי שלהם עלול להתאים לשאילתה.
-/// הבדיקה היא חיפוש בינארי — ללא הקצאות, כדי שתרוץ פעם אחת לכל ספר בכל הקלדה.
-class AcronymCandidateBooks {
-  const AcronymCandidateBooks._(this._sortedBookIds);
-
-  final Int32List _sortedBookIds;
-
-  /// האם ייתכן שכינוי של [bookId] מתאים לשאילתה. ההכרעה נשארת בידי הקורא —
-  /// זו קבוצת-על.
-  bool contains(int bookId) {
-    var low = 0;
-    var high = _sortedBookIds.length - 1;
-    while (low <= high) {
-      final mid = (low + high) >> 1;
-      final value = _sortedBookIds[mid];
-      if (value == bookId) return true;
-      if (value < bookId) {
-        low = mid + 1;
-      } else {
-        high = mid - 1;
-      }
-    }
-    return false;
-  }
-
-  /// בדיקות בלבד — מספר הספרים שנותרו לסריקה.
-  @visibleForTesting
-  int get length => _sortedBookIds.length;
-}
 
 /// In-memory cache for the `book_acronym` table, used for matching
 /// book acronyms and alternative titles (FindRef, library book search).
@@ -54,17 +24,19 @@ class AcronymsCache {
 
   /// מונה דורות לזיהוי [clear] שקרה במהלך טעינה.
   int _generation = 0;
+  int _revision = 0;
 
-  final Map<int, List<String>> _acronymsByBookId = <int, List<String>>{};
-  final Map<int, Set<String>> _quotedWordsByBookId = <int, Set<String>>{};
+  /// משתנה כשכינויי הספרים משתנים, כולל השלמת טעינה של מסד מצורף.
+  int get revision => _revision;
 
-  /// אינדקס ביגרמים: לכל צמד תווים סמוכים שמופיע במונח כלשהו — מזהי הספרים
-  /// שלהם יש מונח כזה, ממוינים. המפתח הוא `(תו ראשון << 16) | תו שני`.
-  final Map<int, Int32List> _bookIdsByBigram = <int, Int32List>{};
-
-  static final AcronymCandidateBooks _noCandidates = AcronymCandidateBooks._(
-    Int32List(0),
+  static const _empty = AcronymCacheData(
+    acronymsByBookId: {},
+    bookIdsByBigram: {},
+    rowCount: 0,
   );
+
+  /// כינויי הקטלוג הרשמי ואינדקס הביגרמים שלהם.
+  AcronymCacheData _official = _empty;
 
   /// כינויי ספרי המסדים המצורפים, לפי slug — מרחב id נפרד לכל מסד.
   final Map<String, Map<int, List<String>>> _attachedAcronyms = {};
@@ -73,20 +45,39 @@ class AcronymsCache {
 
   bool get isLoaded => _isLoaded;
 
+  /// זהות תמונת הכינויים הרשמית, ללא טעינות של מסדים מצורפים.
+  Object get officialSnapshot => _official;
+
   /// Returns all normalized acronyms for a given book ID.
   /// כל ערך כבר עבר [normalizeForFindRefMatch] בעת הטעינה.
-  List<String>? getAcronymsForBook(int bookId) => _acronymsByBookId[bookId];
+  List<String>? getAcronymsForBook(int bookId) =>
+      _official.acronymsByBookId[bookId];
 
   /// ראו [AcronymCacheData.quotedWordsByBookId]. רק לקטלוג הרשמי.
   Set<String> quotedWordsForBook(int bookId) =>
-      _quotedWordsByBookId[bookId] ?? const <String>{};
+      _official.quotedWordsByBookId[bookId] ?? const <String>{};
 
-  /// הכינויים של ספר [bookId] במסד של [source]. לספר אישי אין כינויים.
+  /// הכינויים המילוליים של ספר [bookId] במסד של [source]. לספר אישי אין.
   List<String>? acronymsFor(BookSource source, int bookId) => switch (source) {
-    OfficialBookSource() => _acronymsByBookId[bookId],
+    OfficialBookSource() => _official.acronymsByBookId[bookId],
     AttachedBookSource(:final slug) => _attachedAcronyms[slug]?[bookId],
     UserBookSource() => null,
   };
+
+  /// כללי הכינויים הנגזרים של המסד הראשי; חלים גם על ספרים אישיים ומצורפים.
+  BookAliasRules get aliasRules => _official.aliasRules.isEmpty
+      ? BookAliasRules.legacy
+      : _official.aliasRules;
+
+  /// כל הכינויים של ספר לחיפוש — המילוליים של המסד שלו ואחריהם הנגזרים מכותרתו
+  /// ([bookAliasesOf]). כך מקבל כינויים גם ספר אישי, ספר בלי מזהה ומסד מצורף
+  /// בלי טבלת `book_acronym`.
+  List<String> aliasesFor(BookSource source, int? bookId, String title) =>
+      bookAliasesForTitle(
+        bookId == null ? null : acronymsFor(source, bookId),
+        title,
+        aliasRules,
+      );
 
   /// כל הכינויים של מסד מצורף, או `null` כשלא נטענו. מוחלף בכל טעינה מחדש.
   Map<int, List<String>>? attachedAcronymsOf(String slug) =>
@@ -131,6 +122,7 @@ class AcronymsCache {
             ).timeout(AttachedLibraryRegistry.openTimeout);
             if (myGen != _attachedGeneration) return;
             _attachedAcronyms[library.slug] = terms;
+            if (terms.isNotEmpty) _revision++;
             _attachedRetryAfter.remove(library.slug);
           } catch (e) {
             debugPrint('[AcronymsCache] ${library.slug} acronyms skipped: $e');
@@ -146,6 +138,7 @@ class AcronymsCache {
   /// שוכח את כינויי המסדים המצורפים; הם נטענים שוב בגישה הבאה.
   void clearAttached() {
     _attachedGeneration++;
+    _revision++;
     _attachedAcronyms.clear();
     _attachedRetryAfter.clear();
     _attachedLoading = null;
@@ -164,55 +157,36 @@ class AcronymsCache {
         "AND name = 'book_acronym'",
       );
       if (hasTable.isEmpty) return const {};
-      final rows = db.select('SELECT bookId, term FROM book_acronym');
-      return buildAcronymCacheData([
-        for (final row in rows)
-          if (row['bookId'] is int && row['term'] is String)
-            (row['bookId'] as int, row['term'] as String),
-      ]).acronymsByBookId;
+      return collectBookAliasTerms(
+        [
+          for (final row in db.select('SELECT bookId, term FROM book_acronym'))
+            if (row['bookId'] case final int bookId)
+              if (row['term'] case final String term) (bookId, term),
+        ],
+        normalizeForFindRefMatch,
+        withQuotedWords: false,
+      ).aliasesByBookId;
     } finally {
       db.close();
     }
   }
 
-  /// קבוצת-על של הספרים שכינוי שלהם עלול להתאים ל-[normalizedQuery] — בזהות,
-  /// בתחילית או בהכלה. `null` פירושו "אין צמצום, סרוק את כל הספרים".
-  ///
-  /// המסננת אינה מחמיצה: כל שלוש צורות ההתאמה דורשות מונח **שמכיל** את
-  /// השאילתה, ומונח כזה מכיל בהכרח כל ביגרם שלה — ולכן הספר מופיע בכל רשימות
-  /// הביגרמים, כולל הנדירה שבהן. שאילתה קצרה מ-2 תווים אינה ניתנת לאינדוקס.
-  AcronymCandidateBooks? candidatesFor(String normalizedQuery) {
-    // אינדקס ריק מול מונחים קיימים — נפילה לסריקה מלאה. קבוצה ריקה כאן
-    // הייתה משתיקה כל התאמת כינויים, בלי שגיאה.
-    if (!_isLoaded || _bookIdsByBigram.isEmpty) return null;
-    if (normalizedQuery.length < 2) return null;
-
-    Int32List? rarestBookIds;
-    for (var i = 0; i + 1 < normalizedQuery.length; i++) {
-      final bookIds =
-          _bookIdsByBigram[_bigramKey(
-            normalizedQuery.codeUnitAt(i),
-            normalizedQuery.codeUnitAt(i + 1),
-          )];
-      // ביגרם שאינו במאגר — אף מונח אינו מכיל את השאילתה.
-      if (bookIds == null) return _noCandidates;
-      if (rarestBookIds == null || bookIds.length < rarestBookIds.length) {
-        rarestBookIds = bookIds;
-      }
-    }
-    return AcronymCandidateBooks._(rarestBookIds!);
-  }
+  /// ראו [AcronymCacheData.candidatesFor]; `null` גם כשהקאש עוד לא נטען.
+  AcronymCandidateBooks? candidatesFor(String normalizedQuery) =>
+      _isLoaded ? _official.candidatesFor(normalizedQuery) : null;
 
   Future<void> warmUp() async {
     if (_isLoaded) return;
     if (_loadingFuture != null) return _loadingFuture;
 
-    _loadingFuture = _loadInternal();
-
+    final loading = _loadInternal();
+    _loadingFuture = loading;
     try {
-      await _loadingFuture;
+      await loading;
     } finally {
-      _loadingFuture = null;
+      // clear() may have started a newer generation while this one awaited.
+      // Never detach that newer in-flight load.
+      if (identical(_loadingFuture, loading)) _loadingFuture = null;
     }
   }
 
@@ -222,9 +196,7 @@ class AcronymsCache {
     if (repository == null) {
       debugPrint('[AcronymsCache] DB not initialized; skipping warmup');
       if (myGen == _generation) {
-        _acronymsByBookId.clear();
-        _bookIdsByBigram.clear();
-        _quotedWordsByBookId.clear();
+        _official = _empty;
         _isLoaded = false;
       }
       return;
@@ -235,62 +207,44 @@ class AcronymsCache {
           .getBookAcronymCache();
 
       if (myGen != _generation) return;
-      _acronymsByBookId
-        ..clear()
-        ..addAll(data.acronymsByBookId);
-      _bookIdsByBigram
-        ..clear()
-        ..addAll(data.bookIdsByBigram);
-      _quotedWordsByBookId
-        ..clear()
-        ..addAll(data.quotedWordsByBookId);
+      _official = data;
       _isLoaded = true;
+      _revision++;
       debugPrint(
-        '[AcronymsCache] Loaded ${data.rowCount} acronyms for ${_acronymsByBookId.length} books',
+        '[AcronymsCache] Loaded ${data.rowCount} acronyms for ${data.acronymsByBookId.length} books',
       );
     } catch (e) {
       debugPrint('[AcronymsCache] Warmup failed: $e');
       // לא מסמנים loaded: כשל זמני (למשל DB locked בעלייה) יאופשר retry
       // ב-warmUp הבא, במקום ראשי-תיבות ריקים לכל ה-session.
       if (myGen == _generation) {
-        _acronymsByBookId.clear();
-        _bookIdsByBigram.clear();
-        _quotedWordsByBookId.clear();
+        _official = _empty;
       }
     }
   }
 
   void clear() {
     _generation++;
-    _attachedGeneration++;
-    _attachedAcronyms.clear();
-    _attachedRetryAfter.clear();
-    _attachedLoading = null;
-    _acronymsByBookId.clear();
-    _bookIdsByBigram.clear();
-    _quotedWordsByBookId.clear();
+    clearAttached();
+    _official = _empty;
     _isLoaded = false;
     _loadingFuture = null;
   }
 
   @visibleForTesting
-  void setAcronymsForTesting(Map<int, List<String>> rawTermsByBookId) {
+  void setAcronymsForTesting(
+    Map<int, List<String>> rawTermsByBookId, {
+    BookAliasRules aliasRules = BookAliasRules.empty,
+  }) {
     final data = buildAcronymCacheData(
       rawTermsByBookId.entries.expand(
         (entry) => entry.value.map((term) => (entry.key, term)),
       ),
+      normalizeForFindRefMatch,
+      aliasRules: aliasRules,
     );
-    _acronymsByBookId
-      ..clear()
-      ..addAll(data.acronymsByBookId);
-    _bookIdsByBigram
-      ..clear()
-      ..addAll(data.bookIdsByBigram);
-    _quotedWordsByBookId
-      ..clear()
-      ..addAll(data.quotedWordsByBookId);
+    _official = data;
     _isLoaded = true;
+    _revision++;
   }
 }
-
-int _bigramKey(int first, int second) => (first << 16) | second;

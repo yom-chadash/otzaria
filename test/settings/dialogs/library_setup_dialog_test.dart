@@ -6,11 +6,13 @@ import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show LogicalKeyboardKey;
+import 'package:flutter/services.dart'
+    show LogicalKeyboardKey, MethodChannel, MissingPluginException;
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria/library_update/services/library_access_gate.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:otzaria/attached_libraries/repository/update/official_offline_package.dart';
 import 'package:otzaria/core/ui_snack.dart';
 import 'package:otzaria/core/windowing/dialog_owner.dart';
 import 'package:otzaria/data/constants/database_constants.dart';
@@ -54,6 +56,7 @@ Widget _host(void Function(BuildContext) onOpen) => MaterialApp(
 Future<void> _openSetup(
   WidgetTester tester, {
   String defaultTargetPath = '/default/library',
+  ValueChanged<bool>? onResult,
 }) async {
   await tester.binding.setSurfaceSize(const Size(1200, 900));
   addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -62,7 +65,7 @@ Future<void> _openSetup(
       (ctx) => showLibrarySetupDialog(
         context: ctx,
         defaultTargetPath: defaultTargetPath,
-      ),
+      ).then((result) => onResult?.call(result)),
     ),
   );
   await tester.tap(find.text('פתח'));
@@ -129,6 +132,16 @@ _FolderFilePickerPlatform _installFolderFilePicker(String folder) {
   final previousOwner = DialogOwner.hwnd();
   final picker = _FolderFilePickerPlatform(folder);
   FilePickerPlatform.instance = picker;
+  if (Platform.isMacOS) {
+    const channel = MethodChannel('miguelruivo.flutter.plugins.filepicker');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'dir') return picker.getDirectoryPath();
+      throw MissingPluginException();
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+  }
   // ב-Windows הבורר דורש חלון מארח, גם כשהבורר עצמו מדומה.
   DialogOwner.mainWindowHwnd = 7;
   addTearDown(() {
@@ -299,7 +312,16 @@ void main() {
         ),
       );
       expect(tile.leading, isNotNull);
-      expect(find.byType(Checkbox), findsNothing);
+      expect(
+        find.descendant(
+          of: find.ancestor(
+            of: find.text('הורדת הספרייה'),
+            matching: find.byType(ListTile),
+          ),
+          matching: find.byType(Checkbox),
+        ),
+        findsNothing,
+      );
     });
 
     testWidgets('כפתור "אישור" פעיל בהורדה כשיש יעד ברירת מחדל', (
@@ -313,6 +335,58 @@ void main() {
     testWidgets('כפתור "אישור" מושבת כשאין יעד', (tester) async {
       await _openSetup(tester, defaultTargetPath: '');
       expect(_actionOnPressed(tester, 'אישור'), isNull);
+    });
+  });
+
+  group('"הורד גם את מחברי זמננו"', () {
+    late _RecordingDownloadBloc bloc;
+    final requested = <String>[];
+
+    setUp(() async {
+      await Settings.init(cacheProvider: MemoryCacheProvider());
+      requested.clear();
+      debugCreateLibrarySetupBloc = () => bloc = _RecordingDownloadBloc();
+      debugDownloadOfficial = (entry) async => requested.add(entry.libraryId);
+    });
+    tearDown(() {
+      debugCreateLibrarySetupBloc = null;
+      debugDownloadOfficial = null;
+    });
+
+    Future<void> confirm(WidgetTester tester) async {
+      _actionOnPressed(tester, 'אישור')!();
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('לא מסומנת כברירת מחדל, ובלי סימון אין הורדה', (tester) async {
+      await _openSetup(tester);
+      expect(find.text('הורד גם את מחברי זמננו'), findsOneWidget);
+      expect(
+        tester.widget<CheckboxListTile>(find.byType(CheckboxListTile)).value,
+        isFalse,
+      );
+      await confirm(tester);
+      expect(bloc.targets, [p.join('/default/library', 'books')]);
+      expect(requested, isEmpty);
+    });
+
+    testWidgets('מסומנת: המסד מורד אחרי שהספרייה הותקנה', (tester) async {
+      await _openSetup(tester);
+      await tester.ensureVisible(find.byType(CheckboxListTile));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(CheckboxListTile));
+      await tester.pumpAndSettle();
+      expect(requested, isEmpty);
+      await confirm(tester);
+      expect(bloc.targets, hasLength(1));
+      expect(requested, ['otzaria.zmanenu']);
+    });
+
+    testWidgets('מוצגת רק ליד הורדת הספרייה', (tester) async {
+      await _openSetup(tester);
+      await tester.tap(find.text('בחירת תיקייה מהמחשב'));
+      await tester.pumpAndSettle();
+      expect(find.byType(CheckboxListTile), findsNothing);
     });
   });
 
@@ -798,9 +872,17 @@ void main() {
       await temp.delete(recursive: true);
     });
 
-    Future<void> pickFolder(WidgetTester tester, PackageFolder folder) async {
+    Future<void> pickFolder(
+      WidgetTester tester,
+      PackageFolder folder, {
+      ValueChanged<bool>? onResult,
+    }) async {
       debugPickAndroidSourceFolder = () async => folder;
-      await _openSetup(tester, defaultTargetPath: p.join(temp.path, 'lib'));
+      await _openSetup(
+        tester,
+        defaultTargetPath: p.join(temp.path, 'lib'),
+        onResult: onResult,
+      );
       await _select(tester, 'בחירת תיקייה מהמחשב');
       await tester.ensureVisible(find.text('בחר תיקייה'));
       await tester.runAsync(() async {
@@ -958,16 +1040,24 @@ void main() {
         }
       }
 
-      await pickFolder(
-        tester,
-        _MemoryFolder('x', {
-          DatabaseConstants.databaseFileName: utf8.encode('db'),
-          DatabaseConstants.lexicalDatabaseFileName: utf8.encode('lex'),
-        }),
-      );
+      const packageName = 'zmanenu-offline.tar.zst';
+      final folder = _MemoryFolder('x', {
+        DatabaseConstants.databaseFileName: utf8.encode('db'),
+        DatabaseConstants.lexicalDatabaseFileName: utf8.encode('lex'),
+        '$packageName.part-000': [1],
+        '$packageName.part-001': [2],
+      });
+      final imported = <(PackageFolder, String)>[];
+      debugImportOfficialPackage = (source, name) async {
+        imported.add((source, name));
+        return OfficialPackageResult.installed;
+      };
+      addTearDown(() => debugImportOfficialPackage = null);
+      await pickFolder(tester, folder);
       await tester.tap(find.text('אישור'));
       await pumpUntil(() => find.text('הספרייה הותקנה').evaluate().isNotEmpty);
 
+      expect(imported, [(folder, packageName)]);
       expect(find.text('הספרייה הותקנה'), findsOneWidget);
       expect(find.text('הותקנו'), findsOneWidget);
       expect(find.text('חסרים'), findsOneWidget);
@@ -987,7 +1077,54 @@ void main() {
       await tester.tap(find.text('סגור'));
       await tester.pumpAndSettle();
       expect(find.text('הספרייה הותקנה'), findsNothing);
+      await tester.pump(const Duration(seconds: 7));
+      await tester.pumpAndSettle();
     });
+
+    for (final exit in ['Escape', 'X']) {
+      testWidgets('סגירת הסיכום ב-$exit מחזירה שההתקנה הצליחה', (tester) async {
+        EmptyLibraryBloc.tempRootOverride = temp.path;
+        debugCreateLibrarySetupBloc = () => EmptyLibraryBloc(
+          verifyDatabase: verifyFixtureDatabase,
+          downloadSpaceChecker: (_) async => null,
+          packageImporter: LibraryPackageImporter(
+            rawRunner: (job, {required onProgress, required cancel}) =>
+                extractRawAssetJob(
+                  job,
+                  openZstd: () => throw StateError('אין נכס דחוס'),
+                  onProgress: onProgress,
+                ),
+            diskSpace: (_) async => DiskSpaceInfo.unknown,
+          ),
+        );
+        bool? result;
+        await pickFolder(
+          tester,
+          _MemoryFolder('x', {
+            DatabaseConstants.databaseFileName: utf8.encode('db'),
+          }),
+          onResult: (value) => result = value,
+        );
+        await tester.tap(find.text('אישור'));
+        for (var i = 0; i < 300; i++) {
+          if (find.text('הספרייה הותקנה').evaluate().isNotEmpty) break;
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+        expect(find.text('הספרייה הותקנה'), findsOneWidget);
+
+        if (exit == 'Escape') {
+          await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        } else {
+          await tester.tap(find.byTooltip('סגור'));
+        }
+        await tester.pumpAndSettle();
+        expect(find.text('הספרייה הותקנה'), findsNothing);
+        expect(result, isTrue);
+      });
+    }
   });
 
   group('קובצי מסייע ההורדה', () {

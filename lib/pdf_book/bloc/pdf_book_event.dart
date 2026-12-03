@@ -27,14 +27,10 @@ class DocumentReady extends PdfBookEvent {
   final List<PdfOutlineNode>? outline;
   final int totalPages;
 
-  /// רוחב החלון של הקורא, למדיניות החלונית השמאלית; null — ברירת המחדל.
-  final double? screenWidth;
-
   const DocumentReady({
     required this.documentRef,
     this.outline,
     required this.totalPages,
-    this.screenWidth,
   });
 
   @override
@@ -42,7 +38,6 @@ class DocumentReady extends PdfBookEvent {
     documentRef,
     outline?.length,
     totalPages,
-    screenWidth,
   ];
 }
 
@@ -144,14 +139,20 @@ class ResetZoom extends PdfBookEvent {
 }
 
 /// Zoom to [zoom] around the document point [center] (fit page / fit width).
+/// [animate] is for the user's toggle; fitting after a relayout jumps.
 class FitZoom extends PdfBookEvent {
   final double zoom;
   final Offset center;
+  final bool animate;
 
-  const FitZoom({required this.zoom, required this.center});
+  const FitZoom({
+    required this.zoom,
+    required this.center,
+    this.animate = false,
+  });
 
   @override
-  List<Object?> get props => [zoom, center];
+  List<Object?> get props => [zoom, center, animate];
 }
 
 /// Set layout mode directly
@@ -184,16 +185,6 @@ class ToggleLeftPane extends PdfBookEvent {
 
   @override
   List<Object?> get props => [show];
-}
-
-/// Pin/unpin the left pane
-class TogglePinLeftPane extends PdfBookEvent {
-  final bool? pin;
-
-  const TogglePinLeftPane([this.pin]);
-
-  @override
-  List<Object?> get props => [pin];
 }
 
 /// Update sidebar width
@@ -284,7 +275,13 @@ class LoadPerBookSettings extends PdfBookEvent {
 
 /// Save per-book settings
 class SavePerBookSettings extends PdfBookEvent {
-  const SavePerBookSettings();
+  /// The zoom being animated to; the controller still has the old one.
+  final double? zoom;
+
+  const SavePerBookSettings({this.zoom});
+
+  @override
+  List<Object?> get props => [zoom];
 }
 
 /// Reset per-book settings

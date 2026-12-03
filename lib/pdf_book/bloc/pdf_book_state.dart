@@ -3,6 +3,7 @@ import 'package:otzaria/models/books.dart';
 import 'package:pdfrx/pdfrx.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/settings/services/per_book_settings_service.dart';
+import 'package:otzaria/theme/layout_tokens.dart';
 
 String _outlineNodeSignature(PdfOutlineNode n) =>
     '${n.title}|${n.dest?.pageNumber ?? -1}|[${n.children.map(_outlineNodeSignature).join(',')}]';
@@ -155,7 +156,6 @@ class PdfBookLoaded extends PdfBookState {
 
   // Panes
   final bool showLeftPane;
-  final bool pinLeftPane;
   final double sidebarWidth;
   final bool showRightPane;
   final double rightPaneWidth;
@@ -183,10 +183,9 @@ class PdfBookLoaded extends PdfBookState {
     this.showZoomBar = false,
     this.layoutMode = PdfLayoutMode.regularView,
     this.showLeftPane = false,
-    this.pinLeftPane = false,
     this.sidebarWidth = 300.0,
     this.showRightPane = false,
-    this.rightPaneWidth = 300.0,
+    this.rightPaneWidth = LayoutConstraints.commentaryPaneDefaultWidth,
     this.searchText = '',
     this.searchOptions = const {},
     this.alternativeWords = const {},
@@ -209,7 +208,6 @@ class PdfBookLoaded extends PdfBookState {
     bool? showZoomBar,
     PdfLayoutMode? layoutMode,
     bool? showLeftPane,
-    bool? pinLeftPane,
     double? sidebarWidth,
     bool? showRightPane,
     double? rightPaneWidth,
@@ -236,7 +234,6 @@ class PdfBookLoaded extends PdfBookState {
       showZoomBar: showZoomBar ?? this.showZoomBar,
       layoutMode: layoutMode ?? this.layoutMode,
       showLeftPane: showLeftPane ?? this.showLeftPane,
-      pinLeftPane: pinLeftPane ?? this.pinLeftPane,
       sidebarWidth: sidebarWidth ?? this.sidebarWidth,
       showRightPane: showRightPane ?? this.showRightPane,
       rightPaneWidth: rightPaneWidth ?? this.rightPaneWidth,
@@ -260,7 +257,6 @@ class PdfBookLoaded extends PdfBookState {
     showZoomBar,
     layoutMode,
     showLeftPane,
-    pinLeftPane,
     sidebarWidth,
     showRightPane,
     rightPaneWidth,

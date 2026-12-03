@@ -1,11 +1,13 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:otzaria/core/windowing/app_window_keys.dart';
 import 'package:otzaria/core/focus_repository.dart';
 import 'package:otzaria/core/windowing/runner_window_channel.dart';
 import 'package:otzaria/core/windowing/window_opener.dart';
+import 'package:otzaria/core/windowing/device_chrome.dart';
 import 'package:otzaria/core/windowing/window_fullscreen_cubit.dart';
 import 'package:otzaria/navigation/bloc/navigation_bloc.dart';
 import 'package:otzaria/navigation/bloc/navigation_event.dart';
@@ -25,6 +27,7 @@ import 'package:otzaria/text_book/bloc/text_book_event.dart';
 import 'package:otzaria/text_book/bloc/text_book_state.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/search/view/search_dialog.dart';
+import 'package:otzaria/app_report/view/app_report_dialog.dart';
 import 'package:otzaria/bookmarks/view/bookmark_screen.dart';
 import 'package:otzaria/bookmarks/view/save_group_bookmark_dialog.dart';
 import 'package:otzaria/history/view/history_screen.dart';
@@ -37,6 +40,8 @@ import 'package:otzaria/shortcuts/shortcut_validator.dart';
 import 'package:otzaria/utils/ui/fullscreen_helper.dart';
 import 'package:otzaria/settings/settings_exports.dart';
 import 'package:otzaria/plugins/services/plugin_runtime_dispatcher.dart';
+import 'package:otzaria/widgets/text/rtl_selection_shortcuts.dart';
+import 'package:otzaria/widgets/dialogs/dialog_teardown.dart';
 
 class KeyboardShortcuts extends StatefulWidget {
   final Widget child;
@@ -45,12 +50,30 @@ class KeyboardShortcuts extends StatefulWidget {
   /// פתיחת/סגירת דיאלוג חיפוש חדש דרך MainWindowScreen (מעקב `_isSearchOpen`).
   final VoidCallback? onNewSearchRequested;
 
+  /// בוחר את לשונית ההגדרות שתוצג במעבר למסך ההגדרות.
+  final SettingsScreenController? settingsController;
+
   const KeyboardShortcuts({
     super.key,
     required this.child,
     required this.onFindRefRequested,
     this.onNewSearchRequested,
+    this.settingsController,
   });
+
+  /// מפעיל קיצור מוגדר לפני ברירת מחדל של הקורא.
+  static bool handleConfiguredShortcut(BuildContext context, KeyEvent event) {
+    final state = context.findAncestorStateOfType<_KeyboardShortcutsState>();
+    if (state == null || !state._isActiveWindow || !state._isReadingScreen) {
+      return false;
+    }
+    final result = state._handleKeyEvent(
+      event,
+      state.context.read<SettingsBloc>().state.shortcuts,
+      includeFixedShortcuts: false,
+    );
+    return result == KeyEventResult.handled;
+  }
 
   @override
   State<KeyboardShortcuts> createState() => _KeyboardShortcutsState();
@@ -61,6 +84,9 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
 
   /// המקש שהפעיל קיצור דינמי; החזרות שלו (מקש מוחזק) לא יגיעו לטיפול המובנה.
   PhysicalKeyboardKey? _dynamicKey;
+
+  /// החץ שהפעיל קיצור מתוך עץ הפוקוס; החזרות שלו לא יעבירו פוקוס.
+  PhysicalKeyboardKey? _arrowShortcutKey;
 
   @override
   void initState() {
@@ -96,34 +122,64 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
         !route.isFirst &&
         route.popDisposition == RoutePopDisposition.doNotPop) {
       // תו שמסומן handled לא נכנס לשדה ב-Windows; חוסמים רק קיצורים.
-      return ShortcutHelper.shouldIgnoreWhileEditing(event) ||
-              _typesCharacterWithModifiers(event) ||
-              _isMacControlEditingEvent(event)
-          ? KeyEventResult.ignored
-          : KeyEventResult.handled;
+      final editing = ShortcutHelper.shouldIgnoreWhileEditing(
+        event,
+        preserveModifiedText: true,
+      );
+      return editing ? KeyEventResult.ignored : KeyEventResult.handled;
     }
     return _handleKeyEvent(event, context.read<SettingsBloc>().state.shortcuts);
   }
 
-  /// AltGr (Ctrl+Alt ב-Windows) או Option במק שמייצרים תו לשדה, כמו ₪ או ניקוד.
-  static bool _typesCharacterWithModifiers(KeyEvent event) =>
-      event.character != null &&
-      ShortcutHelper.isEditingText &&
-      !ShortcutHelper.isPlainCtrlOrCmdPressed &&
-      !HardwareKeyboard.instance.isMetaPressed;
-
-  // Cocoa מממש Ctrl+D/H רק אחרי שה-framework מחזיר ignored.
-  static bool _isMacControlEditingEvent(KeyEvent event) {
+  /// חץ בלי מקש צירוף, ומקש ששוחרר מאזור הקריאה, נבלעים בהעברת הפוקוס ובאזורי
+  /// הבחירה לפני ה-late handler, ולכן קיצור שהוקצה להם מופעל כאן.
+  KeyEventResult _handleScopedKeyEvent(FocusNode _, KeyEvent event) {
+    if (event is KeyRepeatEvent && event.physicalKey == _arrowShortcutKey) {
+      return KeyEventResult.handled;
+    }
+    if (event is! KeyRepeatEvent) _arrowShortcutKey = null;
     final keyboard = HardwareKeyboard.instance;
-    return ShortcutHelper.usesMacModifiers &&
-        ShortcutHelper.isEditingText &&
-        keyboard.isControlPressed &&
-        !keyboard.isMetaPressed &&
-        !keyboard.isAltPressed &&
-        !keyboard.isShiftPressed &&
-        (event.logicalKey == LogicalKeyboardKey.keyD ||
-            event.logicalKey == LogicalKeyboardKey.keyH);
+    if (event is! KeyDownEvent || !_isActiveWindow) {
+      return KeyEventResult.ignored;
+    }
+    // בקורא טקסט במסך מלא, Escape מגיע לכאן לפני ה-DismissIntent של WidgetsApp.
+    if (const SingleActivator(LogicalKeyboardKey.escape).accepts(
+          event,
+          keyboard,
+        ) &&
+        defaultTargetPlatform != TargetPlatform.android &&
+        defaultTargetPlatform != TargetPlatform.iOS &&
+        _isReadingScreen &&
+        context.read<WindowFullscreenCubit?>()?.state == true &&
+        context.read<TabsBloc>().state.activePane is TextBookTab) {
+      return _handleKeyEvent(
+        event,
+        context.read<SettingsBloc>().state.shortcuts,
+      );
+    }
+    if (ShortcutHelper.isEditingText ||
+        !(_focusArrows.any((arrow) => arrow.accepts(event, keyboard)) ||
+            (ShortcutValidator.isReleasedReaderKey(event) &&
+                !hasFocusedSelectableRegionSelection()))) {
+      return KeyEventResult.ignored;
+    }
+    final result = _handleKeyEvent(
+      event,
+      context.read<SettingsBloc>().state.shortcuts,
+    );
+    _arrowShortcutKey = result == KeyEventResult.handled
+        ? event.physicalKey
+        : null;
+    return result;
   }
+
+  /// החיצים ש-WidgetsApp ממפה להעברת פוקוס.
+  static const _focusArrows = [
+    SingleActivator(LogicalKeyboardKey.arrowLeft),
+    SingleActivator(LogicalKeyboardKey.arrowRight),
+    SingleActivator(LogicalKeyboardKey.arrowUp),
+    SingleActivator(LogicalKeyboardKey.arrowDown),
+  ];
 
   /// בעריכת טקסט השדה קודם, והקיצור הדינמי נבדק רק ב-late handler.
   KeyEventResult _handleEarlyKeyEvent(KeyEvent event) {
@@ -189,8 +245,9 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
   /// מטפל באירועי מקלדת ברמה הגלובלית - עובד גם כשיש TextField עם focus
   KeyEventResult _handleKeyEvent(
     KeyEvent event,
-    Map<String, String> shortcutSettings,
-  ) {
+    Map<String, String> shortcutSettings, {
+    bool includeFixedShortcuts = true,
+  }) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
 
     if (ShortcutHelper.shouldIgnoreWhileEditing(event)) {
@@ -209,6 +266,9 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
     final restoreClosedTabShortcut = shortcutOf(
       'key-shortcut-restore-closed-tab',
     );
+    final lastViewedTabShortcut = shortcutOf(
+      ShortcutValidator.lastViewedTabKey,
+    );
     final searchTabsShortcut = shortcutOf('key-shortcut-search-tabs');
     final readingScreenShortcut = shortcutOf(
       'key-shortcut-open-reading-screen',
@@ -217,7 +277,11 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
     final advancedSearchShortcut = shortcutOf(
       ShortcutValidator.openAdvancedSearchKey,
     );
+    final appReportShortcut = shortcutOf(ShortcutValidator.openAppReportKey);
     final settingsShortcut = shortcutOf('key-shortcut-open-settings');
+    final shortcutsListShortcut = shortcutOf(
+      ShortcutValidator.openShortcutsListKey,
+    );
     final moreShortcut = shortcutOf('key-shortcut-open-more');
     final bookmarksShortcut = shortcutOf('key-shortcut-open-bookmarks');
     final historyShortcut = shortcutOf('key-shortcut-open-history');
@@ -315,7 +379,7 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
     }
 
     // החלפת מצב תצוגה PDF→טקסט. הכיוון ההפוך מטופל במסך ספר הטקסט עצמו,
-    // שה-KeyboardListener שלו עוטף את כל המסך.
+    // שה-Focus שלו עוטף את כל המסך.
     if (isReadingScreen &&
         togglePdfViewShortcut.isNotEmpty &&
         ShortcutHelper.matchesShortcut(event, togglePdfViewShortcut)) {
@@ -430,6 +494,13 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
       return KeyEventResult.handled;
     }
 
+    if (isReadingScreen &&
+        lastViewedTabShortcut.isNotEmpty &&
+        ShortcutHelper.matchesShortcut(event, lastViewedTabShortcut)) {
+      context.read<TabsBloc>().add(NavigateToLastViewedTab());
+      return KeyEventResult.handled;
+    }
+
     // שחזור כרטיסייה או חלון זמין מכל מסך ומחזיר למסך העיון.
     if (ShortcutHelper.matchesShortcut(event, restoreClosedTabShortcut)) {
       // כמו בדפדפן: קודם כרטיסיה שנסגרה, ורק אם אין כזו — חלון שנסגר.
@@ -471,7 +542,7 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
         onNewSearch();
       } else {
         if (!closeOverlayRoutes()) return KeyEventResult.handled;
-        showDialog(
+        showDialogUntilTornDown(
           context: context,
           builder: (context) => const SearchDialog(existingTab: null),
         );
@@ -481,7 +552,7 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
 
     if (advancedSearchShortcut.isNotEmpty &&
         ShortcutHelper.matchesShortcut(event, advancedSearchShortcut)) {
-      showDialog(
+      showDialogUntilTornDown(
         context: context,
         builder: (context) => const SearchDialog(
           existingTab: null,
@@ -491,9 +562,24 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
       return KeyEventResult.handled;
     }
 
-    // הגדרות
-    if (ShortcutHelper.matchesShortcut(event, settingsShortcut)) {
+    if (appReportShortcut.isNotEmpty &&
+        ShortcutHelper.matchesShortcut(event, appReportShortcut)) {
       if (!closeOverlayRoutes()) return KeyEventResult.handled;
+      showAppReportDialog(context);
+      return KeyEventResult.handled;
+    }
+
+    // הגדרות; רשימת קיצורי המקשים — הגדרות בלשונית הקיצורים
+    final opensShortcutsList = ShortcutHelper.matchesShortcut(
+      event,
+      shortcutsListShortcut,
+    );
+    if (opensShortcutsList ||
+        ShortcutHelper.matchesShortcut(event, settingsShortcut)) {
+      if (!closeOverlayRoutes()) return KeyEventResult.handled;
+      if (opensShortcutsList) {
+        widget.settingsController?.openTab(SettingsTab.shortcuts);
+      }
       context.read<NavigationBloc>().add(
         const NavigateToScreen(Screen.settings),
       );
@@ -510,7 +596,7 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
     // סימניות
     if (ShortcutHelper.matchesShortcut(event, bookmarksShortcut)) {
       if (!closeOverlayRoutes()) return KeyEventResult.handled;
-      showDialog(
+      showDialogUntilTornDown(
         context: context,
         builder: (context) => const BookmarksDialog(),
       );
@@ -531,7 +617,7 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
     // היסטוריה
     if (ShortcutHelper.matchesShortcut(event, historyShortcut)) {
       if (!closeOverlayRoutes()) return KeyEventResult.handled;
-      showDialog(
+      showDialogUntilTornDown(
         context: context,
         builder: (context) => const HistoryDialog(),
       );
@@ -541,7 +627,7 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
     // החלף שולחן עבודה
     if (ShortcutHelper.matchesShortcut(event, workspaceShortcut)) {
       if (!closeOverlayRoutes()) return KeyEventResult.handled;
-      showDialog(
+      showDialogUntilTornDown(
         context: context,
         builder: (context) => const WorkspaceSwitcherDialog(),
       );
@@ -592,7 +678,10 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
     // קיצור דינמי בעריכת טקסט (מחוץ לה הוא טופל כבר ב-early handler).
     final dynamicResult = _handleDynamicShortcut(event);
     if (dynamicResult != null) return dynamicResult;
+    if (!includeFixedShortcuts) return KeyEventResult.ignored;
 
+    // Ctrl+Tab, Ctrl+1..9, F11 ו-Esc מוצגים בהגדרות בכרטיס "קיצורים קבועים"
+    // (shortcuts_settings_tab.dart) — שינוי כאן מחייב עדכון גם שם.
     // Ctrl+Tab / Ctrl+Shift+Tab - מעבר בין טאבים.
     // לא משתמשים ב-matchesShortcut כדי לא להפוך ל-Cmd ב-Mac: Cmd+Tab
     // שמור למערכת ההפעלה, ולכן ב-Mac נשארים עם Ctrl פיזי (זמין שם).
@@ -611,13 +700,13 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
 
     // Ctrl+1..9 - מעבר ישיר לטאב לפי מיקומו, כמו בדפדפן: 1-8 לטאבים הראשונים
     // ו-9 תמיד לטאב האחרון. נבדק אחרי כל קיצורי matchesShortcut כדי שקיצור
-    // מותאם-אישית שהמשתמש שייך ל-Ctrl+ספרה יקבל קדימות. ללא matchesShortcut
-    // (כמו Ctrl+Tab) כדי לא להפוך ל-Cmd ב-Mac.
+    // מותאם-אישית שהמשתמש שייך ל-Ctrl+ספרה יקבל קדימות. ב-Mac מתקבל גם
+    // Cmd+ספרה (המוסכמה בדפדפנים; Ctrl+ספרה שם הוא מעבר שולחן עבודה של המערכת),
+    // וב-Ctrl+Tab נשארים עם Ctrl פיזי.
     if (isReadingScreen &&
-        HardwareKeyboard.instance.isControlPressed &&
+        ShortcutHelper.isCtrlOrMacCmdOnly &&
         !HardwareKeyboard.instance.isShiftPressed &&
-        !HardwareKeyboard.instance.isAltPressed &&
-        !HardwareKeyboard.instance.isMetaPressed) {
+        !HardwareKeyboard.instance.isAltPressed) {
       final digit = _tabDigitForKey(event.logicalKey);
       if (digit != null) {
         final tabsBloc = context.read<TabsBloc>();
@@ -642,6 +731,19 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
       return KeyEventResult.handled;
     }
 
+    // F9 - הסתרת סרגל הקורא במסך מלא, או הצגתו הקבועה
+    if (ShortcutHelper.matchesShortcut(event, 'f9') &&
+        !DeviceChrome.isMobile &&
+        context.read<WindowFullscreenCubit>().state) {
+      final settings = context.read<SettingsBloc>();
+      settings.add(
+        UpdateFullscreenAutoHideToolbar(
+          !settings.state.fullscreenAutoHideToolbar,
+        ),
+      );
+      return KeyEventResult.handled;
+    }
+
     // ESC - יציאה ממסך מלא
     if (ShortcutHelper.matchesShortcut(event, 'escape')) {
       if (context.read<WindowFullscreenCubit>().state) {
@@ -660,6 +762,7 @@ class _KeyboardShortcutsState extends State<KeyboardShortcuts> {
     return FocusScope(
       node: _shortcutFocusScopeNode,
       autofocus: true,
+      onKeyEvent: _handleScopedKeyEvent,
       child: widget.child,
     );
   }

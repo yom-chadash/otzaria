@@ -255,6 +255,43 @@ void main() {
       expect(harness.cleanedRawLines, content.sublist(1, 3));
     });
 
+    test('כתובת משותפת לתוצאות עד להשתנות הכותרות', () async {
+      final harness = _RuntimeHarness();
+      addTearDown(harness.dispose);
+      const content = [
+        '<h2>פֶּרֶק א</h2>',
+        '<h3><b>סִימָן א</b></h3>',
+        'אור טוב',
+        'אור',
+        'טוב',
+        '<h3><b>סִימָן א</b></h3>',
+        'אור טוב',
+        '<h2>פֶּרֶק א</h2>',
+        'אור טוב',
+        '<h2>פרק ב</h2>',
+        'אור טוב',
+      ];
+      final response = await harness.search(
+        requestId: 1,
+        contentId: 1,
+        content: content,
+        query: 'אור טוב',
+        range: (start: 2, end: null),
+      );
+      final results = (response['results'] as List).cast<Map>();
+      expect(results.map((result) => result['index']), [2, 3, 6, 8, 10]);
+      expect(results[1]['continuesToNextLine'], isTrue);
+      expect(
+        results.map(
+          (result) => (result['address'] as String)
+              .split(',')
+              .map((heading) => heading.trim())
+              .join(', '),
+        ),
+        ['פרק א, סימן א', 'פרק א, סימן א', 'פרק א, סימן א', 'פרק א', 'פרק ב'],
+      );
+    });
+
     test('טווח ריק אינו מנקה ושינוי גבול הסיום נשאר תחום לספר', () async {
       final harness = _RuntimeHarness();
       addTearDown(harness.dispose);
@@ -346,6 +383,25 @@ void main() {
       expect(response['results'] as List, hasLength(1000));
       expect(response['truncated'], isTrue);
       expect(harness.cleanedRawLines, content.sublist(0, 1001));
+    });
+
+    test('סריקה מדלגת על התאמות ריקות ושומרת על סדר ההופעות', () async {
+      final harness = _RuntimeHarness();
+      addTearDown(harness.dispose);
+      harness.deliver({
+        'type': 'search',
+        'requestId': 1,
+        'content': ['לפני אור אור', 'שורה אחרת', 'גם אור כאן'],
+        'query': 'אור',
+        'patternSource': '^|אור',
+      });
+
+      final response = await harness.waitForMessage(requestId: 1);
+      final results = (response['results'] as List).cast<Map>();
+      expect(results.map((result) => result['index']), [0, 0, 2]);
+      expect(results.map((result) => result['matchOffset']), [5, 9, 3]);
+      expect(results.map((result) => result['snippetGroupOffset']), [5, 5, 3]);
+      expect(response['truncated'], isFalse);
     });
 
     test('משדר error עם requestId כשבקשה נכשלת', () async {

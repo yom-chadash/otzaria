@@ -1,12 +1,10 @@
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
-import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:otzaria/theme/app_density.dart';
+import 'package:otzaria/book_common/utils/reading_font_size.dart';
 import 'package:otzaria/bookmarks/view/book_bookmarks_action.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:otzaria/models/books.dart';
-import 'package:otzaria/settings/settings_exports.dart';
 import 'package:otzaria/shortcuts/shortcut_helper.dart';
 import 'package:otzaria/shortcuts/shortcut_validator.dart';
 import 'package:otzaria/widgets/controls/bar_button.dart';
@@ -20,9 +18,15 @@ import 'package:otzaria_icons/otzaria_icons.dart';
 /// קיצורי המקלדת של כרטיסיית מפרשים — אותן פעולות של כפתורי הסרגל.
 KeyEventResult handleCommentatorsTabShortcuts(
   KeyEvent event, {
+  required ValueChanged<double> onZoom,
+  required VoidCallback onResetZoom,
   required VoidCallback onPrint,
   required VoidCallback onSearch,
   required VoidCallback onToggleNavPane,
+  required VoidCallback onPrevMajor,
+  required VoidCallback onPrevMinor,
+  required VoidCallback onNextMinor,
+  required VoidCallback onNextMajor,
 }) {
   if (ShortcutHelper.shouldIgnoreWhileEditing(event)) {
     return KeyEventResult.ignored;
@@ -31,6 +35,21 @@ KeyEventResult handleCommentatorsTabShortcuts(
     (ShortcutValidator.printKey, onPrint),
     (ShortcutValidator.currentWindowSearchKey, onSearch),
     ('key-shortcut-toggle-nav-pane', onToggleNavPane),
+    if (!ShortcutHelper.isEditingText) ...[
+      ('key-shortcut-prev-toc', onPrevMajor),
+      ('key-shortcut-prev-segment', onPrevMinor),
+      ('key-shortcut-next-segment', onNextMinor),
+      ('key-shortcut-next-toc', onNextMajor),
+      (
+        ShortcutValidator.zoomInKey,
+        () => onZoom(readingFontSizeStep),
+      ),
+      (
+        ShortcutValidator.zoomOutKey,
+        () => onZoom(-readingFontSizeStep),
+      ),
+      (ShortcutValidator.zoomResetKey, onResetZoom),
+    ],
   ]) {
     if (ShortcutHelper.matchesShortcut(
       event,
@@ -61,15 +80,15 @@ class CommentatorsTabTopBar extends StatelessWidget {
     required this.prevMajorTooltip,
     required this.nextMajorTooltip,
     required this.navPaneOpen,
-    required this.navPanePinned,
+    required this.navPeek,
     required this.onToggleNavPane,
-    required this.onTogglePin,
     required this.onPrevMajor,
     required this.onPrevMinor,
     required this.onNextMinor,
     required this.onNextMajor,
     required this.textDisplayAction,
     required this.onPrint,
+    required this.onZoom,
     required this.onSearch,
     required this.allExpanded,
     required this.onToggleAllExpanded,
@@ -83,15 +102,15 @@ class CommentatorsTabTopBar extends StatelessWidget {
   final String prevMajorTooltip;
   final String nextMajorTooltip;
   final bool navPaneOpen;
-  final bool navPanePinned;
+  final NavPanelPeekController navPeek;
   final VoidCallback onToggleNavPane;
-  final VoidCallback onTogglePin;
   final VoidCallback onPrevMajor;
   final VoidCallback onPrevMinor;
   final VoidCallback onNextMinor;
   final VoidCallback onNextMajor;
   final ActionButtonData textDisplayAction;
   final VoidCallback onPrint;
+  final ValueChanged<double> onZoom;
   final VoidCallback onSearch;
   final ValueListenable<bool> allExpanded;
   final VoidCallback onToggleAllExpanded;
@@ -131,10 +150,9 @@ class CommentatorsTabTopBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final settings = context.read<SettingsBloc>();
     final compact = AppDensity.of(context).isCompact;
-    void onZoomIn() => settings.add(const AdjustCommentatorsFontSize(2));
-    void onZoomOut() => settings.add(const AdjustCommentatorsFontSize(-2));
+    void onZoomIn() => onZoom(readingFontSizeStep);
+    void onZoomOut() => onZoom(-readingFontSizeStep);
     void onShowBookmarks() => showBookBookmarksDialog(context, book);
     // Per build: the centre writes it at layout, and this build's menu reads
     // it when it opens.
@@ -145,28 +163,21 @@ class CommentatorsTabTopBar extends StatelessWidget {
         AppTopBarItem(
           widget: NavPanelToggleButton(
             isOpen: navPaneOpen,
+            peek: navPeek,
             onToggle: onToggleNavPane,
           ),
         ),
-        if (navPaneOpen || navPanePinned)
-          AppTopBarItem(
-            widget: NavPanelPinButton(
-              isPinned: navPanePinned,
-              isGloballyPinned:
-                  Settings.getValue<bool>(SettingsRepository.keyPinSidebar) ??
-                  false,
-              onToggle: onTogglePin,
-            ),
-          ),
       ],
       center: ReaderNavCenter(
         placement: navPlacement,
-        title: Text(
-          title,
-          style: AppTopBar.titleStyle(context),
-          textAlign: TextAlign.center,
-          overflow: TextOverflow.ellipsis,
-          maxLines: titleMaxLines,
+        title: AppTopBarTitle(
+          child: Text(
+            title,
+            style: AppTopBar.titleStyle(context),
+            textAlign: TextAlign.center,
+            overflow: TextOverflow.ellipsis,
+            maxLines: titleMaxLines,
+          ),
         ),
         prevMajorTooltip: prevMajorTooltip,
         prevMinorTooltip: _prevMinorTooltip,

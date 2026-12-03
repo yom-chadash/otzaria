@@ -2,12 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria/core/ui_snack.dart';
+import 'package:otzaria/models/books.dart';
 import 'package:otzaria/theme/theme_exports.dart';
 import 'package:otzaria/tools/biographies/models/biographies_bundle.dart';
 import 'package:otzaria/tools/biographies/models/biography.dart';
 import 'package:otzaria/widgets/controls/action_buttons.dart';
 import 'package:otzaria/widgets/layout/meta_chip.dart';
 import 'package:otzaria/widgets/layout/tool_result_card_shell.dart';
+import 'package:otzaria/widgets/text/app_inline_link.dart';
 import 'package:otzaria/widgets/text/overflow_tooltip_text.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -22,6 +24,12 @@ class BiographyCard extends StatefulWidget {
   /// Opens the entry with this id.
   final ValueChanged<String>? onOpen;
 
+  /// The library book of a work, if any.
+  final Book? Function(BiographyWork work) bookForWork;
+
+  /// Opens a book of the library.
+  final ValueChanged<Book>? onOpenBook;
+
   final bool initiallyExpanded;
 
   const BiographyCard({
@@ -29,10 +37,14 @@ class BiographyCard extends StatefulWidget {
     required this.biography,
     this.canOpen = _never,
     this.onOpen,
+    this.bookForWork = _noBook,
+    this.onOpenBook,
     this.initiallyExpanded = false,
   });
 
   static bool _never(String id) => false;
+
+  static Book? _noBook(BiographyWork work) => null;
 
   @override
   State<BiographyCard> createState() => _BiographyCardState();
@@ -267,16 +279,48 @@ class _BiographyCardState extends State<BiographyCard> {
     );
   }
 
+  /// A work's title, as a link when it has a book in the library.
+  Widget _work(BiographyWork work, ColorScheme cs, TextStyle bodyStyle) {
+    final book = widget.onOpenBook == null ? null : widget.bookForWork(work);
+    return Text.rich(
+      TextSpan(
+        style: bodyStyle.copyWith(fontWeight: FontWeight.w600),
+        children: [
+          if (book == null)
+            TextSpan(text: work.title)
+          else
+            WidgetSpan(
+              alignment: PlaceholderAlignment.baseline,
+              baseline: TextBaseline.alphabetic,
+              child: Semantics(
+                container: true,
+                link: true,
+                child: AppInlineLink(
+                  text: work.title,
+                  onTap: () => widget.onOpenBook!(book),
+                  tooltip: 'פתח את הספר',
+                  style: bodyStyle.copyWith(fontWeight: FontWeight.w600),
+                ),
+              ),
+            ),
+          if (work.description != null)
+            TextSpan(
+              text: ' - ${work.description}',
+              style: TextStyle(
+                fontWeight: FontWeight.normal,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   List<Widget> _buildDetails(ColorScheme cs, TextStyle bodyStyle) {
     final labelStyle = bodyStyle.copyWith(
       fontSize: AppTokens.fontSM,
       fontWeight: FontWeight.w600,
       color: cs.onSurfaceVariant,
-    );
-    final linkStyle = bodyStyle.copyWith(
-      color: cs.primary,
-      decoration: TextDecoration.underline,
-      decorationColor: cs.primary,
     );
 
     Widget row(String label, IconData icon, Widget value) => Padding(
@@ -322,9 +366,10 @@ class _BiographyCardState extends State<BiographyCard> {
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
           if (prefix.isNotEmpty) Text(prefix, style: bodyStyle),
-          InkWell(
+          AppInlineLink(
+            text: p.name,
             onTap: () => widget.onOpen!(ref),
-            child: Text(p.name, style: linkStyle),
+            style: bodyStyle,
           ),
         ],
       );
@@ -363,22 +408,7 @@ class _BiographyCardState extends State<BiographyCard> {
               for (final work in _bio.works)
                 Padding(
                   padding: const EdgeInsets.only(bottom: AppTokens.spaceXS),
-                  child: Text.rich(
-                    TextSpan(
-                      text: work.title,
-                      style: bodyStyle.copyWith(fontWeight: FontWeight.w600),
-                      children: [
-                        if (work.description != null)
-                          TextSpan(
-                            text: ' - ${work.description}',
-                            style: bodyStyle.copyWith(
-                              fontWeight: FontWeight.normal,
-                              color: cs.onSurfaceVariant,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
+                  child: _work(work, cs, bodyStyle),
                 ),
             ],
           ),
@@ -389,18 +419,14 @@ class _BiographyCardState extends State<BiographyCard> {
           OtzariaIcons.link_24_regular,
           values([
             for (final source in _bio.sources)
-              InkWell(
+              AppInlineLink(
+                text: source.title ?? source.url,
                 onTap: () => launchUrl(
                   Uri.parse(source.url),
                   mode: LaunchMode.externalApplication,
                 ),
-                child: Text(
-                  source.title ?? source.url,
-                  style: linkStyle,
-                  textDirection: source.title == null
-                      ? TextDirection.ltr
-                      : null,
-                ),
+                style: bodyStyle,
+                textDirection: source.title == null ? TextDirection.ltr : null,
               ),
           ]),
         ),

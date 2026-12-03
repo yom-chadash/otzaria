@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:math' as math;
+
 import 'package:otzaria/core/ui_snack.dart';
 import 'package:otzaria/core/messages/common_messages.dart';
+import 'package:otzaria/bookmarks/models/bookmark.dart' show bookIdentity;
 
 import 'package:flutter/material.dart';
 import 'package:otzaria/widgets/misc/app_popup_menu.dart';
@@ -23,16 +25,17 @@ import 'package:otzaria/find_ref/bloc/find_ref_bloc.dart';
 import 'package:otzaria/search/view/layout_fix_suggestion_banner.dart';
 import 'package:otzaria/find_ref/bloc/find_ref_event.dart';
 import 'package:otzaria/find_ref/bloc/find_ref_state.dart';
+import 'package:otzaria/find_ref/find_ref_deep_link.dart';
 import 'package:otzaria/find_ref/find_ref_personal_books_setting.dart';
 import 'package:otzaria/find_ref/find_ref_recent_store.dart';
 import 'package:otzaria/find_ref/repository/db_reference_result.dart';
 import 'package:otzaria/find_ref/repository/find_ref_db_isolate.dart';
 import 'package:otzaria/find_ref/repository/find_ref_repository.dart';
-import 'package:otzaria/history/bloc/history_bloc.dart';
 import 'package:otzaria/history/bloc/history_event.dart';
 import 'package:otzaria/core/focus_repository.dart';
 import 'package:otzaria/core/external_uri_router.dart';
 import 'package:otzaria/find_ref/repository/library_book_index.dart';
+import 'package:otzaria/find_ref/view/widgets/find_ref_result_subtitle.dart';
 import 'package:otzaria/library/hidden/hidden_library_selection.dart';
 import 'package:otzaria/library/hidden/hidden_library_store.dart';
 import 'package:otzaria/models/books.dart';
@@ -43,6 +46,7 @@ import 'package:otzaria/settings/l10n/settings_l10n_exports.dart';
 import 'package:otzaria/tabs/bloc/tabs_bloc.dart';
 import 'package:otzaria/tabs/bloc/tabs_event.dart';
 import 'package:otzaria/tabs/models/pdf_tab.dart';
+import 'package:otzaria/tabs/models/resolving_tab.dart';
 import 'package:otzaria/tabs/models/tab.dart';
 import 'package:otzaria/utils/navigation/book_open_coordinator.dart';
 import 'package:otzaria/utils/navigation/open_book.dart';
@@ -122,6 +126,12 @@ class _CommentatorEntry {
 }
 
 class _FindRefDialogState extends State<FindRefDialog> {
+  /// מתחת לגובה דיאלוג זה כרטיס השאילתה והתחתית מצטמצמים (DD-15).
+  static const double _shortBelowHeight = 470;
+
+  /// מתחת לגובה דיאלוג זה התחתית נסגרת לטובת שדה ההקלדה.
+  static const double _tinyBelowHeight = 300;
+
   /// מאגר הפוקוס של החלון; נשמר כאן כי ב-dispose אסור לחפש ב-context.
   late final FocusRepository _focus;
   late final FindRefBloc _findRefBloc;
@@ -148,6 +158,12 @@ class _FindRefDialogState extends State<FindRefDialog> {
 
   /// הסימון משתנה בכל חץ והקלדה — רק השורות מאזינות לו, לא הדיאלוג כולו.
   final ValueNotifier<int> _selectedIndex = ValueNotifier<int>(0);
+
+  /// אינדקסי התוצאות שסומנו לפתיחה בבת אחת (Ctrl/Shift+לחיצה).
+  final ValueNotifier<Set<int>> _checked = ValueNotifier<Set<int>>(const {});
+  List<DbReferenceResult>? _checkedRefs;
+  int? _checkAnchor;
+  bool _openingResults = false;
   bool _queryIsEmpty = true;
 
   /// השאילתה המנורמלת שבשדה. תוצאות של שאילתה אחרת מוצגות אך אינן נפתחות.
@@ -234,7 +250,9 @@ class _FindRefDialogState extends State<FindRefDialog> {
         baseOffset: 0,
         extentOffset: controller.text.length,
       );
-      if (_findRefBloc.externalService.hasProviders) {
+      // גם סדר מותאם שההעדפות שלו השתנו מאז מתבקש מחדש.
+      if (_findRefBloc.externalService.hasProviders ||
+          _findRefBloc.shownOrderIsStale) {
         _dispatchSearch(controller.text);
       }
     }
@@ -274,6 +292,7 @@ class _FindRefDialogState extends State<FindRefDialog> {
       _onQueryTextChanged,
     );
     _selectedIndex.dispose();
+    _checked.dispose();
     _typedQuery.dispose();
     final restorer = _focusRestorer;
     if (restorer != null) _focus.unregisterActiveRestorer(restorer);
@@ -285,7 +304,10 @@ class _FindRefDialogState extends State<FindRefDialog> {
     final text = _focus.findRefSearchController.text;
     final normalized = FindRefBloc.normalizeQuery(text);
     // גם שינוי שלא דרך ההקלדה (קישור איתור חיצוני) מבטל Enter ממתין.
-    if (normalized != _typedQuery.value) _pendingEnter = false;
+    if (normalized != _typedQuery.value) {
+      _pendingEnter = false;
+      _clearChecked();
+    }
     _typedQuery.value = normalized;
     final isEmpty = text.isEmpty;
     if (isEmpty != _queryIsEmpty && mounted) {
@@ -305,7 +327,14 @@ class _FindRefDialogState extends State<FindRefDialog> {
     final text = _focus.findRefSearchController.text;
     if (text.length >= 2) {
       _selectedIndex.value = 0;
-      bloc.add(SearchRefRequested(text, includePersonalBooks: stored));
+      _clearChecked();
+      bloc.add(
+        SearchRefRequested(
+          text,
+          includePersonalBooks: stored,
+          personalized: true,
+        ),
+      );
       _openPendingEnterIfCurrent(bloc.state);
     }
   }
@@ -313,11 +342,13 @@ class _FindRefDialogState extends State<FindRefDialog> {
   /// שולח איתור חדש מהמסך ומאפס את הסימון לתוצאה הראשונה.
   void _dispatchSearch(String text, {bool? includePersonalBooks}) {
     _selectedIndex.value = 0;
+    _clearChecked();
     _pendingEnter = false;
     context.read<FindRefBloc>().add(
       SearchRefRequested(
         text,
         includePersonalBooks: includePersonalBooks ?? _includePersonalBooks,
+        personalized: true,
       ),
     );
   }
@@ -330,7 +361,7 @@ class _FindRefDialogState extends State<FindRefDialog> {
       FindRefBloc.normalizeQuery(state.query) == _typedQuery.value;
 
   void _openPendingEnterIfCurrent(FindRefState state) {
-    if (!_pendingEnter || !_isCurrentSuccess(state)) return;
+    if (_openingResults || !_pendingEnter || !_isCurrentSuccess(state)) return;
     final success = state as FindRefSuccess;
     if (success.refs.isEmpty &&
         success.externalRefs.isEmpty &&
@@ -351,6 +382,7 @@ class _FindRefDialogState extends State<FindRefDialog> {
     final selection = const HiddenLibraryStore().load();
     if (selection == _lastVisibilitySelection) return;
     _lastVisibilitySelection = selection;
+    _clearChecked();
     final query = _focus.findRefSearchController.text;
     _visibilityRevision++;
     final bloc = context.read<FindRefBloc>();
@@ -369,6 +401,7 @@ class _FindRefDialogState extends State<FindRefDialog> {
         SearchRefRequested(
           query,
           includePersonalBooks: _includePersonalBooks,
+          personalized: true,
         ),
       );
     }
@@ -556,80 +589,245 @@ class _FindRefDialogState extends State<FindRefDialog> {
     );
   }
 
-  /// פותח את התוצאה.
-  ///
-  /// [initialCommentators] סמנטיקה:
-  ///   null  → ברירת מחדל: history fallback (התנהגות onTap הרגילה).
-  ///   []    → bypass מפורש: ללא מפרשים, גם אם בעבר היו (= "פתח ללא מפרש").
-  ///   [...] → רשימה מפורשת (= "פתח עם רש"י").
-  Future<void> _openRef(
-    DbReferenceResult ref, {
-    List<String>? initialCommentators,
-  }) async {
-    _rememberCurrentQuery();
+  void _clearChecked() {
+    _checkedRefs = null;
+    _checkAnchor = null;
+    if (_checked.value.isNotEmpty) _checked.value = const {};
+  }
+
+  void _cancelChecked() {
+    _clearChecked();
+    _focus.findRefSearchFocusNode.requestFocus();
+  }
+
+  bool get _selectionGesture {
+    final keyboard = HardwareKeyboard.instance;
+    return _checked.value.isNotEmpty ||
+        keyboard.isShiftPressed ||
+        keyboard.isControlPressed ||
+        keyboard.isMetaPressed;
+  }
+
+  /// Shift מוסיף טווח מהעוגן; Ctrl/Cmd או סימון קיים מחליפים את מצב השורה.
+  void _checkResult(int index, List<DbReferenceResult> refs) {
+    if (!identical(_checkedRefs, refs)) _clearChecked();
+    _checkedRefs = refs;
+    final next = {..._checked.value};
+    if (HardwareKeyboard.instance.isShiftPressed) {
+      final from = _checkAnchor ?? index;
+      final lo = from < index ? from : index;
+      final hi = from < index ? index : from;
+      for (var i = lo; i <= hi; i++) {
+        next.add(i);
+      }
+      _checkAnchor ??= from;
+    } else {
+      if (!next.remove(index)) next.add(index);
+      _checkAnchor = index;
+    }
+    _checked.value = next;
+    _selectedIndex.value = index;
+  }
+
+  bool get _dialogIsCurrent =>
+      mounted && (ModalRoute.of(context)?.isCurrent ?? true);
+
+  /// פותר את היעדים לפני פתיחת הכרטיסיות, כדי שסגירה או רענון יבטלו את הפעולה.
+  Future<void> _openChecked() async {
+    final state = _findRefBloc.state;
+    if (_openingResults || !_dialogIsCurrent || !_isCurrentSuccess(state)) {
+      return;
+    }
+    final refs = (state as FindRefSuccess).refs;
+    if (!identical(refs, _checkedRefs)) return;
+    final checked = _checked.value;
+    final indexes = checked.toList()..sort();
+    if (indexes.isEmpty) return;
+    final coordinator = bookOpenCoordinatorOf(context);
+    final navigator = Navigator.of(context);
+    final visibility = _lastVisibilitySelection;
+    final visibilityRevision = _visibilityRevision;
+    final prepared = <(DbReferenceResult, Book, OpenedTab)>[];
+    var transferred = 0;
+    bool canOpen() {
+      final current = _findRefBloc.state;
+      return _dialogIsCurrent &&
+          identical(_checked.value, checked) &&
+          current is FindRefSuccess &&
+          identical(current.refs, refs) &&
+          _isCurrentSuccess(current) &&
+          visibilityRevision == _visibilityRevision;
+    }
+
+    _openingResults = true;
+    try {
+      for (final i in indexes) {
+        if (!canOpen()) return;
+        final ref = refs[i];
+        final target = await _prepareRef(ref, coordinator);
+        if (target != null) prepared.add((ref, target.book, target.tab));
+      }
+      if (!canOpen() ||
+          prepared.isEmpty ||
+          const HiddenLibraryStore().load() != visibility) {
+        return;
+      }
+      FindRefRecentStore.remember(state.query);
+      _clearChecked();
+      navigator.pop();
+      final currentTab = coordinator.tabsBloc.state.currentTab;
+      if (currentTab != null) {
+        coordinator.historyBloc.add(CaptureStateForHistory(currentTab));
+      }
+      final recorded = <String>{};
+      for (final (ref, book, tab) in prepared) {
+        // תוצאות שונות של אותו ספר צריכות להישאר פתוחות במיקומים שונים.
+        coordinator.tabsBloc.add(AddTab(tab));
+        transferred++;
+        if (recorded.add(bookIdentity(book))) {
+          _recordOpenedRef(ref, query: state.query, batch: true);
+        }
+      }
+      coordinator.showReadingScreen();
+    } finally {
+      for (final (_, _, tab) in prepared.skip(transferred)) {
+        tab.dispose();
+      }
+      _openingResults = false;
+    }
+  }
+
+  Widget _buildCheckedBar() {
+    return ValueListenableBuilder<Set<int>>(
+      valueListenable: _checked,
+      builder: (context, checked, _) {
+        if (checked.isEmpty) return const SizedBox.shrink();
+        final cs = Theme.of(context).colorScheme;
+        final count = checked.length;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(
+            AppTokens.spaceSMD,
+            0,
+            AppTokens.spaceSMD,
+            AppTokens.spaceSM,
+          ),
+          child: Material(
+            color: AppSurfaces.selectedRow(cs),
+            elevation: AppTokens.elevation2,
+            borderRadius: AppTokens.borderRadiusAll,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: AppTokens.spaceSMD,
+                vertical: AppTokens.spaceSM,
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        count == 1
+                            ? context.settingsText('ספר אחד נבחר')
+                            : context.settingsText(
+                                '{count} ספרים נבחרו',
+                                args: {'count': count},
+                              ),
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                          color: cs.onSecondaryContainer,
+                        ),
+                      ),
+                    ),
+                  ),
+                  ActionButton.inline(
+                    text: context.settingsText('ביטול בחירה'),
+                    tooltip: context.settingsText('ביטול הבחירה (Esc)'),
+                    onPressed: _cancelChecked,
+                  ),
+                  const SizedBox(width: AppTokens.spaceSM),
+                  ActionButton.recommended(
+                    text: context.settingsText('פתח נבחרים'),
+                    icon: FluentIcons.open_24_regular,
+                    onPressed: _openChecked,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _openRef(DbReferenceResult ref) async {
+    final state = _findRefBloc.state;
+    if (_openingResults ||
+        !_dialogIsCurrent ||
+        state is! FindRefSuccess ||
+        !_isCurrentSuccess(state)) {
+      return;
+    }
+    FindRefRecentStore.remember(state.query);
+    final coordinator = bookOpenCoordinatorOf(context);
+    final navigator = Navigator.of(context);
+    final visibility = _lastVisibilitySelection;
+    _openingResults = true;
+    try {
+      final target = await _prepareRef(ref, coordinator);
+      if (target == null) return;
+      if (!_dialogIsCurrent ||
+          const HiddenLibraryStore().load() != visibility) {
+        target.tab.dispose();
+        return;
+      }
+      navigator.pop();
+      coordinator.openTab(
+        target.tab,
+        navigateToPositionIfReused:
+            target.tab is! ResolvingTab && ref.reference != ref.title,
+      );
+      _recordOpenedRef(ref, query: state.query);
+    } finally {
+      _openingResults = false;
+    }
+  }
+
+  Future<({Book book, OpenedTab tab})?> _prepareRef(
+    DbReferenceResult ref,
+    BookOpenCoordinator coordinator,
+  ) async {
     // אינדקס 0 נקרא "בלי מיקום" ומשוחזר מההיסטוריה; רק תוצאת ספר-בלבד היא כזו.
     final hasExplicitLocation = ref.reference != ref.title;
+    final segment = ref.segment.toInt();
+    final index = await _bookIndexes.tryLoad();
+    final visibility = index?.visibility;
+    if (visibility != null &&
+        !visibility.allowsCandidate(
+          ref.source,
+          ref.bookId,
+          ref.filePath,
+          fileType: ref.isPdf ? 'pdf' : 'txt',
+        )) {
+      return null;
+    }
     Book? book;
-    var openAsPdf = ref.isPdf;
-    var segment = ref.segment.toInt();
 
     if (ref.isPdf && ref.filePath.isNotEmpty) {
       // לפי הנתיב ולא לפי הכותרת — לאותה כותרת עשוי להיות גם ספר טקסט.
-      final index = await _bookIndexes.tryLoad();
       book =
           index?.pdfBookByPath(ref.filePath) ??
           PdfBook(title: ref.title, path: ref.filePath);
     } else {
-      // אם המשתמש ביקש מפרש מסוים — חייבים TextBookTab, כי PdfBookTab אינו
-      // מקבל commentators כלל.
-      final needsTextBook =
-          initialCommentators != null && initialCommentators.isNotEmpty;
-
-      final index = await _bookIndexes.tryLoad();
-      final visibility = index?.visibility;
-      if (visibility != null &&
-          !visibility.allowsCandidate(
-            ref.source,
-            ref.bookId,
-            ref.filePath,
-            fileType: ref.isPdf ? 'pdf' : 'txt',
-          )) {
-        return;
-      }
-
       // הגדרת "פורמט פתיחת תלמוד בבלי": תוצאת טקסט של מסכת בבלי נפתחת
       // מיידית כטאב טעינה שממופה ל-PDF בתוכו. מזהים את ספר המקור בעץ לפי
       // bookId (זהות יציבה); בלי זיהוי ודאי לא ממירים ל-PDF, אחרת בחירה
       // לפי כותרת בלבד עלולה לפתוח ספר אחר בעל שם זהה.
-      if (!needsTextBook &&
-          ref.source.isOfficial &&
-          index != null &&
-          ref.bookId > 0) {
+      if (ref.source.isOfficial && index != null && ref.bookId > 0) {
         final sourceBook = index.officialTextBookById(ref.bookId);
         if (sourceBook != null) {
           final target = await resolveTalmudBavliPdfBook(sourceBook);
           if (target != null) {
-            if (!mounted) return;
-            final tabsBloc = context.read<TabsBloc>();
-            final navigationBloc = context.read<NavigationBloc>();
-            final historyBloc = context.read<HistoryBloc>();
-            final layoutWidth = readingLayoutWidthResolverOf(context);
-            Navigator.of(context).pop();
-            // כמו ב-BookOpenCoordinator.openBook: שמירת מיקום הקריאה של הטאב
-            // הנוכחי להיסטוריה לפני שהטאב הדחוי תופס את המוקד.
-            if (tabsBloc.state.hasOpenTabs) {
-              historyBloc.add(
-                CaptureStateForHistory(tabsBloc.state.currentTab!),
-              );
-            }
             final openLeftPane = shouldAutoOpenReadingLeftPane(
-              screenWidth: layoutWidth(),
-            );
-            final coordinator = BookOpenCoordinator(
-              tabsBloc: tabsBloc,
-              historyBloc: historyBloc,
-              navigationBloc: navigationBloc,
-              layoutWidth: layoutWidth,
+              screenWidth: coordinator.layoutWidth?.call(),
             );
             final resolvingTab = buildTalmudBavliResolvingTab(
               target: target,
@@ -641,7 +839,7 @@ class _FindRefDialogState extends State<FindRefDialog> {
                 segment,
                 '',
                 explicitIndex: hasExplicitLocation,
-                initialCommentators: initialCommentators,
+                selectLine: hasExplicitLocation,
                 dedupeKey: dedupeKey,
               ),
               buildPdfTab: (page, dedupeKey) => PdfBookTab(
@@ -652,9 +850,7 @@ class _FindRefDialogState extends State<FindRefDialog> {
                 requiresStableLayout: true,
               ),
             );
-            tabsBloc.add(OpenOrFocusTab(resolvingTab));
-            navigationBloc.add(const NavigateToScreen(Screen.reading));
-            return;
+            return (book: sourceBook, tab: resolvingTab);
           }
         }
       }
@@ -666,7 +862,6 @@ class _FindRefDialogState extends State<FindRefDialog> {
           ref.title,
           bookId: ref.bookId > 0 ? ref.bookId : null,
           source: ref.source,
-          preferTextBook: needsTextBook,
         );
         // ספרי בבלי מופיעים בעץ הספרייה כ-PdfBook גם כשה-DB מכיר אותם
         // כ-txt; ה-segment הוא אינדקס טקסט, לכן נפתחת מהדורת הטקסט.
@@ -681,19 +876,17 @@ class _FindRefDialogState extends State<FindRefDialog> {
       );
     }
 
-    if (!mounted) return;
-    Navigator.of(context).pop();
-    openBook(
-      context,
+    final tab = coordinator.buildTab(
       book,
       segment,
       '',
-      ignoreHistory: openAsPdf,
+      ignoreHistory: ref.isPdf,
       explicitIndex: hasExplicitLocation,
-      navigateToPositionIfReused: hasExplicitLocation,
-      requiresStableLayout: openAsPdf,
-      initialCommentators: initialCommentators,
+      selectLine: hasExplicitLocation,
+      requiresStableLayout: ref.isPdf,
+      markerReference: ref.isAltToc ? ref.reference : null,
     );
+    return (book: book, tab: tab);
   }
 
   /// הכרטיסייה שבה ספר התוצאה כבר פתוח — לפי זהות הספר שבה [TabsBloc] ממחזר
@@ -711,14 +904,16 @@ class _FindRefDialogState extends State<FindRefDialog> {
 
   /// עובר לכרטיסייה הפתוחה בלי להזיז את מקום הקריאה בה.
   void _focusOpenTab(DbReferenceResult ref) {
+    if (_openingResults || !_dialogIsCurrent) return;
     final target = _openTabShowing(ref);
     if (target == null) return;
-    _rememberCurrentQuery();
+    final query = _rememberCurrentQuery();
     final tabsBloc = context.read<TabsBloc>();
     final navigationBloc = context.read<NavigationBloc>();
     Navigator.of(context).pop();
     tabsBloc.add(SetCurrentTab(target.index, pane: target.pane));
     navigationBloc.add(const NavigateToScreen(Screen.reading));
+    _recordOpenedRef(ref, query: query);
   }
 
   /// פותח תפריט עם רשימת המפרשים הזמינים (כבר preloaded — כולל `Book` לכל
@@ -726,8 +921,10 @@ class _FindRefDialogState extends State<FindRefDialog> {
   Future<void> _showCommentatorsMenu(
     GlobalKey buttonKey,
     List<_CommentatorEntry> commentators,
+    DbReferenceResult ref,
   ) async {
-    if (commentators.isEmpty) return;
+    if (_openingResults || !_dialogIsCurrent || commentators.isEmpty) return;
+    final query = _shownQuery;
     final visibilityRevision = _visibilityRevision;
 
     final buttonContext = buttonKey.currentContext;
@@ -749,7 +946,7 @@ class _FindRefDialogState extends State<FindRefDialog> {
     );
 
     if (selected == null ||
-        !mounted ||
+        !_dialogIsCurrent ||
         visibilityRevision != _visibilityRevision) {
       return;
     }
@@ -757,7 +954,7 @@ class _FindRefDialogState extends State<FindRefDialog> {
         !_bookIndexes.allowsCommentator(selected.title, selected.bookId)) {
       return;
     }
-    _openCommentator(selected);
+    _openCommentator(selected, ref, query);
   }
 
   /// פותח את ספר המפרש מתוך רשומה שהוכנה מראש: ה-`book` כבר ידוע, וה-
@@ -765,8 +962,12 @@ class _FindRefDialogState extends State<FindRefDialog> {
   /// (row חריג) נפתח בתחילת ספר המפרש — לא ב-`ref.segment`, שהוא אינדקס בספר
   /// המקור וחסר משמעות בספר המפרש. הקליק סינכרוני לחלוטין — אין `await`, אין
   /// שאילתות DB ואין מעבר על עץ הספרייה בזמן הקליק.
-  void _openCommentator(_CommentatorEntry entry) {
-    _rememberCurrentQuery();
+  void _openCommentator(
+    _CommentatorEntry entry,
+    DbReferenceResult ref,
+    String? query,
+  ) {
+    if (query != null) FindRefRecentStore.remember(query);
     final segment = entry.targetSegment ?? 0;
     Navigator.of(context).pop();
     openBook(
@@ -775,24 +976,32 @@ class _FindRefDialogState extends State<FindRefDialog> {
       segment,
       '',
       explicitIndex: true,
+      selectLine: entry.targetSegment != null,
       navigateToPositionIfReused: true,
+    );
+    if (_openRecorded) return;
+    _openRecorded = true;
+    // גם ספר התוצאה: בלי זה המפרש לבדו היה נראה מועדף על הספר שעליו נלמד.
+    unawaited(
+      _findRefBloc.findRefRepository.recordFindRefOpen(
+        source: entry.book.source,
+        bookId: entry.bookId,
+        title: entry.title,
+        openedFrom: ref,
+        query: query,
+      ),
     );
   }
 
-  /// בודק אם מחרוזת היא קישור otzaria:// או zayit:// תקין וניתן לפענוח.
-  static bool _isDeepLinkText(String text) {
-    final trimmed = text.trim().toLowerCase();
-    if (!trimmed.startsWith('otzaria://') && !trimmed.startsWith('zayit://')) {
-      return false;
-    }
-    final uri = Uri.tryParse(text.trim());
-    if (uri == null) return false;
-    return ExternalUriRouter.parseUri(uri) != null;
-  }
+  /// בודק אם מחרוזת היא קישור נתמך וניתן לפענוח (otzaria://, zayit://,
+  /// kitveihakodeshapp://).
+  static bool _isDeepLinkText(String text) =>
+      ExternalUriRouter.isDeepLinkText(text);
 
   /// מנסה לטפל בקישור ישיר — מחזיר true אם הטיפול הצליח.
   /// השדה מנוקה ודיאלוג נסגר רק לאחר אימות הצלחת הטיפול.
   Future<bool> _tryHandleDeepLink(String text) async {
+    if (_openingResults || !_dialogIsCurrent) return false;
     final uri = Uri.tryParse(text.trim());
     if (uri == null) return false;
     final normalized = ExternalUriRouter.normalizeUri(uri);
@@ -801,20 +1010,31 @@ class _FindRefDialogState extends State<FindRefDialog> {
     if (action == null) return false;
     // ניתוב דרך המסך הראשי סוגר את הדיאלוג, והקוד שלמטה סוגר שוב את שמתחתיו.
     if (action is RunDetectionAction) {
-      _applySuggestion(action.query);
+      _selectedIndex.value = 0;
+      _pendingEnter = false;
+      runDetectionDeepLink(
+        action.query,
+        controller: _focus.findRefSearchController,
+        bloc: _findRefBloc,
+      );
+      _focus.findRefSearchFocusNode.requestFocus();
       return true;
     }
 
-    final handled = await _host.handleDeepLink(normalized.toString());
-
-    if (handled && mounted) {
-      final focusRepository = context.read<FocusRepository>();
-      focusRepository.findRefSearchController.clear();
-      BlocProvider.of<FindRefBloc>(context).add(const SearchRefRequested(''));
-      BlocProvider.of<FindRefBloc>(context).add(ClearSearchRequested());
-      Navigator.of(context).pop();
+    final navigator = Navigator.of(context);
+    _openingResults = true;
+    try {
+      final handled = await _host.handleDeepLink(normalized.toString());
+      if (handled && _dialogIsCurrent) {
+        _focus.findRefSearchController.clear();
+        _findRefBloc.add(const SearchRefRequested(''));
+        _findRefBloc.add(ClearSearchRequested());
+        navigator.pop();
+      }
+      return handled;
+    } finally {
+      _openingResults = false;
     }
-    return handled;
   }
 
   /// פותח את דיאלוג החיפוש עם [query] מוכן בשדה — ללא הרצת חיפוש.
@@ -844,16 +1064,49 @@ class _FindRefDialogState extends State<FindRefDialog> {
     _pendingEnter = false;
     final query = context.read<FocusRepository>().findRefSearchController.text;
     context.read<FindRefBloc>().add(
-      SearchRefRequested(query, includePersonalBooks: _includePersonalBooks),
+      SearchRefRequested(
+        query,
+        includePersonalBooks: _includePersonalBooks,
+        personalized: true,
+      ),
     );
   }
 
   /// שומר כאיתור אחרון את השאילתה שהניבה את התוצאות שנפתחו — ולא את מה
   /// שמוקלד בשדה, שעשוי כבר להיות טקסט חדש שטרם רץ.
-  void _rememberCurrentQuery() {
-    final state = context.read<FindRefBloc>().state;
-    if (state is! FindRefSuccess) return;
-    FindRefRecentStore.remember(state.query);
+  String? _rememberCurrentQuery() {
+    final query = _shownQuery;
+    if (query != null) FindRefRecentStore.remember(query);
+    return query;
+  }
+
+  /// הדיאלוג נסגר בפתיחה, ולכן לחיצה כפולה מהירה לא תירשם פעמיים.
+  bool _openRecorded = false;
+
+  /// השאילתה שהניבה את התוצאות המוצגות, לרישום הפתיחה.
+  String? get _shownQuery {
+    final state = _findRefBloc.state;
+    return state is FindRefSuccess ? state.query : null;
+  }
+
+  /// רושם בהעדפות האישיות את ספר התוצאה שנפתחה, בלי לעכב את הפתיחה.
+  void _recordOpenedRef(
+    DbReferenceResult ref, {
+    required String? query,
+    bool batch = false,
+  }) {
+    if (_openRecorded && !batch) return;
+    _openRecorded = true;
+    unawaited(
+      _findRefBloc.findRefRepository.recordFindRefOpen(
+        source: ref.source,
+        bookId: ref.bookId,
+        title: ref.title,
+        isPdf: ref.isPdf,
+        filePath: ref.filePath,
+        query: query,
+      ),
+    );
   }
 
   // ── שכבת התצוגה ─────────────────────────────────────────────────────
@@ -961,13 +1214,27 @@ class _FindRefDialogState extends State<FindRefDialog> {
         if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
           return KeyEventResult.ignored;
         }
-
         if (resultCount == 0) return KeyEventResult.ignored;
         final key = event.logicalKey;
         final current = _selectedIndex.value;
         // Home/End (גם Ctrl+Shift לבחירה) שייכים לשדה; Ctrl לבדו — לרשימה.
         final keyboard = HardwareKeyboard.instance;
         final ctrlOnly = keyboard.isControlPressed && !keyboard.isShiftPressed;
+        if ((key == LogicalKeyboardKey.enter ||
+                key == LogicalKeyboardKey.numpadEnter) &&
+            (keyboard.isShiftPressed ||
+                keyboard.isControlPressed ||
+                keyboard.isMetaPressed)) {
+          final state = _findRefBloc.state;
+          if (event is KeyDownEvent &&
+              !_openingResults &&
+              state is FindRefSuccess &&
+              _isCurrentSuccess(state) &&
+              current < state.refs.length) {
+            _checkResult(current, state.refs);
+          }
+          return KeyEventResult.handled;
+        }
         final int? target = switch (key) {
           LogicalKeyboardKey.arrowDown => current + 1,
           LogicalKeyboardKey.arrowUp => current - 1,
@@ -1003,13 +1270,23 @@ class _FindRefDialogState extends State<FindRefDialog> {
   }
 
   void _onSubmitted(String value) {
+    if (_openingResults || !_dialogIsCurrent) return;
     // ניסיון לטפל בקישור ישיר — אם זה קישור, ייפתח ישירות
     if (_isDeepLinkText(value)) {
       _tryHandleDeepLink(value);
       return;
     }
     // תוצאות של שאילתה קודמת אינן נפתחות: Enter ממתין לתוצאות החדשות.
-    final state = context.read<FindRefBloc>().state;
+    final state = _findRefBloc.state;
+    if (_isCurrentSuccess(state) && _checked.value.isNotEmpty) {
+      unawaited(_openChecked());
+      return;
+    }
+    if (_isCurrentSuccess(state) && _findRefBloc.shownOrderIsStale) {
+      _dispatchSearch(value);
+      _pendingEnter = true;
+      return;
+    }
     if (!_isCurrentSuccess(state)) {
       // במצב שגיאה אין תוצאות שבדרך — פתיחה ממתינה הייתה קופצת בניסיון חוזר.
       _pendingEnter =
@@ -1106,6 +1383,11 @@ class _FindRefDialogState extends State<FindRefDialog> {
         if (!identical(state, _supersededVisibilityState)) {
           _supersededVisibilityState = null;
         }
+        if (_checkedRefs != null &&
+            (state is! FindRefSuccess ||
+                !identical(state.refs, _checkedRefs))) {
+          _clearChecked();
+        }
         if (state is FindRefSuccess) {
           _shownRefs = state.refs;
           _shownExternalRefs = state.externalRefs;
@@ -1181,7 +1463,7 @@ class _FindRefDialogState extends State<FindRefDialog> {
     double horizontalPadding, {
     FindRefSuccess? source,
   }) {
-    final rowInputs = Listenable.merge([_selectedIndex, _typedQuery]);
+    final rowInputs = Listenable.merge([_selectedIndex, _typedQuery, _checked]);
     return NotificationListener<ScrollMetricsNotification>(
       // תופס את החיבור הראשון של ה-ListView וכל שינוי maxScrollExtent; העדכון
       // נדחה לסוף ה-frame כדי לא לשנות ValueNotifier בזמן build.
@@ -1212,7 +1494,9 @@ class _FindRefDialogState extends State<FindRefDialog> {
                 refs[index],
                 index,
                 isSelected: index == _selectedIndex.value,
+                isChecked: _checked.value.contains(index),
                 interactive: interactive,
+                refs: refs,
               );
             }
             final extra = source?.externalRefs ?? _shownExternalRefs;
@@ -1233,6 +1517,8 @@ class _FindRefDialogState extends State<FindRefDialog> {
     int index, {
     required bool isSelected,
     required bool interactive,
+    required bool isChecked,
+    required List<DbReferenceResult> refs,
   }) {
     final colorScheme = Theme.of(context).colorScheme;
     final eligible = !ref.isPdf && ref.bookId > 0 && ref.source.isOfficial;
@@ -1240,27 +1526,28 @@ class _FindRefDialogState extends State<FindRefDialog> {
     final cached = _commentatorsByRef[_commentatorsKey(ref)];
     final showButton = eligible && cached != null && cached.isNotEmpty;
     final menuButtonKey = _getCommentatorsButtonKey(index);
+    final highlighted = isSelected || isChecked;
     final openTab = _openTabShowing(ref);
 
     // Material (ולא Container צבוע) כדי שהצבע והריפל של ה-ListTile ייראו —
     // ListTile מצייר אותם על ה-Material הקרוב, ורקע שמעליו מסתיר אותם.
-    return Padding(
+    final tile = Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: Material(
-        color: isSelected
+        color: highlighted
             ? AppSurfaces.selectedRow(colorScheme)
             : AppSurfaces.card(context),
         shape: RoundedRectangleBorder(
           borderRadius: AppTokens.borderRadiusAll,
           side: BorderSide(
-            color: isSelected
+            color: highlighted
                 ? colorScheme.primary
                 : colorScheme.outlineVariant,
           ),
         ),
         clipBehavior: Clip.antiAlias,
         child: ListTile(
-          selected: isSelected,
+          selected: highlighted,
           // selected צובע את כפתור המפרשים ב-primary; שומרים על צבעו הרגיל.
           selectedColor: colorScheme.onSurfaceVariant,
           hoverColor: showButton || openTab != null ? Colors.transparent : null,
@@ -1271,17 +1558,23 @@ class _FindRefDialogState extends State<FindRefDialog> {
             height: 36,
             alignment: Alignment.center,
             decoration: BoxDecoration(
-              color: isSelected
+              color: highlighted
                   ? colorScheme.primaryContainer
                   : colorScheme.surfaceContainerHigh,
               borderRadius: AppTokens.borderRadiusAll,
             ),
-            child: _buildResultIcon(
-              ref,
-              isSelected
-                  ? colorScheme.onPrimaryContainer
-                  : colorScheme.onSurfaceVariant,
-            ),
+            child: isChecked
+                ? Icon(
+                    FluentIcons.checkmark_24_regular,
+                    size: AppTokens.iconMD,
+                    color: colorScheme.onPrimaryContainer,
+                  )
+                : _buildResultIcon(
+                    ref,
+                    highlighted
+                        ? colorScheme.onPrimaryContainer
+                        : colorScheme.onSurfaceVariant,
+                  ),
           ),
           // reference ארוך (למשל AltToc עם שם הספר כתחילית) היה מותח שורה
           // אחת על פני כל אזור התוצאות.
@@ -1290,19 +1583,13 @@ class _FindRefDialogState extends State<FindRefDialog> {
             maxLines: 2,
             style: TextStyle(
               fontSize: 15,
-              fontWeight: isSelected ? FontWeight.w600 : FontWeight.normal,
+              fontWeight: highlighted ? FontWeight.w600 : FontWeight.normal,
               color: colorScheme.onSurface,
             ),
           ),
-          subtitle: ref.bookPath.isEmpty
-              ? null
-              : LibraryOverflowTooltipText(
-                  text: ref.bookPath,
-                  maxLines: 1,
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: colorScheme.onSurfaceVariant,
-                  ),
-                ),
+          subtitle: FindRefResultSubtitle.hasContent(ref)
+              ? FindRefResultSubtitle(result: ref)
+              : null,
           // רשימת המפרשים נטענת אחרי הרינדור, ולכן הופעת הכפתור הייתה מצמצמת
           // את רוחב הכותרת ומזיזה את הטקסט. השורה שומרת את מקומו מהפריים
           // הראשון לפי `eligible`, שידוע סינכרונית.
@@ -1330,21 +1617,50 @@ class _FindRefDialogState extends State<FindRefDialog> {
                           icon: const Icon(FluentIcons.library_24_regular),
                           tooltip: context.settingsText('הצג מפרשים זמינים'),
                           onPressed: interactive && showButton
-                              ? () =>
-                                    _showCommentatorsMenu(menuButtonKey, cached)
+                              ? () => _showCommentatorsMenu(
+                                  menuButtonKey,
+                                  cached,
+                                  ref,
+                                )
                               : null,
                         ),
                       ),
                   ],
                 ),
-          onTap: interactive ? () => _openRef(ref) : null,
+          onTap: interactive
+              ? () {
+                  final state = _findRefBloc.state;
+                  if (_openingResults ||
+                      !_dialogIsCurrent ||
+                      !_isCurrentSuccess(state) ||
+                      !identical((state as FindRefSuccess).refs, refs)) {
+                    return;
+                  }
+                  if (_selectionGesture) {
+                    _checkResult(index, refs);
+                  } else {
+                    unawaited(_openRef(ref));
+                  }
+                }
+              : null,
         ),
       ),
+    );
+    return Semantics(
+      checked: _checked.value.isEmpty ? null : isChecked,
+      child: tile,
     );
   }
 
   /// External references are not seforim.db ids: never send them to _openRef.
   Future<void> _openExternal(PluginFindRefHit hit) async {
+    if (_openingResults || !_dialogIsCurrent) return;
+    final state = _findRefBloc.state;
+    if (state is! FindRefSuccess ||
+        !_isCurrentSuccess(state) ||
+        !state.externalRefs.contains(hit)) {
+      return;
+    }
     final service = context.read<FindRefBloc>().externalService;
     _rememberCurrentQuery();
     Navigator.of(context).pop();
@@ -1376,7 +1692,11 @@ class _FindRefDialogState extends State<FindRefDialog> {
         leading: const Icon(FluentIcons.book_open_24_regular),
         title: LibraryOverflowTooltipText(text: hit.reference, maxLines: 2),
         subtitle: Text(hit.providerTitle, maxLines: 1),
-        onTap: interactive ? () => _openExternal(hit) : null,
+        onTap: interactive
+            ? () {
+                if (!_selectionGesture) unawaited(_openExternal(hit));
+              }
+            : null,
       ),
     ),
   );
@@ -1658,7 +1978,27 @@ class _FindRefDialogState extends State<FindRefDialog> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => Focus(
+    canRequestFocus: false,
+    skipTraversal: true,
+    includeSemantics: false,
+    onKeyEvent: (_, event) {
+      if (event is KeyRepeatEvent &&
+          event.logicalKey == LogicalKeyboardKey.escape) {
+        return KeyEventResult.handled;
+      }
+      if (event is! KeyDownEvent ||
+          event.logicalKey != LogicalKeyboardKey.escape ||
+          _checked.value.isEmpty) {
+        return KeyEventResult.ignored;
+      }
+      _cancelChecked();
+      return KeyEventResult.handled;
+    },
+    child: _buildDialog(context),
+  );
+
+  Widget _buildDialog(BuildContext context) {
     final media = MediaQuery.of(context);
     final screenSize = media.size;
     // insetPadding של Dialog מתווסף ל-viewInsets (המקלדת במובייל), ולכן
@@ -1670,10 +2010,10 @@ class _FindRefDialogState extends State<FindRefDialog> {
     );
 
     final isCompact = WindowClass.of(context).isCompact;
-    final isShort = dialogHeight < 470;
+    final isShort = dialogHeight < _shortBelowHeight;
     // מסך לרוחב בטלפון עם מקלדת פתוחה משאיר פחות מ-300: שם התחתית נסגרת
     // לטובת שדה ההקלדה (הסגירה זמינה ב-X שבכותרת ובלחיצה מחוץ לדיאלוג).
-    final isTiny = dialogHeight < 300;
+    final isTiny = dialogHeight < _tinyBelowHeight;
     final horizontalPadding = isCompact ? 12.0 : 16.0;
 
     // הפאנל בגובה קבוע, ולכן הגדלת גופן מעבר לכך הייתה דוחקת את הכותרת
@@ -1720,6 +2060,7 @@ class _FindRefDialogState extends State<FindRefDialog> {
                 ),
               ),
               Expanded(child: _buildResultsArea(horizontalPadding)),
+              _buildCheckedBar(),
               if (!isTiny) ...[const Divider(height: 1), _buildFooter(isShort)],
             ],
           ),

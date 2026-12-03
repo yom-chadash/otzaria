@@ -33,6 +33,7 @@ import 'package:otzaria/text_book/bloc/text_book_state.dart';
 import 'package:otzaria/theme/theme_exports.dart';
 import 'package:otzaria/workspaces/bloc/workspace_bloc.dart';
 import 'package:otzaria/workspaces/bloc/workspace_state.dart';
+
 import '../helpers/memory_settings_cache.dart';
 
 class _StubTab extends OpenedTab {
@@ -64,11 +65,14 @@ void main() {
     double width = 220,
     double textScale = 1.0,
     List<OpenedTab>? withTabs,
+    int currentTabIndex = 0,
     ThemeData? theme,
   }) async {
     tabs =
         withTabs ?? [_StubTab('ספר א'), _StubTab('ספר ב'), _StubTab('ספר ג')];
-    tabsBloc = _TestTabsBloc(TabsState(tabs: tabs, currentTabIndex: 0));
+    tabsBloc = _TestTabsBloc(
+      TabsState(tabs: tabs, currentTabIndex: currentTabIndex),
+    );
     settingsBloc = _TestSettingsBloc(
       SettingsState.initial().copyWith(
         readingTabsPlacement: SettingsRepository.readingTabsPlacementSide,
@@ -184,27 +188,109 @@ void main() {
     expect(selected.single.index, 1);
   });
 
-  testWidgets('tooltip מוצג רק כשהכותרת נחתכת', (tester) async {
+  testWidgets('ריחוף מציג שם מלא לכותרת קצרה ולכותרת חתוכה', (tester) async {
     await pumpPanel(tester, width: 300);
-    expect(
-      find.byTooltip('ספר א'),
-      findsNothing,
-      reason: 'כותרת קצרה נכנסת במלואה — אין צורך ב-tooltip',
-    );
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    try {
+      expect(find.byTooltip('ספר א'), findsOneWidget);
+      expect(find.text('ספר א'), findsOneWidget);
+      await mouse.moveTo(tester.getCenter(find.byTooltip('ספר א')));
+      await tester.pumpAndSettle();
+      expect(find.text('ספר א'), findsNWidgets(2));
+      expect(tabsBloc.addedEvents.whereType<SetCurrentTab>(), isEmpty);
+      await mouse.moveTo(const Offset(5, 500));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
 
-    await pumpPanel(tester, width: 120);
-    tabsBloc.emitState(
-      TabsState(
-        tabs: [_StubTab('כותרת ארוכה במיוחד שאינה נכנסת בעמודה צרה')],
-        currentTabIndex: 0,
-      ),
-    );
-    await tester.pumpAndSettle();
+      const longTitle = 'כותרת ארוכה במיוחד שאינה נכנסת בעמודה צרה';
+      await pumpPanel(tester, width: 120, withTabs: [_StubTab(longTitle)]);
+      expect(find.byTooltip(longTitle), findsOneWidget);
+      expect(find.text(longTitle), findsOneWidget);
+      await mouse.moveTo(tester.getCenter(find.byTooltip(longTitle)));
+      await tester.pumpAndSettle();
+      expect(find.text(longTitle), findsNWidgets(2));
+      expect(tabsBloc.addedEvents.whereType<SetCurrentTab>(), isEmpty);
+    } finally {
+      await mouse.removePointer();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+    }
+  });
 
-    expect(
-      find.byTooltip('כותרת ארוכה במיוחד שאינה נכנסת בעמודה צרה'),
-      findsOneWidget,
+  testWidgets('ריחוף בתחילת טאב נשמר בהתרחבות העמודה', (tester) async {
+    final tab = PdfBookTab(
+      book: PdfBook(title: 'ספר במעבר', path: '/tmp/hover-fixture.pdf'),
+      pageNumber: 1,
     );
+    addTearDown(tab.dispose);
+    await pumpPanel(tester, collapsed: true, withTabs: [tab]);
+
+    final title = find.text(tab.title);
+    final popupText = find.byWidgetPredicate(
+      (widget) =>
+          widget is Text && widget.data == tab.title && widget.maxLines == null,
+    );
+    final popup = find
+        .ancestor(of: popupText, matching: find.byType(FadeTransition))
+        .first;
+    void expectAnchor(Offset target) {
+      final box = tester.getRect(popup);
+      final expected = positionDependentBox(
+        size: tester.view.physicalSize / tester.view.devicePixelRatio,
+        childSize: box.size,
+        target: target,
+        verticalOffset: AppTokens.spaceLG,
+        preferBelow: true,
+      );
+      expect((box.topLeft - expected).distance, lessThan(0.01));
+    }
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    try {
+      expect(title, findsNothing);
+      final collapsedTarget = tester.getRect(find.byTooltip(tab.title));
+      await mouse.moveTo(
+        Offset(collapsedTarget.right - 2, collapsedTarget.center.dy),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(popupText, findsOneWidget);
+      expectAnchor(collapsedTarget.center);
+
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getRect(find.byType(VerticalReadingTabStrip)).width,
+        greaterThan(kCollapsedTabsColumnWidth),
+      );
+      expect(title, findsNWidgets(2));
+      final rowText = find.byWidgetPredicate(
+        (widget) =>
+            widget is Text && widget.data == tab.title && widget.maxLines == 1,
+      );
+      final titleArea = find
+          .ancestor(of: rowText, matching: find.byType(Expanded))
+          .first;
+      expectAnchor(tester.getCenter(titleArea));
+      expect(tabsBloc.addedEvents.whereType<SetCurrentTab>(), isEmpty);
+
+      final close = tester.getCenter(find.byTooltip('סגור כרטיסייה'));
+      await mouse.moveTo(close);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('סגור כרטיסייה'), findsOneWidget);
+      expect(popupText, findsNothing);
+      await mouse.down(close);
+      await mouse.up();
+      await tester.pumpAndSettle();
+      expect(tabsBloc.addedEvents.whereType<RemoveTab>().single.tab, same(tab));
+      expect(tabsBloc.addedEvents.whereType<SetCurrentTab>(), isEmpty);
+    } finally {
+      await mouse.removePointer();
+      await tester.pumpAndSettle();
+    }
   });
 
   testWidgets('tooltip של טאב טקסט שטרם נבנה כולל את המיקום מה-DB', (
@@ -440,7 +526,7 @@ void main() {
   testWidgets('כפתור ה-X של הכרטיסיה הפעילה סוגר אותה', (tester) async {
     await pumpPanel(tester);
 
-    final closeButton = find.byTooltip('סגור כרטיסיה');
+    final closeButton = find.byTooltip('סגור כרטיסייה');
     expect(closeButton, findsOneWidget, reason: 'X מוצג בכרטיסיה הפעילה בלבד');
     tester
         .widget<IconButton>(
@@ -461,7 +547,7 @@ void main() {
     // בדסקטופ הגרירה מיידית, ולכן זה המסלול שבו לחיצה על ה-X עלולה להיבלע.
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
     await pumpPanel(tester, collapsed: true);
-    final closeButton = find.byTooltip('סגור כרטיסיה');
+    final closeButton = find.byTooltip('סגור כרטיסייה');
     expect(closeButton, findsNothing, reason: 'בלי ריחוף אין X');
 
     final strip = tester.getRect(find.byType(VerticalReadingTabStrip));
@@ -612,13 +698,32 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('הגדלת סקייל הטקסט מחזירה tooltip לכותרת שנחתכה', (tester) async {
-    // מדידת הכותרת מוטמנת; המפתח כולל את הסקייל, אחרת הערך הישן היה נשאר.
+  testWidgets('התצוגה המקדימה שומרת את השם המלא אחרי הגדלת הטקסט', (
+    tester,
+  ) async {
     await pumpPanel(tester, width: 300);
-    expect(find.byTooltip('ספר א'), findsNothing);
-
-    await pumpPanel(tester, width: 300, textScale: 6.0);
     expect(find.byTooltip('ספר א'), findsOneWidget);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    try {
+      await mouse.moveTo(tester.getCenter(find.byTooltip('ספר א')));
+      await tester.pumpAndSettle();
+      expect(find.text('ספר א'), findsNWidgets(2));
+      await mouse.moveTo(const Offset(5, 500));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+
+      await pumpPanel(tester, width: 300, textScale: 6.0);
+      expect(find.byTooltip('ספר א'), findsOneWidget);
+      await mouse.moveTo(tester.getCenter(find.byTooltip('ספר א')));
+      await tester.pumpAndSettle();
+      expect(find.text('ספר א'), findsNWidgets(2));
+      expect(tabsBloc.addedEvents.whereType<SetCurrentTab>(), isEmpty);
+    } finally {
+      await mouse.removePointer();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+    }
   });
 
   testWidgets('ctrl+לחיצה משדר ToggleTabSelection', (tester) async {
@@ -723,7 +828,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('הצמד כרטיסיה'), findsOneWidget);
+    expect(find.text('הצמד כרטיסייה'), findsOneWidget);
     expect(find.text('סגור הכל'), findsOneWidget);
 
     await tester.tap(find.text('סגור הכל'));
@@ -755,7 +860,7 @@ void main() {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     await pumpPanel(tester);
     final draggables = find
-        .byType(LongPressDraggable<OpenedTab>)
+        .bySubtype<LongPressDraggable<OpenedTab>>()
         .evaluate()
         .length;
     debugDefaultTargetPlatformOverride = null;
@@ -767,11 +872,9 @@ void main() {
     );
   });
 
-  testWidgets('במגע לחיצה ארוכה פותחת את תפריט ההקשר ואינה מסדרת מחדש', (
+  testWidgets('במגע לחיצה ארוכה וגרירה מסדרות מחדש ואינן פותחות תפריט', (
     tester,
   ) async {
-    // תפריט ההקשר זוכה בזירת המחוות מול הגרירה — התנהגות זהה לזו של הרצועה
-    // העליונה, שגם בה לחיצה ארוכה במגע פותחת תפריט.
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     await pumpPanel(tester);
 
@@ -786,11 +889,54 @@ void main() {
     await tester.pumpAndSettle();
 
     final moves = tabsBloc.addedEvents.whereType<MoveTab>().toList();
-    final menuOpen = find.text('הצמד כרטיסיה').evaluate().isNotEmpty;
+    final menuOpen = find.text('הצמד כרטיסייה').evaluate().isNotEmpty;
+    debugDefaultTargetPlatformOverride = null;
+
+    expect(menuOpen, isFalse);
+    expect(moves, hasLength(1));
+  });
+
+  testWidgets('במגע לחיצה ארוכה ושחרור במקום פותחים את תפריט ההקשר', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    await pumpPanel(tester);
+
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.text('ספר א')),
+    );
+    await tester.pump(kLongPressTimeout + const Duration(milliseconds: 50));
+    await gesture.up();
+    await tester.pumpAndSettle();
+
+    final moves = tabsBloc.addedEvents.whereType<MoveTab>().toList();
+    final menuOpen = find.text('הצמד כרטיסייה').evaluate().isNotEmpty;
     debugDefaultTargetPlatformOverride = null;
 
     expect(menuOpen, isTrue);
     expect(moves, isEmpty);
+  });
+
+  testWidgets('באנדרואיד לחיצה ארוכה על ה-X פותחת את תפריט הכרטיסיה', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    await pumpPanel(tester);
+
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.byTooltip('סגור כרטיסייה').first),
+      kind: PointerDeviceKind.touch,
+    );
+    await tester.pump(kLongPressTimeout + const Duration(milliseconds: 100));
+    await gesture.up();
+    await tester.pumpAndSettle();
+
+    final menuOpen = find.text('הצמד כרטיסייה').evaluate().length;
+    final removes = tabsBloc.addedEvents.whereType<RemoveTab>().toList();
+    debugDefaultTargetPlatformOverride = null;
+
+    expect(menuOpen, 1);
+    expect(removes, isEmpty);
   });
 
   testWidgets(
@@ -799,14 +945,14 @@ void main() {
       await pumpPanel(tester);
 
       final gesture = await tester.startGesture(
-        tester.getCenter(find.byTooltip('סגור כרטיסיה')),
+        tester.getCenter(find.byTooltip('סגור כרטיסייה')),
         kind: PointerDeviceKind.touch,
       );
       await tester.pump(kLongPressTimeout + const Duration(milliseconds: 100));
       await gesture.up();
       await tester.pumpAndSettle();
 
-      expect(find.text('הצמד כרטיסיה'), findsOneWidget);
+      expect(find.text('הצמד כרטיסייה'), findsOneWidget);
       expect(tabsBloc.addedEvents.whereType<RemoveTab>(), isEmpty);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.windows),
@@ -888,7 +1034,7 @@ void main() {
           expect(moves, hasLength(1));
           expect(moves.single.tab, same(tabs[0]));
           expect(moves.single.newIndex, 2);
-          expect(find.text('הצמד כרטיסיה'), findsNothing);
+          expect(find.text('הצמד כרטיסייה'), findsNothing);
         },
         variant: TargetPlatformVariant.only(TargetPlatform.windows),
       );
@@ -919,7 +1065,7 @@ void main() {
             await tester.pumpAndSettle();
             expect(scrollable.position.pixels, greaterThan(before));
             expect(tabsBloc.addedEvents.whereType<MoveTab>(), isEmpty);
-            expect(find.text('הצמד כרטיסיה'), findsNothing);
+            expect(find.text('הצמד כרטיסייה'), findsNothing);
           }
         },
         variant: TargetPlatformVariant.only(TargetPlatform.windows),
@@ -935,7 +1081,7 @@ void main() {
     await tester.pump(kLongPressTimeout + const Duration(milliseconds: 50));
     await gesture.up();
     await tester.pumpAndSettle();
-    expect(find.text('הצמד כרטיסיה'), findsOneWidget);
+    expect(find.text('הצמד כרטיסייה'), findsOneWidget);
     expect(tabsBloc.addedEvents.whereType<MoveTab>(), isEmpty);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
@@ -1017,7 +1163,7 @@ void main() {
     expect(
       find.descendant(
         of: row('ספר ב'),
-        matching: find.byTooltip('סגור כרטיסיה'),
+        matching: find.byTooltip('סגור כרטיסייה'),
       ),
       findsOneWidget,
       reason: 'הכרטיסיה הפעילה מציגה X',
@@ -1075,6 +1221,91 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('ספר נוסף'), findsOneWidget);
+  });
+
+  group('הכרטיסיה הפעילה נשארת גלויה בעמודה נגללת (issue #5772)', () {
+    List<OpenedTab> manyTabs() => [
+      for (var i = 0; i < 40; i++) _StubTab('כרטיסיה $i'),
+    ];
+
+    Rect columnRect(WidgetTester tester) => tester.getRect(
+      find.descendant(
+        of: find.byType(VerticalReadingTabStrip),
+        matching: find.byType(Scrollable),
+      ),
+    );
+
+    ScrollPosition columnPosition(WidgetTester tester) => tester
+        .state<ScrollableState>(
+          find.descendant(
+            of: find.byType(VerticalReadingTabStrip),
+            matching: find.byType(Scrollable),
+          ),
+        )
+        .position;
+
+    void expectVisible(WidgetTester tester, String title) {
+      final column = columnRect(tester);
+      final tab = tester.getRect(find.text(title));
+      expect(
+        tab.top >= column.top - 0.5 && tab.bottom <= column.bottom + 0.5,
+        isTrue,
+        reason: '$title ($tab) חייבת להיות בתוך העמודה ($column)',
+      );
+    }
+
+    testWidgets('בפתיחה העמודה גלולה לכרטיסיה הפעילה', (tester) async {
+      await pumpPanel(tester, withTabs: manyTabs(), currentTabIndex: 35);
+      expectVisible(tester, 'כרטיסיה 35');
+    });
+
+    testWidgets('כרטיסיה שנוספה בסוף ונבחרה נגללת לתצוגה', (tester) async {
+      await pumpPanel(tester, withTabs: manyTabs());
+      final added = _StubTab('ספר חדש');
+      tabsBloc.emitState(
+        TabsState(tabs: [...tabs, added], currentTabIndex: tabs.length),
+      );
+      await tester.pumpAndSettle();
+      expectVisible(tester, 'ספר חדש');
+    });
+
+    testWidgets('מעבר לכרטיסיה גלויה אינו מזיז את העמודה', (tester) async {
+      await pumpPanel(tester, withTabs: manyTabs());
+      tabsBloc.emitState(tabsBloc.state.copyWith(currentTabIndex: 2));
+      await tester.pumpAndSettle();
+      expect(columnPosition(tester).pixels, 0);
+    });
+
+    testWidgets('גלילה ידנית נשמרת כל עוד הכרטיסיה הפעילה לא התחלפה', (
+      tester,
+    ) async {
+      await pumpPanel(tester, withTabs: manyTabs());
+      columnPosition(tester).jumpTo(300);
+      await tester.pump();
+      tabsBloc.emitState(tabsBloc.state.copyWith(forceUpdate: true));
+      await tester.pumpAndSettle();
+      expect(columnPosition(tester).pixels, 300);
+    });
+
+    testWidgets(
+      'סגירת הכרטיסיה הפעילה כשהיא מוסתרת מגלה את הבאה באותו אינדקס',
+      (tester) async {
+        await pumpPanel(tester, withTabs: manyTabs(), currentTabIndex: 20);
+        columnPosition(tester).jumpTo(0);
+        await tester.pump();
+        final column = columnRect(tester);
+        expect(
+          tester.getRect(find.text('כרטיסיה 21')).top,
+          greaterThan(column.bottom),
+          reason: 'הכרטיסיה הבאה מחוץ לתצוגה לפני הסגירה',
+        );
+
+        final remaining = [...tabs]..removeAt(20);
+        tabsBloc.emitState(TabsState(tabs: remaining, currentTabIndex: 20));
+        await tester.pumpAndSettle();
+        expectVisible(tester, 'כרטיסיה 21');
+      },
+    );
   });
 
   testWidgets('אייקון הכיווץ מתהפך לפי מצב העמודה', (tester) async {

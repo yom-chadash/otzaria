@@ -7,7 +7,9 @@ import 'package:otzaria/data/constants/database_constants.dart';
 import 'package:otzaria/data/data_providers/book_database_resolver.dart';
 import 'package:otzaria/data/data_providers/sqlite_data_provider.dart';
 import 'package:otzaria/data/data_providers/user_books_database_holder.dart';
+import 'package:otzaria/data/sqlite/sqlite3_api.dart' as sqlite;
 import 'package:otzaria/migration/database/daos/database.dart';
+import 'package:otzaria/migration/database/query_loader.dart';
 import 'package:otzaria/migration/database/repository/seforim_repository.dart';
 import 'package:otzaria/migration/models/book.dart' as migration_models;
 import 'package:otzaria/migration/models/category.dart' as migration_models;
@@ -162,6 +164,81 @@ void main() {
       );
 
       expect(result, isEmpty);
+    });
+
+    test('קריאת אבות במסד עם סטטיסטיקות אינה סורקת את כל הקטגוריות', () {
+      final db = sqlite.sqlite3.openInMemory();
+      addTearDown(db.close);
+      db.execute('''
+        CREATE TABLE category (id INTEGER PRIMARY KEY, parentId INTEGER, title TEXT);
+        CREATE INDEX idx_category_parent ON category(parentId);
+        WITH RECURSIVE ids(id) AS (
+          VALUES (1) UNION ALL SELECT id + 1 FROM ids WHERE id < 1500
+        )
+        INSERT INTO category
+        SELECT id, CASE WHEN id < 10 THEN NULL ELSE id / 10 END, 'קטגוריה'
+        FROM ids;
+        ANALYZE;
+      ''');
+      final sql = QueryLoader.loadQueries(
+        'CategoryQueries.sq',
+      )['selectAncestry']!;
+      final plan = db
+          .select('EXPLAIN QUERY PLAN $sql', [123])
+          .map((row) => row['detail'])
+          .join('\n');
+
+      expect(plan, isNot(matches(RegExp(r'\bSCAN category\b'))));
+    });
+
+    test('מסד מצורף בלי טבלת closure תומך בהורה חסר ובמעגל', () async {
+      final dbPath = path.join(tempDir.path, 'legacy.db');
+      final rawDb = sqlite.sqlite3.open(dbPath);
+      try {
+        rawDb.execute('''
+          CREATE TABLE category (id INTEGER PRIMARY KEY, parentId INTEGER, title TEXT);
+          INSERT INTO category VALUES
+            (1, 99, 'הורה קיים'), (2, 1, 'בן'),
+            (3, 4, 'ראשון'), (4, 3, 'שני');
+        ''');
+      } finally {
+        rawDb.close();
+      }
+      final attachedDb = MyDatabase.untrusted(dbPath);
+      addTearDown(attachedDb.close);
+      final attachedRepo = SeforimRepository(attachedDb);
+      await attachedRepo.ensureInitialized();
+
+      expect(
+        await BookDatabaseResolver.buildCategoryPath(attachedRepo, 2),
+        'הורה קיים, בן',
+      );
+      expect(
+        await BookDatabaseResolver.buildCategoryPath(attachedRepo, 3),
+        'שני, ראשון',
+      );
+    });
+
+    test('מסד ישן בלי עמודת הורה מחזיר את כותרת הקטגוריה', () async {
+      final dbPath = path.join(tempDir.path, 'parentless.db');
+      final rawDb = sqlite.sqlite3.open(dbPath);
+      try {
+        rawDb.execute('''
+          CREATE TABLE category (id INTEGER PRIMARY KEY, title TEXT);
+          INSERT INTO category VALUES (1, 'מדף');
+        ''');
+      } finally {
+        rawDb.close();
+      }
+      final attachedDb = MyDatabase.untrusted(dbPath);
+      addTearDown(attachedDb.close);
+      final attachedRepo = SeforimRepository(attachedDb);
+      await attachedRepo.ensureInitialized();
+
+      expect(
+        await BookDatabaseResolver.buildCategoryPath(attachedRepo, 1),
+        'מדף',
+      );
     });
   });
 
@@ -360,6 +437,120 @@ void main() {
       );
 
       expect(result, isNull);
+    });
+
+    group('כותרת שנשמרה בלי גרשיים (#2766)', () {
+      List<ResolvedBookRepositoryCandidate> officialThenUser() => [
+        ResolvedBookRepositoryCandidate(
+          repository: seforimRepo,
+          source: BookSource.official,
+        ),
+        ResolvedBookRepositoryCandidate(
+          repository: userBooksRepo,
+          source: BookSource.user,
+        ),
+      ];
+
+      Future<String?> resolvedTitle(String title, {int? categoryId}) async {
+        final record = await BookDatabaseResolver.resolveBookInCandidates(
+          title: title,
+          categoryId: categoryId,
+          candidates: officialThenUser(),
+        );
+        return record?.book.title;
+      }
+
+      Future<int> addOfficialRename() async {
+        final categoryId = await insertBookFor(
+          repo: seforimRepo,
+          title: 'שו״ת באר מרדכי',
+        );
+        await seforimRepo.executeRawQuery('UPDATE book SET id = 7458');
+        return categoryId;
+      }
+
+      test('התאמה מדויקת במסד מאוחר גוברת על כותרת ישנה רשמית', () async {
+        await addOfficialRename();
+        await insertBookFor(repo: userBooksRepo, title: 'שות באר מרדכי');
+
+        final record = await BookDatabaseResolver.resolveBookInCandidates(
+          title: 'שות באר מרדכי',
+          candidates: officialThenUser(),
+        );
+
+        expect(record?.source, BookSource.user);
+        expect(record?.book.title, 'שות באר מרדכי');
+      });
+
+      test('כותרת ישנה מוצאת רק את המזהה הרשמי מהדלתא', () async {
+        await insertBookFor(repo: seforimRepo, title: 'שו״ת באר מרדכי');
+        expect(await resolvedTitle('שות באר מרדכי'), isNull);
+        await seforimRepo.executeRawQuery('UPDATE book SET id = 7458');
+        expect(await resolvedTitle('שות באר מרדכי'), 'שו״ת באר מרדכי');
+        expect(await resolvedTitle('שו"ת באר מרדכי'), isNull);
+      });
+
+      test('כותרת קודמת של טקסט לא מחליפה בקשת PDF', () async {
+        await addOfficialRename();
+        final record = await BookDatabaseResolver.resolveBookInCandidates(
+          title: 'שות באר מרדכי',
+          candidates: officialThenUser(),
+          fileType: 'pdf',
+        );
+        expect(record, isNull);
+      });
+
+      test('כותרת קודמת של ספר רשמי לא פונה למסד מצורף', () async {
+        await addOfficialRename();
+        final record = await BookDatabaseResolver.resolveBookInCandidates(
+          title: 'שות באר מרדכי',
+          candidates: [
+            ResolvedBookRepositoryCandidate(
+              repository: seforimRepo,
+              source: BookSource.attached('review'),
+            ),
+          ],
+        );
+        expect(record, isNull);
+      });
+
+      test('התאמה מדויקת גוברת על התאמה בלי גרשיים', () async {
+        await insertBookFor(
+          repo: seforimRepo,
+          title: 'שו״ת חכם',
+          categoryTitle: 'א',
+        );
+        final plainCategoryId = await insertBookFor(
+          repo: seforimRepo,
+          title: 'שות חכם',
+          categoryTitle: 'ב',
+        );
+
+        expect(await resolvedTitle('שות חכם'), 'שות חכם');
+        expect(
+          await resolvedTitle('שות חכם', categoryId: plainCategoryId),
+          'שות חכם',
+        );
+      });
+
+      test('כמה מועמדים בלי קטגוריה מכריעה — לא מנחשים', () async {
+        final quotedCategoryId = await insertBookFor(
+          repo: seforimRepo,
+          title: 'שו״ת דברי חיים',
+          categoryTitle: 'א',
+        );
+        await insertBookFor(
+          repo: seforimRepo,
+          title: 'שו"ת דברי חיים',
+          categoryTitle: 'ב',
+        );
+
+        expect(await resolvedTitle('שות דברי חיים'), isNull);
+        expect(
+          await resolvedTitle('שות דברי חיים', categoryId: quotedCategoryId),
+          isNull,
+        );
+      });
     });
   });
 

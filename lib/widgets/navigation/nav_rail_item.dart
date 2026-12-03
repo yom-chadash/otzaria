@@ -17,19 +17,21 @@
 import 'package:flutter/material.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:otzaria/theme/app_tokens.dart';
+import 'package:otzaria/theme/layout_tokens.dart';
+import 'package:otzaria/widgets/controls/contained_tooltip.dart';
 import 'package:otzaria/widgets/misc/rtl_icon.dart';
 import 'package:otzaria/theme/app_motion.dart';
 
 class NavRailItem extends StatelessWidget {
   /// רוחב הפריט במצב רגיל ובמצב קומפקטי. ה-SizedBox העוטף את הסרגל חייב
   /// להשתמש באותו ערך, אחרת ייווצר overflow בין רוחב הסרגל לרוחב הפריטים.
-  static const double width = 74;
-  static const double compactWidth = 60;
+  static const double width = LayoutConstraints.navRailWidth;
+  static const double compactWidth = LayoutConstraints.navRailWidthCompact;
 
   /// רוחב מינימלי לאינדיקטור הבחירה (ה-pill) — מצטמצם במצב קומפקטי כדי
   /// לשמור על יחס שוליים דומה לרוחב הסרגל.
   static const double _indicatorWidth = 56;
-  static const double _compactIndicatorWidth = 44;
+  static const double _compactIndicatorWidth = 40;
 
   /// אייקון רגיל (כשלא נבחר). חובה כשלא הועבר [imageAsset].
   final IconData? icon;
@@ -53,7 +55,8 @@ class NavRailItem extends StatelessWidget {
   /// Callback בעת לחיצה
   final VoidCallback onTap;
 
-  /// טקסט Tooltip (לרוב קיצור מקלדת) — אופציונלי
+  /// טקסט Tooltip (לרוב קיצור מקלדת) — אופציונלי. טקסט שחוזר על [label]
+  /// לא מוצג.
   final String? tooltip;
 
   /// האם להדגיש את הפריט בגלל סיור מודרך
@@ -88,7 +91,8 @@ class NavRailItem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
 
     final iconColor = isSelected
         ? cs.onSecondaryContainer
@@ -113,19 +117,38 @@ class NavRailItem extends StatelessWidget {
             ),
           );
 
-    if (tooltip != null) {
+    final railWidth = compact ? compactWidth : width;
+
+    // טולטיפ שחוזר על התווית שמתחת לאייקון מיותר.
+    if (!tooltipRepeatsLabel(tooltip, label)) {
+      final confineToRail = theme.platform == TargetPlatform.windows;
+      final verticalOffset =
+          TooltipTheme.of(context).verticalOffset ?? AppTokens.spaceLG;
       iconWidget = Tooltip(
-        preferBelow: false,
         message: tooltip!,
+        preferBelow: false,
+        textAlign: confineToRail ? TextAlign.center : null,
+        constraints: confineToRail
+            ? BoxConstraints(maxWidth: railWidth - AppTokens.spaceXS)
+            : null,
+        positionDelegate: confineToRail
+            ? (position) => _railTooltipPosition(
+                position,
+                railWidth: railWidth,
+                verticalOffset: verticalOffset,
+              )
+            : null,
         child: iconWidget,
       );
     }
 
     return SizedBox(
       key: tourItemKey,
-      width: compact ? compactWidth : width,
+      width: railWidth,
       child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
+        padding: EdgeInsets.symmetric(
+          vertical: compact ? AppTokens.space2XS : AppTokens.spaceXS,
+        ),
         // התווית שמתחת לכפתור היא שמו הנגיש; ה-tooltip הוא קיצור המקשים.
         child: MergeSemantics(
           child: Semantics(
@@ -212,4 +235,40 @@ class NavRailItem extends StatelessWidget {
       color: color,
     );
   }
+}
+
+/// ממקם את הטולטיפ בתוך רוחב סרגל הניווט כדי שלא יגלוש לשטח התוסף (WebView HWND).
+Offset _railTooltipPosition(
+  TooltipPositionContext position, {
+  required double railWidth,
+  required double verticalOffset,
+}) {
+  final railLeft = (position.target.dx - railWidth / 2).clamp(
+    0.0,
+    (position.overlaySize.width - railWidth).clamp(0.0, double.infinity),
+  );
+  final railRight = (railLeft + railWidth).clamp(
+    0.0,
+    position.overlaySize.width,
+  );
+  final maxX = (railRight - position.tooltipSize.width).clamp(
+    railLeft,
+    railRight,
+  );
+  final x = (position.target.dx - position.tooltipSize.width / 2).clamp(
+    railLeft,
+    maxX,
+  );
+  final aboveY =
+      position.target.dy - verticalOffset - position.tooltipSize.height;
+  final belowY = position.target.dy + verticalOffset;
+  final fitsAbove = aboveY >= 0;
+  final y = (fitsAbove ? aboveY : belowY).clamp(
+    0.0,
+    (position.overlaySize.height - position.tooltipSize.height).clamp(
+      0.0,
+      double.infinity,
+    ),
+  );
+  return Offset(x, y);
 }

@@ -11,9 +11,20 @@ import 'package:otzaria/settings/settings_exports.dart';
 import 'package:path/path.dart' as p;
 import 'package:yaml/yaml.dart';
 
+import '../../tool/release/download_assistant_selection.dart'
+    show kZmanenuArchiveName, kZmanenuDropFolder;
+
 /// טסטים על סקריפטי ה-Inno Setup. הם אינם נבנים ב-CI של הטסטים, ולכן ההגנה
 /// היחידה עליהם היא קריאת הטקסט ואימות האינוריאנטות שמקשרות ביניהם לבין
 /// [AppPaths] — שם האפליקציה קוראת את אותם מסמנים ומפתחות.
+
+const _innoSigningArgs =
+    r"@(& ./tool/signing/windows/inno_args.ps1 "
+    r"-Required:($env:SIGN_WINDOWS -eq 'true'))";
+
+String _signedInnoCommand(String arguments) =>
+    r'& "$env:ISCC" '
+    '$_innoSigningArgs $arguments';
 
 const _regular = 'otzaria.iss';
 const _full = 'otzaria_full.iss';
@@ -736,6 +747,33 @@ void main() {
     });
   });
 
+  group('חבילת מחברי זמננו לצד המתקין', () {
+    for (final name in [_regular, _full]) {
+      test('$name: מועתקת למיקום האיסוף של שורש הנתונים, גם בהתקנה ניידת', () {
+        final script = _script(name);
+        final files = _squeeze(
+          _sections(script, 'Files').join().replaceAll('\\\n', ' '),
+        );
+        expect(
+          files,
+          contains(
+            'Source: "{src}\\$kZmanenuArchiveName*"; '
+            'DestDir: "{code:GetOfficialDropDir}"; Flags: external '
+            'skipifsourcedoesntexist',
+          ),
+        );
+        final routine = _routine(script, 'function GetOfficialDropDir(');
+        expect(routine, contains('if PortableMode then'));
+        expect(routine, contains("ExpandConstant('{app}') + '\\otzaria_data'"));
+        expect(routine, contains("ExpandConstant('{userappdata}\\otzaria')"));
+        expect(
+          routine,
+          contains("'\\${kZmanenuDropFolder.replaceAll('/', '\\')}'"),
+        );
+      });
+    }
+  });
+
   group('חלקי הספרייה והאינדקס לצד המתקין הרגיל', () {
     test('$_regular: התמיכה נבנית רק עם המניפסטים, בשתי הארכיטקטורות', () {
       final script = _script(_regular);
@@ -943,10 +981,18 @@ void main() {
       expect(
         extract,
         contains(
-          'IndexBackedUp := (not WithIndex) or (not DirExists(TargetIndex)) or',
+          'IndexBackedUp := WithIndex and DirExists(TargetIndex);',
         ),
       );
-      expect(extract, contains('if WithIndex and DirExists(TargetIndex) then'));
+      expect(
+        extract,
+        matches(
+          RegExp(
+            r'if IndexBackedUp then\s+RestoreLibraryBackup\(IndexBackup, TargetIndex\)',
+          ),
+        ),
+      );
+      expect(extract, isNot(contains('DelTree(TargetIndex,')));
       expect(
         extract,
         isNot(contains('Abort')),
@@ -1048,11 +1094,11 @@ void main() {
       );
       expect(
         _workflowStep('Build regular installer'),
-        contains(r'& "$env:ISCC" installer\otzaria.iss'),
+        contains(_signedInnoCommand(r'installer\otzaria.iss')),
       );
       expect(
         _workflowStep('Build regular installer (ARM64)'),
-        contains(r'& "$env:ISCC" /DAppArch=arm64 installer\otzaria.iss'),
+        contains(_signedInnoCommand(r'/DAppArch=arm64 installer\otzaria.iss')),
       );
       expect(
         workflow.split(r'/DAppArch=arm64 installer\otzaria.iss').length - 1,
@@ -1457,6 +1503,38 @@ void main() {
     }
   });
 
+  group('הסרה שקטה לא שואלת על מחיקת הספרים', () {
+    String uninit(String name) =>
+        _routine(_script(name), 'function InitializeUninstall(): Boolean;');
+
+    for (final name in _scripts) {
+      test(
+        '$name: כל MsgBox ב-InitializeUninstall אחרי יציאה ב-UninstallSilent',
+        () {
+          final body = uninit(name);
+          final guard = body.indexOf('if UninstallSilent then\n    exit;');
+          expect(
+            guard,
+            greaterThanOrEqualTo(0),
+            reason:
+                'MsgBox אינו מדוכא ב-/SUPPRESSMSGBOXES (רק SuppressibleMsgBox), '
+                'ולכן ההסרה בהיקף השני (/VERYSILENT /CROSSSCOPE=1) נתקעה על השאלה',
+          );
+          expect(guard, lessThan(body.indexOf('MsgBox(')));
+          expect(
+            guard,
+            greaterThan(body.indexOf('DeleteUserDataOnUninstall := False;')),
+            reason: 'ברירת המחדל השקטה שומרת את הספרים והנתונים',
+          );
+        },
+      );
+    }
+
+    test('שני המתקינים חולקים AppId — שגרת ההסרה זהה', () {
+      expect(uninit(_full), uninit(_regular));
+    });
+  });
+
   group('שיגור-מחדש עם מצב מפורש — בלי לשאול שוב', () {
     for (final name in _scripts) {
       test(
@@ -1760,7 +1838,9 @@ void main() {
       expect(step, contains(r'.\installer\download_full_installer_assets.ps1'));
       expect(
         step,
-        contains(r'& "$env:ISCC" /DAppArch=arm64 installer\otzaria_full.iss'),
+        contains(
+          _signedInnoCommand(r'/DAppArch=arm64 installer\otzaria_full.iss'),
+        ),
       );
       expect(
         step,
@@ -2096,15 +2176,35 @@ void main() {
       }
 
       final step = _workflowStep('Re-sign and verify the app bundle');
-      expect(step, contains('codesign --force --sign -'));
+      const sign =
+          r'bash tool/signing/macos/sign_app.sh "$APP_PATH" '
+          r'"${MACOS_SIGNING_IDENTITY:--}" macos/Runner/Release.entitlements';
+      const verify =
+          r'bash tool/signing/macos/verify_app.sh "$APP_PATH" '
+          r'${MACOS_SIGNING_SHA256:+"$MACOS_SIGNING_SHA256"}';
+      expect(step, contains(sign));
+      expect(step, contains(verify));
+      expect(step.indexOf(verify), greaterThan(step.indexOf(sign)));
       expect(
         step,
-        contains('--entitlements macos/Runner/Release.entitlements'),
+        contains('VERIFY_ENTITLEMENTS_FILE=macos/Runner/Release.entitlements'),
+        reason: 'האימות משווה להרשאות המקוריות אחרי החתימה מחדש',
+      );
+      final signer = File('tool/signing/macos/sign_app.sh').readAsStringSync();
+      expect(
+        signer,
+        contains(r'sign_args=(--force --sign "$identity" --timestamp=none)'),
+      );
+      expect(
+        signer,
+        contains(
+          r'codesign "${sign_args[@]}" --entitlements "$entitlements" "$app"',
+        ),
         reason: 'חתימה מחדש בלי ההרשאות מוחקת אותן מהבינארי',
       );
       expect(
-        step,
-        contains('codesign --verify --deep --strict'),
+        File('tool/signing/macos/verify_app.sh').readAsStringSync(),
+        contains(r'codesign --verify --deep --strict --verbose=2 "$target"'),
         reason: 'בלי שער האימות bundle פגום עובר בשקט אל המשתמשים',
       );
 
@@ -2148,8 +2248,19 @@ void main() {
       final next = _routine(script, 'function NextButtonClick(');
       expect(
         next,
-        contains('AskPortableLibraryChoice()'),
+        contains(
+          'if (CurPageID = wpReady) and Result then\n'
+          '    AskPortableLibraryChoice();',
+        ),
         reason: 'השאלה חייבת לרוץ בעמוד Ready, לפני תחילת ההתקנה',
+      );
+      expect(
+        next.indexOf('if WizardSilent then\n    exit;'),
+        allOf(
+          isNonNegative,
+          lessThan(next.indexOf('AskPortableLibraryChoice()')),
+        ),
+        reason: 'בהתקנה שקטה נשמרת ברירת המחדל של התקנת הספרייה',
       );
     });
 
@@ -2169,9 +2280,48 @@ void main() {
       );
     });
 
-    test('$_full: הדילוג כותב את ה-marker ויוצא לפני החילוץ', () {
-      final body = _routine(_script(_full), 'procedure CurStepChanged(');
-      final skipAt = body.indexOf('PortableMode and PortableSkipLibrary');
+    test('$_full: הדילוג מונע העתקת ארכיונים ויוצא לפני החילוץ', () {
+      final script = _script(_full);
+      final shouldInstall = _routine(
+        script,
+        'function ShouldInstallBundledLibrary(',
+      );
+      expect(
+        shouldInstall,
+        contains('Result := not (PortableMode and PortableSkipLibrary);'),
+      );
+
+      final files = _section(script, 'Files').split('\n');
+      final archives = files.where(
+        (line) => line.startsWith(r'Source: "library_db\'),
+      );
+      expect(archives, hasLength(4));
+      for (final archive in archives) {
+        expect(archive, contains('DestDir: "{code:GetBundledArchiveDir}"'));
+        expect(archive, contains('Flags: deleteafterinstall nocompression'));
+        expect(archive, contains('Check: ShouldInstallBundledLibrary'));
+      }
+      for (final tool in ['zstd.exe', '7za.exe']) {
+        final entry = files.singleWhere(
+          (line) => line.startsWith('Source: "$tool"'),
+        );
+        expect(entry, contains('DestDir: "{tmp}"'));
+        expect(entry, contains('Check: ShouldInstallBundledLibrary'));
+      }
+      for (final extractor in [
+        'ExtractBundledDatabase',
+        'ExtractBundledTarArchive',
+      ]) {
+        expect(
+          _routine(script, 'procedure $extractor('),
+          contains(
+            r"ArchivePath := GetBundledArchiveDir('') + '\' + ArchiveName;",
+          ),
+        );
+      }
+
+      final body = _routine(script, 'procedure CurStepChanged(');
+      final skipAt = body.indexOf('if not ShouldInstallBundledLibrary() then');
       final extractAt = body.indexOf('zstd.exe');
 
       expect(skipAt, greaterThan(0));
@@ -2945,8 +3095,12 @@ void main() {
         script.replaceAll(manifestConst, ''),
         isNot(contains('otzaria-')),
       );
-      // explorer.exe ו-curl.exe הם תוכניות מערכת, לא נכסים של release.
+      // explorer.exe ו-curl.exe הם תוכניות מערכת, לא נכסים של release. מחברי
+      // זמננו אינו במניפסט: שמו הוא החוזה עם האפליקציה (offlinePackageName).
+      const zmanenuConst = "ZmanenuArchive = 'zmanenu-offline.tar.zst';";
+      expect(script, contains(zmanenuConst));
       final literals = script
+          .replaceAll(zmanenuConst, '')
           .replaceAll(r"ExpandConstant('{win}\explorer.exe')", '')
           .replaceAll(r"ExpandConstant('{win}\Sysnative\curl.exe')", '')
           .replaceAll(r"ExpandConstant('{sys}\curl.exe')", '');
@@ -3009,10 +3163,22 @@ void main() {
       final connectAdds = RegExp(r'ConnectPage\.Add\(').allMatches(script);
       expect(connectAdds, hasLength(1));
       expect(fetch, contains("ConnectPage.Add(Url, FileName, '')"));
+      // ושל מחברי זמננו: רשימת ה-release ומניפסט החלקים, שהם מקור ה-hash שלו.
       expect(
         RegExp(r'FetchToTemp\(').allMatches(script).length,
-        3,
-        reason: 'רק רשימת ה-release והמניפסט יורדים בלי hash',
+        5,
+        reason: 'רק רשימות ה-release והמניפסטים יורדים בלי hash',
+      );
+      expect(
+        RegExp(
+          r'FetchToTemp\(',
+        ).allMatches(_routine(script, 'procedure LoadZmanenu(')),
+        hasLength(2),
+      );
+      expect(
+        _routine(script, 'function BuildQueue('),
+        contains('QueueAdd(ZmanenuUrl[Z], ZmanenuName[Z], ZmanenuSha[Z],'),
+        reason: 'מחברי זמננו יורד רק עם sha256 מה-API או ממניפסט החלקים',
       );
       expect(
         _routine(script, 'function FetchReleaseJson('),
@@ -3170,8 +3336,8 @@ void main() {
       final queue = _routine(script, 'function BuildQueue(');
       expect(
         RegExp('CachedFileIsGood').allMatches(queue).length,
-        2,
-        reason: 'גם חלקים וגם נכס יחיד חייבים לדלג כשהם כבר מאומתים',
+        3,
+        reason: 'חלקים, נכס יחיד ומחברי זמננו חייבים לדלג כשהם כבר מאומתים',
       );
       expect(queue, contains('Continue;'));
     });
@@ -3221,7 +3387,10 @@ void main() {
         final prepare = _routine(script, 'function PrepareOutput()');
         final copy = _routine(script, 'function CopyToOutput(');
         // לפי מספר קבצים: 4 קבצים קטנים מתוך 7 = 57%, ושם נתקע על הקובץ הענק.
-        expect(prepare, contains('Total := UiSelectedSize();'));
+        expect(
+          prepare,
+          contains('Total := UiSelectedSize() + ZmanenuSelectedSize();'),
+        );
         expect(prepare, isNot(contains('SetProgress(Produced, Total)')));
         expect(
           copy,
@@ -4006,8 +4175,15 @@ void main() {
         contains("AssetUrl('Otzaria/otzaria', PinnedTag, ManifestAsset)"),
         reason: 'המניפסט חייב לרדת מאותו תג שנקרא — לא מ-latest שוב',
       );
+      // מחברי זמננו אינו קשור לתג של אוצריא. כתובת latest שלו היא הנסיגה
+      // היחידה כשה-API אינו עונה, וחלק מגרסה אחרת נדחה ב-sha256 של המניפסט.
       expect(
-        _script(_assistant),
+        _script(
+          _assistant,
+        ).replaceAll(
+          _routine(_script(_assistant), 'function ZmanenuAssetUrl('),
+          '',
+        ),
         isNot(contains('releases/latest/download')),
         reason: 'כתובת latest מתחלפת באמצע ההורדה ומערבבת שתי גרסאות',
       );
@@ -4282,10 +4458,15 @@ void main() {
           }
         }
       }
-      // מפתח בלי שפה רק לשם החוזה המשותף, שאינו מוצג.
+      // מפתח בלי שפה רק לשמות שאינם מוצגים: תת-התיקייה של החוזה ותיקיית האיסוף.
+      expect(_messages(script, 'CustomMessages')['']!.keys, [
+        'ContractSubfolder',
+        'ZmanenuDropFolder',
+      ]);
       expect(
-        _messages(script, 'CustomMessages')['']!.keys,
-        ['ContractSubfolder'],
+        _messages(script, 'CustomMessages')['']!['ZmanenuDropFolder'],
+        r'מסדים אישיים\להתקנה',
+        reason: 'kZmanenuDropFolder במימוש הייחוס, בלוכסן של Windows',
       );
       final hebrew = RegExp(r'[֐-׿]');
       for (final MapEntry(key: key, value: value) in _messages(
@@ -4492,14 +4673,17 @@ void main() {
         'Build Download Assistant (non-fatal helper tool)',
       );
       expect(step, contains(r'$env:OTZARIA_ASSISTANT_RELEASE_TAG = $tag'));
-      expect(step, contains(r'& "$env:ISCC" installer\download_assistant.iss'));
+      expect(
+        step,
+        contains(_signedInnoCommand(r'installer\download_assistant.iss')),
+      );
       expect(step, isNot(contains('/DAssistantReleaseTag=')));
       // אותו כלל תג שבו prepare_release משתמש.
       expect(
         step,
         contains(
-          r"$tag = & ./tool/version/release_tag.ps1 $version "
-          r"'${{ github.ref }}' '${{ github.run_number }}'",
+          r'$tag = & ./tool/version/release_tag.ps1 $version '
+          r'$env:GITHUB_REF $env:GITHUB_RUN_NUMBER',
         ),
       );
     });
@@ -4658,6 +4842,7 @@ void main() {
           r'{localappdata}\אוצריא',
           'תלמוד בבלי',
           r'{autopf}\אוצריא',
+          r'\מסדים אישיים\להתקנה',
         ];
         final offenders = [
           for (final l in _codeLiterals(_script(name)))
@@ -5204,7 +5389,9 @@ void main() {
       // הדגל מורם מיד אחרי שהספרייה הקודמת הוזזה לגיבוי.
       for (final signature in ['procedure ExtractEmbeddedLibraryArchives(']) {
         final body = _routine(script, signature);
-        final backup = body.indexOf('if not BooksBackedUp then');
+        final backup = body.indexOf(
+          'or not RenameFile(SelectedBooksPath, BooksBackup) then',
+        );
         final flag = body.indexOf('LibrarySwapStarted := True;');
         expect(backup, greaterThan(0), reason: signature);
         expect(flag, greaterThan(backup), reason: signature);
@@ -5441,17 +5628,58 @@ void main() {
             file.path,
       ];
       expect(compiling, isNotEmpty);
+      final compileCommand = RegExp(
+        r'^[ \t]*&[ \t]+(?:"\$env:ISCC"|\$iscc)'
+        r'[^#\r\n]*[ \t]installer\\download_assistant\.iss(?=\s|$)',
+        multiLine: true,
+        caseSensitive: false,
+      );
+      final fetchCommand = RegExp(
+        r'^[ \t]*(?:&[ \t]+)?\./tool/release/fetch_assistant_art\.ps1'
+        r'(?=\s|$)',
+        multiLine: true,
+      );
+      List<int> missingArtwork(String script) {
+        final fetches = fetchCommand.allMatches(script).toList();
+        return [
+          for (final compile in compileCommand.allMatches(script))
+            if (!fetches.any((fetch) => fetch.start < compile.start))
+              compile.start,
+        ];
+      }
+
       for (final path in compiling) {
-        final text = File(path).readAsStringSync();
-        final fetch = text.indexOf('& ./tool/release/fetch_assistant_art.ps1');
-        expect(fetch, greaterThanOrEqualTo(0), reason: path);
-        expect(
-          fetch,
-          lessThan(
-            text.indexOf(r'& "$env:ISCC" installer\download_assistant.iss'),
-          ),
-          reason: path,
-        );
+        final document = loadYaml(File(path).readAsStringSync()) as YamlMap;
+        final jobs = document['jobs'] as YamlMap;
+        var totalCompilations = 0;
+        for (final entry in jobs.entries) {
+          final name = entry.key;
+          final job = entry.value as YamlMap;
+          // שלבים באותה עבודה חולקים קבצים; עבודה אחרת אינה מספקת לה נכסים.
+          final script = [
+            for (final step in (job['steps'] as YamlList? ?? const []))
+              if (step['run'] is String) step['run'] as String,
+          ].join('\n');
+          final count = compileCommand.allMatches(script).length;
+          if (count == 0) continue;
+          totalCompilations += count;
+          expect(missingArtwork(script), isEmpty, reason: '$path / $name');
+
+          // הסיווג בלתי תלוי במשיכה: מחיקתה חייבת להכשיל כל קומפילציה,
+          // גם בפרסום וגם ב-smoke שמשתמש ב-$iscc ובקריאה ישירה לסקריפט.
+          final withoutFetch = script.replaceAll(fetchCommand, '');
+          expect(
+            compileCommand.allMatches(withoutFetch),
+            hasLength(count),
+            reason: '$path / $name',
+          );
+          expect(
+            missingArtwork(withoutFetch),
+            hasLength(count),
+            reason: '$path / $name: missing fetch must be detected',
+          );
+        }
+        expect(totalCompilations, greaterThan(0), reason: path);
       }
       expect(
         _workflowStep('Build Download Assistant (non-fatal helper tool)'),
@@ -5509,32 +5737,38 @@ void main() {
   });
   group('קיצור דרך לגרסה ניידת', () {
     for (final name in _scripts) {
-      test('$name: הקיצור נוצר רק אחרי portable.marker, ומסומן כברירת מחדל', () {
-        final script = _script(name);
-        // בלי ה-marker המפעיל אינו מזהה את התיקייה כעותק נייד ומסרב.
-        final marker = script.indexOf(
-          r"SaveStringToFile(ExpandConstant('{app}\portable.marker'), '', False);",
-        );
-        final shortcut = script.indexOf(
-          RegExp(r'\n\s+InstallPortableShortcut\(\);'),
-          marker,
-        );
-        expect(marker, greaterThanOrEqualTo(0));
-        expect(shortcut, greaterThan(marker));
+      test(
+        '$name: הקיצור נוצר רק אחרי portable.marker, ומסומן כברירת מחדל',
+        () {
+          final script = _script(name);
+          // בלי ה-marker המפעיל אינו מזהה את התיקייה כעותק נייד ומסרב.
+          final marker = script.indexOf(
+            r"SaveStringToFile(ExpandConstant('{app}\portable.marker'), '', False);",
+          );
+          final shortcut = script.indexOf(
+            RegExp(r'\n\s+InstallPortableShortcut\(\);'),
+            marker,
+          );
+          expect(marker, greaterThanOrEqualTo(0));
+          expect(shortcut, greaterThan(marker));
 
-        final install = _routine(script, 'procedure InstallPortableShortcut()');
-        expect(install, contains("WizardIsTaskSelected('desktopicon')"));
-        expect(install, contains("'--install-shortcut'"));
-        expect(
-          _routine(script, 'function ShouldSkipPage('),
-          isNot(contains('wpSelectTasks')),
-          reason: 'בנייד עמוד האפשרויות מציג את כרטיס הקיצור',
-        );
-        expect(
-          _routine(script, 'procedure UiBuildTasksPage()'),
-          contains("WizardSelectTasks('desktopicon')"),
-        );
-      });
+          final install = _routine(
+            script,
+            'procedure InstallPortableShortcut()',
+          );
+          expect(install, contains("WizardIsTaskSelected('desktopicon')"));
+          expect(install, contains("'--install-shortcut'"));
+          expect(
+            _routine(script, 'function ShouldSkipPage('),
+            isNot(contains('wpSelectTasks')),
+            reason: 'בנייד עמוד האפשרויות מציג את כרטיס הקיצור',
+          );
+          expect(
+            _routine(script, 'procedure UiBuildTasksPage()'),
+            contains("WizardSelectTasks('desktopicon')"),
+          );
+        },
+      );
     }
   });
 }

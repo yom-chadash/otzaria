@@ -21,13 +21,18 @@ String escapeLike(String text) =>
 
 /// Runs [fn] inside an explicit SQLite transaction.
 /// Commits on success, rolls back on error.
-void withTransaction(Database db, void Function() fn) {
-  db.execute('BEGIN');
+void withTransaction(
+  Database db,
+  void Function() fn, {
+  bool immediate = false,
+}) {
+  db.execute(immediate ? 'BEGIN IMMEDIATE' : 'BEGIN');
   try {
     fn();
     db.execute('COMMIT');
   } catch (_) {
-    db.execute('ROLLBACK');
+    // אחרי שגיאת I/O, SQLite כבר ביטל את הטרנזקציה, ו-ROLLBACK יזרוק ויסתיר אותה.
+    if (!db.autocommit) db.execute('ROLLBACK');
     rethrow;
   }
 }
@@ -35,10 +40,23 @@ void withTransaction(Database db, void Function() fn) {
 /// סוגר חיבור כתיבה אחרי מיזוג ה-WAL לקובץ הראשי. בלי המיזוג, חיבור פתוח
 /// של חלון מוסתר הופך את הסגירה ללא-אחרונה, והשינויים נשארים בקובץ ה-WAL.
 void closeWithCheckpoint(Database db) {
+  checkpointWalBestEffort(db);
+  db.close();
+}
+
+/// מנסה למזג את ה-WAL לקובץ הראשי גם כשחיבורים אחרים נשארים פתוחים.
+void checkpointWalBestEffort(Database db) {
   try {
     db.execute('PRAGMA wal_checkpoint(TRUNCATE)');
   } catch (_) {}
-  db.close();
+}
+
+/// ממזג את ה-WAL במלואו. SQLite מדווח על נעילה בעמודת תוצאה.
+void checkpointWal(Database db) {
+  final result = db.select('PRAGMA wal_checkpoint(TRUNCATE)').single;
+  if (result['busy'] != 0) {
+    throw StateError('SQLite WAL checkpoint did not complete: $result');
+  }
 }
 
 const _sqliteDbConfigNoCheckpointOnClose = 1006;
@@ -63,6 +81,51 @@ Future<void> closeWithCheckpointInBackground(Database db, String path) async {
 void _checkpointAndClose(String path) =>
     closeWithCheckpoint(openSecondaryWritableConnection(path, 'WalCheckpoint'));
 
+/// הוראת SQL וערכיה, לכתיבה ב-[writeWithoutWaitingInBackground].
+typedef SqlStatement = (String sql, List<Object?> args);
+
+/// מריץ את [statements] בטרנזקציה בחיבור משני ב-isolate: כתיבת שורה של כמה MB
+/// חוסמת שניות. כמו [withoutBusyWait], נעילה של כותב אחר זורקת SQLITE_BUSY מיד.
+Future<void> writeWithoutWaitingInBackground(
+  Database db,
+  String path,
+  List<SqlStatement> statements, {
+  required bool readOnly,
+}) async {
+  // בלי WAL הכותב המשני חוסם את קריאות החיבור הראשי, ובמסד בזיכרון אין קובץ.
+  if (readOnly ||
+      db.select('PRAGMA journal_mode').first.values.first != 'wal') {
+    return withoutBusyWait(db, () => _executeAll(db, statements));
+  }
+  await compute(
+    _writeOnSecondaryConnection,
+    (path: path, statements: statements),
+    debugLabel: 'CacheWrite',
+  );
+}
+
+void _writeOnSecondaryConnection(
+  ({String path, List<SqlStatement> statements}) job,
+) {
+  final db = openSecondaryWritableConnection(
+    job.path,
+    'CacheWrite',
+    busyTimeoutMs: 0,
+  );
+  try {
+    _executeAll(db, job.statements);
+  } finally {
+    db.close();
+  }
+}
+
+void _executeAll(Database db, List<SqlStatement> statements) =>
+    withTransaction(db, () {
+      for (final (sql, args) in statements) {
+        db.execute(sql, args);
+      }
+    });
+
 /// פותח DB כתיב עם הכוונון האחיד לכל מסדי הנתונים של האפליקציה: המתנה
 /// לנעילה, ו-WAL כשהאחסון תומך בו. [label] מזהה את הקורא בלוג.
 Database openWritableDatabase(
@@ -83,8 +146,9 @@ Database openSecondaryWritableConnection(
   String path,
   String label, {
   int busyTimeoutMs = 5000,
+  OpenMode mode = OpenMode.readWriteCreate,
 }) {
-  final db = sqlite3.open(path);
+  final db = sqlite3.open(path, mode: mode);
   _setBusyTimeout(db, label, busyTimeoutMs);
   _relaxSyncIfWal(db, label);
   return db;

@@ -789,7 +789,6 @@ bool FlutterWindow::OnCreate() {
         if (call.method_name() == "raiseSelf") {
           const HWND self = GetHandle();
           if (self && !RestoreClosedWindow()) {
-            Win32Window::NoteUserActivation(self);
             ::BringWindowToTop(self);
             ::SetForegroundWindow(self);
           }
@@ -923,8 +922,7 @@ bool FlutterWindow::OnCreate() {
                            LongArgument(call.arguments(), "right"),
                            LongArgument(call.arguments(), "bottom")};
         const int64_t key = reinterpret_cast<intptr_t>(dart_window);
-        // false רק כשאין Snap Layouts: כשל של חלון אחד לא מכבה את כולם.
-        snap_layouts::SetMaximizeButton(
+        const bool registered = snap_layouts::SetMaximizeButton(
             root, view, key, rect, [this](const snap_layouts::ButtonEvent& e) {
               if (!snap_layouts_channel_) return;
               flutter::EncodableMap event;
@@ -940,7 +938,12 @@ bool FlutterWindow::OnCreate() {
                   "maximizeButton",
                   std::make_unique<flutter::EncodableValue>(event));
             });
-        result->Success(flutter::EncodableValue(snap_layouts::IsSupported()));
+        // null מאפשר ניסיון חוזר בחלון; false מכבה רק מערכת שאינה תומכת.
+        if (registered || !snap_layouts::IsSupported()) {
+          result->Success(flutter::EncodableValue(registered));
+        } else {
+          result->Success();
+        }
       });
 
   // Channel for closing the native floating-icon splash window (created in
@@ -1053,8 +1056,6 @@ bool FlutterWindow::RestoreClosedWindow() {
   if (!self || !closed_by_user_) return false;
   closed_by_user_ = false;
   if (::IsWindowVisible(self)) return false;
-  // שחזור הוא כוונה מפורשת — ראו [Win32Window::ShouldVetoActivation].
-  NoteUserActivation(self);
   ::ShowWindow(self, SW_SHOW);
   ::BringWindowToTop(self);
   ::SetForegroundWindow(self);
@@ -1076,6 +1077,14 @@ void FlutterWindow::OnWindowHidden() {
   OutputDebugStringW(L"Otzaria: last window hidden without a Job Object — "
                      L"falling back to PostQuitMessage.\n");
   ::PostQuitMessage(0);
+}
+
+void FlutterWindow::StopAttentionFlash(HWND target) {
+  const HWND previous = attention_flash_target_;
+  attention_flash_target_ = target;
+  FLASHWINFO flash = {sizeof(FLASHWINFO), target, FLASHW_STOP, 0, 0};
+  ::FlashWindowEx(&flash);
+  attention_flash_target_ = previous;
 }
 
 LRESULT
@@ -1123,6 +1132,12 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       }
     }
     return 0;
+  }
+
+  // FLASHW_STOP שולח WM_NCACTIVATE סינכרוני בלי שינוי מיקוד.
+  // העברה ל-window_manager הייתה משחררת את Ctrl לפני אירוע הגלילה.
+  if (message == WM_NCACTIVATE && wparam && hwnd == attention_flash_target_) {
+    return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
   }
 
   // Give Flutter, including plugins, an opportunity to handle window messages.

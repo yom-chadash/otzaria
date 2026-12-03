@@ -27,7 +27,7 @@ override CFLAGS += -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
 override LDFLAGS += -Wl,--as-needed
 
 CORE := otz_common.c json.c manifest.c selection.c http.c release.c paths.c \
-  download.c assemble.c texts.c eta.c
+  download.c assemble.c texts.c eta.c zmanenu.c
 APP := $(CORE) widgets.c ui.c main.c
 HEADERS := $(wildcard *.h)
 
@@ -54,7 +54,7 @@ $(BUILD)/app/%.o: %.c $(HEADERS) $(BUILD)/build_info.h
 ART := $(BUILD)/art
 PIN := ../../../installer/assistant_art.pin.json
 
-$(ART)/.pinned-sha256: $(PIN) fetch_art.sh
+$(ART)/.pinned-sha256: $(PIN) fetch_art.sh ../../release/download_release_asset.sh
 	sh fetch_art.sh $(ART)
 	@touch $@
 

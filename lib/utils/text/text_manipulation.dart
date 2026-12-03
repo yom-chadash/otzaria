@@ -22,8 +22,10 @@ import 'package:otzaria_search_engine/otzaria_search_engine.dart'
         generateSmartHighlightPattern,
         splitQueryWords;
 import 'package:otzaria/search/utils/literal_search_pattern.dart'
-    show LiteralEdgeCheck, literalEdgeCheck;
+    show LiteralEdgeCheck, isOverlongSearchQuery, literalEdgeCheck;
 import 'package:otzaria/search/utils/user_regex_query.dart';
+
+export 'find_ref_text_matching.dart';
 
 /// תגי שבירה — מוצגים כמעבר שורה/גבול בלוק ולכן הופכים לרווח ולא נמחקים,
 /// אחרת מילים משני צדי `<br>` נדבקות (כמו strip_html_for_indexing במנוע).
@@ -367,7 +369,7 @@ final RegExp _nonLatin1 = RegExp(r'[\u0100-\uFFFF]');
 
 /// מקף, פסק ו-| הופכים לרווח; ניקוד וטעמים (U+0591–U+05C7) נמחקים.
 /// קלט נקי מוחזר ללא העתקה; ניקוי נעשה על יחידות הקוד בלי מחרוזות ביניים.
-String removeVolwels(String s) {
+String removeVolwels(String s, {List<int>? sourceOffsets}) {
   // ב-Latin1 אין ניקוד עברי; החלפה מובנית חוסכת סריקה והעתקה ב-Dart.
   if (!_nonLatin1.hasMatch(s)) return s.replaceAll('|', ' ');
 
@@ -384,11 +386,14 @@ String removeVolwels(String s) {
   for (var i = 0; i < s.length; i++) {
     final c = s.codeUnitAt(i);
     if (c == 0x05BE || c == 0x05C0 || c == 0x7C) {
+      sourceOffsets?[n] = sourceOffsets[i];
       units[n++] = 0x20;
     } else if (c < 0x0591 || c > 0x05C7) {
+      sourceOffsets?[n] = sourceOffsets[i];
       units[n++] = c;
     }
   }
+  if (sourceOffsets != null) sourceOffsets.length = n;
   return String.fromCharCodes(units, 0, n);
 }
 
@@ -403,7 +408,7 @@ bool _isNikudMark(int c) =>
 
 /// מסיר ניקוד בלבד ומשאיר את הטעמים במקומם: נקודות התנועה, דגש, רפה, נקודות
 /// שי"ן/שי"ן ו-U+05C7. מקף, פסק, מתג וסוף פסוק נשארים — הם שייכים לטעמים.
-String removeNikudOnly(String s) {
+String removeNikudOnly(String s, {List<int>? sourceOffsets}) {
   if (!_nonLatin1.hasMatch(s)) return s;
   var firstChange = 0;
   while (firstChange < s.length && !_isNikudMark(s.codeUnitAt(firstChange))) {
@@ -416,8 +421,10 @@ String removeNikudOnly(String s) {
   for (var i = 0; i < s.length; i++) {
     final c = s.codeUnitAt(i);
     if (_isNikudMark(c)) continue;
+    sourceOffsets?[n] = sourceOffsets[i];
     units[n++] = c;
   }
+  if (sourceOffsets != null) sourceOffsets.length = n;
   return String.fromCharCodes(units, 0, n);
 }
 
@@ -431,16 +438,42 @@ final RegExp _attachedMarks = RegExp(
 /// מסיר ניקוד ו/או טעמים לפי שני הדגלים — הכניסה האחידה של כל המסלולים
 /// (תצוגה, העתקה, ייצוא). שניהם יחד = [removeVolwels], כדי לשמור על
 /// ההתנהגות המוכרת של "הסר הכול".
-String removeMarks(String s, {required bool nikud, required bool teamim}) {
-  if (nikud && teamim) return removeVolwels(s);
-  if (teamim) return removeTeamim(s);
-  if (nikud) return removeNikudOnly(s);
+String removeMarks(
+  String s, {
+  required bool nikud,
+  required bool teamim,
+  List<int>? sourceOffsets,
+}) {
+  if (nikud && teamim) return removeVolwels(s, sourceOffsets: sourceOffsets);
+  if (teamim) return removeTeamim(s, sourceOffsets: sourceOffsets);
+  if (nikud) return removeNikudOnly(s, sourceOffsets: sourceOffsets);
   return s;
 }
 
 final RegExp _htmlBreak = RegExp(r'<br\s*/?>', caseSensitive: false);
 
 final RegExp _carriageReturn = RegExp(r'\r\n?');
+
+String _replaceWithOffsets(
+  String text,
+  Pattern pattern,
+  String replacement,
+  List<int>? sourceOffsets,
+) {
+  if (sourceOffsets == null) return text.replaceAll(pattern, replacement);
+  final previous = sourceOffsets.toList();
+  sourceOffsets.clear();
+  var start = 0;
+  final result = text.replaceAllMapped(pattern, (match) {
+    sourceOffsets
+      ..addAll(previous.getRange(start, match.start))
+      ..addAll(List.filled(replacement.length, previous[match.start]));
+    start = match.end;
+    return replacement;
+  });
+  sourceOffsets.addAll(previous.getRange(start, previous.length));
+  return result;
+}
 
 /// מקום ה-`.` או ה-`:` שאחריהם רק רווחים עד סוף [s] — כמו `[.:](\s*)$`,
 /// אבל נבדק מהסוף במקום לסרוק את כל השורה.
@@ -514,23 +547,40 @@ bool _isSpacingMark(int c) =>
 /// מסיר !:;.,?-— חוץ מ . או : בסוף הקטע; פיסוק שבין שתי מילים הופך לרווח
 /// מסיר " ״ אלא כשזה ראשי תיבות (אות אחת אחרי הגרשיים עד גבול מילה)
 /// מסיר מעבר שורה אם אין . או : בסוף השורה המקורית
-String removePunctuation(String text) {
+String removePunctuation(String text, {List<int>? sourceOffsets}) {
   if (text.isEmpty) return text;
 
   final hadHtmlBreaks = _htmlBreak.hasMatch(text);
   // סריקת RegExp של \r איטית גם כשאין התאמה, ורוב הטקסט בלי \r.
   var normalizedText = text.contains('\r')
-      ? text.replaceAll(_carriageReturn, '\n')
+      ? _replaceWithOffsets(text, _carriageReturn, '\n', sourceOffsets)
       : text;
   if (hadHtmlBreaks) {
-    normalizedText = normalizedText.replaceAll(_htmlBreak, '\n');
+    normalizedText = _replaceWithOffsets(
+      normalizedText,
+      _htmlBreak,
+      '\n',
+      sourceOffsets,
+    );
   }
 
   final lines = normalizedText.split('\n');
   final processedLines = <String>[];
   final originalEndsWithAllowed = <bool>[];
 
+  final processedOffsets = sourceOffsets == null ? null : <List<int>>[];
+  final lineBreaks = sourceOffsets == null ? null : <int>[];
+  var start = 0;
   for (final line in lines) {
+    final lineOffsets = sourceOffsets?.sublist(start, start + line.length);
+    if (lineOffsets != null) {
+      processedOffsets!.add(lineOffsets);
+      start += line.length;
+      lineBreaks!.add(
+        start < sourceOffsets!.length ? sourceOffsets[start] : -1,
+      );
+      start++;
+    }
     if (line.trim().isEmpty) {
       processedLines.add(line);
       originalEndsWithAllowed.add(true);
@@ -547,12 +597,18 @@ String removePunctuation(String text) {
 
     // הגרשיים מוכרעים לפני הסרת הפיסוק — אחרת ב-'רש"י,ובגמ' הפסיק נמחק,
     // ראשי התיבות נדבקים למילה הבאה ונראים כמירכאות ציטוט.
-    String processed = stripNonAcronymQuotes(line);
+    String processed = stripNonAcronymQuotes(line, sourceOffsets: lineOffsets);
 
     final lastAllowedPunctuationIndex = _trailingAllowedPunctuation(processed);
 
     // תגי HTML נשמרים בשלמותם כדי שפיסוק בתוך href לא ישבור קישורים.
     final buffer = StringBuffer();
+    var written = 0;
+    void writeUnit(int ch, int sourceIndex) {
+      buffer.writeCharCode(ch);
+      lineOffsets?[written++] = lineOffsets[sourceIndex];
+    }
+
     var parenDepth = 0;
     var inTag = false;
     var previous = 0; // התו הגלוי האחרון שנכתב
@@ -565,7 +621,7 @@ String removePunctuation(String text) {
       final ch = processed.codeUnitAt(i);
 
       if (inTag) {
-        buffer.writeCharCode(ch);
+        writeUnit(ch, i);
         if (ch == 0x3E) inTag = false; // >
         continue;
       }
@@ -573,7 +629,7 @@ String removePunctuation(String text) {
       if (ch == 0x3C) {
         // <
         inTag = true;
-        buffer.writeCharCode(ch);
+        writeUnit(ch, i);
         continue;
       }
 
@@ -590,6 +646,11 @@ String removePunctuation(String text) {
           }
           previousWasLiteralSpace = false;
           buffer.write(entity.group(0));
+          if (lineOffsets != null) {
+            final length = entity.end - i;
+            lineOffsets.setRange(written, written + length, lineOffsets, i);
+            written += length;
+          }
           i = entity.end - 1;
           continue;
         }
@@ -598,7 +659,7 @@ String removePunctuation(String text) {
       if (ch == 0x28) {
         // (
         parenDepth++;
-        buffer.writeCharCode(ch);
+        writeUnit(ch, i);
         previous = ch;
         previousWasLiteralSpace = false;
         continue;
@@ -609,7 +670,7 @@ String removePunctuation(String text) {
         if (parenDepth > 0) {
           parenDepth--;
         }
-        buffer.writeCharCode(ch);
+        writeUnit(ch, i);
         previous = ch;
         previousWasLiteralSpace = false;
         continue;
@@ -621,7 +682,7 @@ String removePunctuation(String text) {
           (isAllowedAtEnd &&
               lastAllowedPunctuationIndex != null &&
               i >= lastAllowedPunctuationIndex)) {
-        buffer.writeCharCode(ch);
+        writeUnit(ch, i);
         previous = ch;
         previousWasLiteralSpace = false;
         continue;
@@ -632,7 +693,7 @@ String removePunctuation(String text) {
           nextVisible = _nextVisibleUnit(processed, i + 1);
         }
         if (punctuationSeparatesWords(previous, nextVisible.$1)) {
-          buffer.writeCharCode(0x20);
+          writeUnit(0x20, i);
           previous = 0x20;
           previousWasLiteralSpace = true;
         } else if (previousWasLiteralSpace &&
@@ -644,16 +705,25 @@ String removePunctuation(String text) {
         continue;
       }
 
-      buffer.writeCharCode(ch);
+      writeUnit(ch, i);
       previous = ch;
       previousWasLiteralSpace = ch == 0x20;
     }
+    if (lineOffsets != null) lineOffsets.length = written;
     processed = buffer.toString();
 
     processedLines.add(processed);
   }
 
   final finalResult = StringBuffer();
+  sourceOffsets?.clear();
+  void writeBreak(String text, int index) {
+    finalResult.write(text);
+    if (sourceOffsets != null) {
+      sourceOffsets.add(index < 0 ? -1 : lineBreaks![index]);
+    }
+  }
+
   bool lastCharWasNewline = false;
   bool lastCharWasSpace = false;
 
@@ -666,13 +736,14 @@ String removePunctuation(String text) {
 
     if (line.trim().isEmpty) {
       if (finalResult.isNotEmpty) {
-        finalResult.write('\n');
+        writeBreak('\n', i - 1);
         lastCharWasNewline = true;
         lastCharWasSpace = false;
       }
       finalResult.write(line);
+      if (sourceOffsets != null) sourceOffsets.addAll(processedOffsets![i]);
       if (i < processedLines.length - 1) {
-        finalResult.write('\n');
+        writeBreak('\n', i);
         lastCharWasNewline = true;
         lastCharWasSpace = false;
       }
@@ -680,17 +751,18 @@ String removePunctuation(String text) {
     }
 
     if (finalResult.isNotEmpty && !lastCharWasNewline && !lastCharWasSpace) {
-      finalResult.write(' ');
+      writeBreak(' ', i - 1);
       lastCharWasSpace = true;
       lastCharWasNewline = false;
     }
 
     finalResult.write(line);
+    if (sourceOffsets != null) sourceOffsets.addAll(processedOffsets![i]);
     lastCharWasNewline = false;
     lastCharWasSpace = false;
 
     if (shouldKeepNewline && i < processedLines.length - 1) {
-      finalResult.write('\n');
+      writeBreak('\n', i);
       lastCharWasNewline = true;
     }
   }
@@ -699,7 +771,7 @@ String removePunctuation(String text) {
   if (!hadHtmlBreaks) {
     return result;
   }
-  return result.replaceAll('\n', '<br>');
+  return _replaceWithOffsets(result, '\n', '<br>', sourceOffsets);
 }
 
 final RegExp _quoteContextTokens = RegExp(
@@ -747,16 +819,30 @@ const Set<String> _voidHtmlTags = {
 };
 
 /// מסיר מירכאות ציטוט לפי הטקסט הגלוי, תוך שימור תגים וישויות.
-String stripNonAcronymQuotes(String text) {
+String stripNonAcronymQuotes(String text, {List<int>? sourceOffsets}) {
   final removed = removedQuoteOffsets(text);
   if (removed.isEmpty) return text;
   final result = StringBuffer();
   var lastEnd = 0;
+  var written = 0;
+  void copy(int end) {
+    result.write(text.substring(lastEnd, end));
+    sourceOffsets?.setRange(
+      written,
+      written + end - lastEnd,
+      sourceOffsets,
+      lastEnd,
+    );
+    written += end - lastEnd;
+  }
+
   for (final offset in removed) {
-    result.write(text.substring(lastEnd, offset));
+    copy(offset);
     lastEnd = offset + 1;
   }
-  return (result..write(text.substring(lastEnd))).toString();
+  copy(text.length);
+  if (sourceOffsets != null) sourceOffsets.length = written;
+  return result.toString();
 }
 
 /// מיקומי מירכאות שהסתרת הפיסוק משמיטה, לשימור המיפוי אל הטקסט הגולמי.
@@ -1293,72 +1379,28 @@ List<_HighlightRange>? _collectMatchedSearchWordRanges(
   return ranges;
 }
 
-/// עוטף טקסט גלוי ושומר תגים, בסריקה אחת גם כשאין תג סוגר.
-String _highlightTextOutsideTags(String text, String style) {
-  final result = StringBuffer();
+/// עובר על מקטעי הטקסט שהקורא צובע, בלי לעטוף תגיות או ציוני מפרשים.
+void _visitHighlightText(
+  String data,
+  int start,
+  int end,
+  void Function(int start, int end) visit,
+) {
+  final text = data.substring(start, end);
   var position = 0;
-  void writeText(String part) {
-    if (part.isNotEmpty) result.write('<span style="$style">$part</span>');
-  }
-
   while (position < text.length) {
     final tagStart = text.indexOf('<', position);
     if (tagStart < 0) break;
-    final tagEnd = text.indexOf('>', tagStart + 1);
+    final htmlTagEnd = _htmlTagEnd(text, tagStart);
+    final tagEnd = htmlTagEnd == -1
+        ? text.indexOf('>', tagStart + 1)
+        : htmlTagEnd;
     if (tagEnd < 0) break;
-    writeText(text.substring(position, tagStart));
-    result.write(text.substring(tagStart, tagEnd + 1));
-    position = tagEnd + 1;
+    final anchorEnd = _linkAnchorElementEnd(text, tagStart, htmlTagEnd);
+    if (position < tagStart) visit(start + position, start + tagStart);
+    position = anchorEnd == -1 ? tagEnd + 1 : anchorEnd;
   }
-  writeText(text.substring(position));
-  return result.toString();
-}
-
-/// מדגיש את כל הטווח מהמילה הראשונה עד האחרונה ברצף (כולל רווחים ופיסוק).
-/// תגי HTML פנימיים נשארים מחוץ ל-span כדי לא לשבור קינון תגים.
-String _highlightContinuousMatch(
-  String matchedText,
-  List<_HighlightRange> ranges,
-  String style,
-) {
-  final start = ranges.first.start;
-  final end = ranges.last.end;
-  final highlighted = _highlightTextOutsideTags(
-    matchedText.substring(start, end),
-    style,
-  );
-  return matchedText.substring(0, start) +
-      highlighted +
-      matchedText.substring(end);
-}
-
-String _highlightMatchedSearchWords(
-  String matchedText,
-  List<_HighlightRange> ranges,
-  String style,
-) {
-  final result = StringBuffer();
-  var currentPosition = 0;
-
-  for (final range in ranges) {
-    if (range.start > currentPosition) {
-      result.write(matchedText.substring(currentPosition, range.start));
-    }
-    result.write(
-      _highlightTextOutsideTags(
-        matchedText.substring(range.start, range.end),
-        style,
-      ),
-    );
-
-    currentPosition = range.end;
-  }
-
-  if (currentPosition < matchedText.length) {
-    result.write(matchedText.substring(currentPosition));
-  }
-
-  return result.toString();
+  if (start + position < end) visit(start + position, end);
 }
 
 /// מאתר התאמות של הביטוי באמצעות המתאם המוכן וגבולות המילה פר-מילה. משותף ל-[highLight] ול-[countMatches], כך
@@ -1560,9 +1602,9 @@ const _crossLineBrackets = {0x28: 0x29, 0x5B: 0x5D, 0x7B: 0x7D};
 }
 
 /// התאמות ביטוי שמתחיל בסוף שורה ונמשך בתחילת השורה הבאה (או להפך), מוגבלות
-/// למילים שבשורה [line] עצמה. [lineFirst]: [line] היא השורה הראשונה מהשתיים.
+/// למילים שבשורה [maskedLine]. [lineFirst] מציין שהיא הראשונה מהשתיים.
 List<_HighlightMatch> _crossLineMatches(
-  String line,
+  String maskedLine,
   String neighbour, {
   required bool lineFirst,
   required _CompiledHighlightPattern compiled,
@@ -1572,8 +1614,9 @@ List<_HighlightMatch> _crossLineMatches(
   final matcher = compiled.matcher;
   final userRegex = compiled.userRegexCrossesLines ? compiled.userRegex : null;
   if (matcher == null && userRegex == null) return const [];
-  final left = lineFirst ? line : neighbour;
-  final right = lineFirst ? neighbour : line;
+  final maskedNeighbour = _maskLinkAnchors(neighbour);
+  final left = lineFirst ? maskedLine : maskedNeighbour;
+  final right = lineFirst ? maskedNeighbour : maskedLine;
   final leftEnd = crossLineContentRange(left).end;
   final rightStart = crossLineContentRange(right).start;
   final joined = '${left.substring(0, leftEnd)} ${right.substring(rightStart)}';
@@ -1649,8 +1692,65 @@ String highLight(
   bool punctuationHidden = false,
   String? previousLine,
   String? nextLine,
+  void Function(int start, int end, String style)? visit,
 }) {
   if (searchQuery.isEmpty) return data;
+  StringBuffer? buffer;
+  var position = 0;
+  void write(int start, int end, String style) {
+    (buffer ??= StringBuffer())
+      ..write(data.substring(position, start))
+      ..write('<span style="$style">')
+      ..write(data.substring(start, end))
+      ..write('</span>');
+    position = end;
+  }
+
+  _visitSearchHighlights(
+    data,
+    searchQuery,
+    visit ?? write,
+    currentIndex: currentIndex,
+    searchOptions: searchOptions,
+    alternativeWords: alternativeWords,
+    spacingValues: spacingValues,
+    isFuzzy: isFuzzy,
+    searchDistance: searchDistance,
+    matchPolicy: matchPolicy,
+    isSearchResultLine: isSearchResultLine,
+    yellowBackground: yellowBackground,
+    partialWordMatch: partialWordMatch,
+    punctuationHidden: punctuationHidden,
+    previousLine: previousLine,
+    nextLine: nextLine,
+  );
+  return buffer == null
+      ? data
+      : (buffer!..write(data.substring(position))).toString();
+}
+
+/// מוסר את טווחי ה-HTML שאותם [highLight] עוטף, עם סגנון ה-CSS של הקורא.
+void _visitSearchHighlights(
+  String data,
+  String searchQuery,
+  void Function(int start, int end, String style) visit, {
+  int currentIndex = -1,
+  Map<String, Map<String, bool>> searchOptions = const {},
+  Map<int, List<String>> alternativeWords = const {},
+  Map<String, String> spacingValues = const {},
+  bool isFuzzy = false,
+  int searchDistance = 0,
+  SearchMatchPolicy matchPolicy = SearchMatchPolicy.standard,
+  bool isSearchResultLine = false,
+  bool yellowBackground = false,
+  bool partialWordMatch = false,
+  bool punctuationHidden = false,
+  String? previousLine,
+  String? nextLine,
+}) {
+  if (searchQuery.isEmpty) return;
+  // ציטוט (רקע צהוב) מודגש בשורה אחת בלבד, ולכן אורכו לא תוקע את ה-UI.
+  if (!yellowBackground && isOverlongSearchQuery(searchQuery)) return;
 
   // בניית תבניות ההדגשה מתבצעת כולה במנוע החיפוש (Rust) — כולל וריאציות
   // כתיב, מילים חילופיות, סובלנות ניקוד ומרווחים בין מילים. המתאם המוכן
@@ -1665,7 +1765,7 @@ String highLight(
     anyOrder: matchPolicy.anyOrder && !isFuzzy,
     querySemantics: matchPolicy.querySemantics,
   );
-  if (compiled == null) return data;
+  if (compiled == null) return;
 
   // בהדגשת ציטוט (רקע צהוב) הטקסט הועתק מהמקטע עצמו ועשוי להיקטע
   // באמצע מילה — דרישת גבולות מילה תפסול אז את כל ההדגשה.
@@ -1677,15 +1777,16 @@ String highLight(
       ? _edgeCheckFor(searchQuery, compiled, punctuationHidden)
       : null;
 
+  final maskedData = _maskLinkAnchors(data);
   var matches = _findHighlightMatches(
-    data,
+    maskedData,
     compiled,
     requireTokenBoundaries,
     matchPolicy: matchPolicy,
     isSearchResultLine: isSearchResultLine,
     isFuzzy: isFuzzy,
   );
-  matches = _anchoredToQueryEdges(matches, data, edgeCheck);
+  matches = _anchoredToQueryEdges(matches, maskedData, edgeCheck);
   // מילה בודדת מותאמת בתוך טוקן אחד ולא יכולה לחצות את המעבר בין השורות.
   if (currentIndex == -1 &&
       !yellowBackground &&
@@ -1696,7 +1797,7 @@ String highLight(
     final crossing = [
       if (nextLine != null)
         ..._crossLineMatches(
-          data,
+          maskedData,
           nextLine,
           lineFirst: true,
           compiled: compiled,
@@ -1705,7 +1806,7 @@ String highLight(
         ),
       if (previousLine != null)
         ..._crossLineMatches(
-          data,
+          maskedData,
           previousLine,
           lineFirst: false,
           compiled: compiled,
@@ -1718,45 +1819,33 @@ String highLight(
     }
   }
 
-  if (matches.isEmpty) return data;
-
-  // מעבר אחד עם buffer: שרשור substring לכל התאמה מעתיק את כל השורה בכל פעם,
-  // ושורה ארוכה עם התאמות רבות חורגת מתקציב הפריים.
-  final buffer = StringBuffer();
-  var position = 0;
-
-  for (int i = 0; i < matches.length; i++) {
-    final highlightMatch = matches[i];
-    final match = highlightMatch;
-    final matchedText = data.substring(match.start, match.end);
-
-    final String replacement;
-    if (currentIndex == -1) {
-      final style = yellowBackground ? _markStyle : _searchHitStyle;
-      // הדגשת קטע מקושר (רקע צהוב) צריכה להיות רציפה כמו מרקר,
-      // בניגוד להדגשת חיפוש שמסמנת רק את מילות החיפוש עצמן.
-      replacement = yellowBackground
-          ? _highlightContinuousMatch(matchedText, highlightMatch.ranges, style)
-          : _highlightMatchedSearchWords(
-              matchedText,
-              highlightMatch.ranges,
-              style,
-            );
-    } else {
-      replacement = _highlightMatchedSearchWords(
-        matchedText,
-        highlightMatch.ranges,
-        i == currentIndex ? _searchCurrentStyle : _searchHitStyle,
+  for (var i = 0; i < matches.length; i++) {
+    final match = matches[i];
+    final continuous = currentIndex == -1 && yellowBackground;
+    final style = continuous
+        ? _markStyle
+        : i == currentIndex
+        ? _searchCurrentStyle
+        : _searchHitStyle;
+    void emit(int start, int end) => visit(start, end, style);
+    if (continuous) {
+      _visitHighlightText(
+        data,
+        match.start + match.ranges.first.start,
+        match.start + match.ranges.last.end,
+        emit,
       );
+    } else {
+      for (final range in match.ranges) {
+        _visitHighlightText(
+          data,
+          match.start + range.start,
+          match.start + range.end,
+          emit,
+        );
+      }
     }
-
-    buffer.write(data.substring(position, match.start));
-    buffer.write(replacement);
-    position = match.end;
   }
-
-  buffer.write(data.substring(position));
-  return buffer.toString();
 }
 
 /// מחזיר את טווחי ההדגשה (offsets גולמיים) של מילות החיפוש ב-[data], באותה
@@ -1808,6 +1897,7 @@ List<List<int>> computeHighlightSpans(
   int searchDistance = 0,
   SearchMatchPolicy matchPolicy = SearchMatchPolicy.standard,
   bool isSearchResultLine = false,
+  bool partialWordMatch = false,
 }) {
   // שורת תוצאה ב"בכל סדר" מודגשת מילה-מילה; כאן נדרש הרצף שהמתאם מצא.
   final anyOrderPhrase =
@@ -1826,6 +1916,7 @@ List<List<int>> computeHighlightSpans(
     searchDistance: searchDistance,
     matchPolicy: anyOrderPhrase ? SearchMatchPolicy.standard : matchPolicy,
     isSearchResultLine: isSearchResultLine,
+    partialWordMatch: partialWordMatch,
     anyOrder: matchPolicy.anyOrder,
   );
   return [
@@ -1869,8 +1960,9 @@ List<_HighlightMatch> _computeHighlightMatches(
     for (final eligible in compiled.boundaryEligible)
       eligible && !partialWordMatch,
   ];
+  final maskedData = _maskLinkAnchors(data);
   final matches = _findHighlightMatches(
-    data,
+    maskedData,
     compiled,
     requireTokenBoundaries,
     matchPolicy: matchPolicy,
@@ -1880,7 +1972,7 @@ List<_HighlightMatch> _computeHighlightMatches(
   if (!partialWordMatch) return matches;
   return _anchoredToQueryEdges(
     matches,
-    data,
+    maskedData,
     _edgeCheckFor(searchQuery, compiled, false),
   );
 }
@@ -1967,7 +2059,9 @@ List<_HighlightMatch> _queryMatches(
   bool partialWordMatch,
   bool punctuationHidden,
 ) {
-  if (searchQuery.isEmpty) return const [];
+  if (searchQuery.isEmpty || isOverlongSearchQuery(searchQuery)) {
+    return const [];
+  }
   final compiled = _resolveHighlightPattern(
     searchQuery,
     const {},
@@ -1981,11 +2075,16 @@ List<_HighlightMatch> _queryMatches(
     for (final eligible in compiled.boundaryEligible)
       eligible && !partialWordMatch,
   ];
-  final matches = _findHighlightMatches(text, compiled, requireTokenBoundaries);
+  final maskedText = _maskLinkAnchors(text);
+  final matches = _findHighlightMatches(
+    maskedText,
+    compiled,
+    requireTokenBoundaries,
+  );
   return partialWordMatch
       ? _anchoredToQueryEdges(
           matches,
-          text,
+          maskedText,
           _edgeCheckFor(searchQuery, compiled, punctuationHidden),
         )
       : matches;
@@ -2139,14 +2238,10 @@ String formatTextWithParentheses(String text) {
     // תגי HTML עוברים כמכלול - אחרת סוגריים בתוך attribute (למשל
     // style="color:rgb(0,0,0)") נעטפים ב-<small> וההגדרה נהרסת.
     if (char == 0x3C) {
-      final anchorEnd = _linkAnchorElementEnd(text, i);
-      if (anchorEnd != -1) {
-        i = anchorEnd;
-        continue;
-      }
       final tagEnd = _htmlTagEnd(text, i);
       if (tagEnd != -1) {
-        i = tagEnd + 1;
+        final anchorEnd = _linkAnchorElementEnd(text, i, tagEnd);
+        i = anchorEnd == -1 ? tagEnd + 1 : anchorEnd;
         continue;
       }
     } else if (char == 0x28) {
@@ -2170,29 +2265,92 @@ String formatTextWithParentheses(String text) {
 }
 
 final RegExp _whitespaceRun = RegExp(r'\s+');
-final RegExp _linkAnchorOpeningTag = RegExp(r'^<([a-zA-Z][a-zA-Z0-9:-]*)\b');
-final RegExp _linkAnchorClasses = RegExp(
-  r'''(?:^|\s)class\s*=\s*(["'])(.*?)\1''',
+final RegExp _linkAnchorTag = RegExp(
+  r'<(/?)(a|span)(?=[\s/>])',
   caseSensitive: false,
 );
+final RegExp _linkAnchorClasses = RegExp(
+  r'''\sclass\s*=\s*(["'])(.*?)\1|"[^"]*"|\x27[^\x27]*\x27''',
+  caseSensitive: false,
+  dotAll: true,
+);
 
-int _linkAnchorElementEnd(String text, int start) {
-  final tagEnd = _htmlTagEnd(text, start);
-  if (tagEnd == -1) return -1;
-  final opening = text.substring(start, tagEnd + 1);
-  if (!opening.contains('link-anchor')) return -1;
-  final tag = _linkAnchorOpeningTag.firstMatch(opening);
-  final classes = _linkAnchorClasses.firstMatch(opening)?.group(2);
-  if (tag == null ||
-      classes == null ||
-      !classes.split(_whitespaceRun).contains('link-anchor')) {
+/// מחליף כל ציון מפרש מוזרק (`link-anchor`) בתג ריק באותו אורך: המתאם מדלג על
+/// תגים, והאופסטים נשארים תקפים לשורה המקורית.
+String _maskLinkAnchors(String text) {
+  if (!text.contains('link-anchor')) return text;
+  final result = StringBuffer();
+  var written = 0;
+  for (var i = text.indexOf('<'); i != -1; i = text.indexOf('<', i + 1)) {
+    final tagEnd = _htmlTagEnd(text, i);
+    if (tagEnd == -1) {
+      if (text.startsWith('<!--', i)) break;
+      continue;
+    }
+    final end = _linkAnchorElementEnd(text, i, tagEnd);
+    if (end != -1) {
+      result
+        ..write(text.substring(written, i))
+        ..write('<a${'x' * (end - i - 3)}>');
+      written = end;
+    }
+    i = end == -1 ? tagEnd : end - 1;
+  }
+  if (written == 0) return text;
+  result.write(text.substring(written));
+  return result.toString();
+}
+
+bool _hasLinkAnchorClass(String opening) {
+  if (!opening.contains('link-anchor')) return false;
+  for (final match in _linkAnchorClasses.allMatches(opening)) {
+    final classes = match.group(2);
+    if (classes != null) {
+      return classes.split(_whitespaceRun).contains('link-anchor');
+    }
+  }
+  return false;
+}
+
+int _linkAnchorElementEnd(String text, int start, int tagEnd) {
+  final opening = tagEnd == -1
+      ? null
+      : _linkAnchorTag.matchAsPrefix(text, start);
+  if (opening == null ||
+      opening.group(1)!.isNotEmpty ||
+      text.codeUnitAt(tagEnd - 1) == 0x2F ||
+      !_hasLinkAnchorClass(text.substring(start, tagEnd + 1))) {
     return -1;
   }
-  final close = RegExp(
-    '</${RegExp.escape(tag.group(1)!)}\\s*>',
-    caseSensitive: false,
-  ).allMatches(text, tagEnd + 1).firstOrNull;
-  return close?.end ?? -1;
+
+  final name = opening.group(2)!.toLowerCase();
+  var depth = 1;
+  for (
+    var i = text.indexOf('<', tagEnd + 1);
+    i != -1;
+    i = text.indexOf('<', i + 1)
+  ) {
+    final end = _htmlTagEnd(text, i);
+    if (end == -1) {
+      if (text.startsWith('<!--', i)) return -1;
+      continue;
+    }
+    final tag = _linkAnchorTag.matchAsPrefix(text, i);
+    if (tag != null) {
+      final closes = tag.group(1)!.isNotEmpty;
+      // ציון נוסף מתחיל תחום חדש גם כאשר הציון הקודם לא נסגר.
+      if (!closes && _hasLinkAnchorClass(text.substring(i, end + 1))) return -1;
+      if (tag.group(2)!.toLowerCase() == name) {
+        if (closes) {
+          if (--depth == 0) return end + 1;
+        } else if (text.codeUnitAt(end - 1) != 0x2F) {
+          depth++;
+        }
+      }
+    }
+    i = end;
+  }
+  return -1;
 }
 
 int _htmlTagEnd(String text, int start) {
@@ -2220,6 +2378,8 @@ int _htmlTagEnd(String text, int start) {
       quote = char;
     } else if (char == '>') {
       return i;
+    } else if (char == '<') {
+      return -1;
     }
   }
   return -1;
@@ -2232,26 +2392,36 @@ final RegExp _holyNamePlaceholderWord = RegExp(
   r'\u05D9(\p{Mn}*)([\u05E7\u05D3])(\p{Mn}*)\u05D5(\p{Mn}*)\3(\p{Mn}*)$',
   unicode: true,
 );
+final RegExp _tzevaotPlaceholderWord = RegExp(
+  r'^((?:[\u05D5\u05D1\u05DB\u05DC\u05DE\u05E9\u05D4]\p{Mn}*){0,2})'
+  r'(\u05E6\p{Mn}*\u05D1\p{Mn}*)\u05E7(\p{Mn}*\u05D5\p{Mn}*\u05EA\p{Mn}*)$',
+  unicode: true,
+);
 const String holyNamePlaceholder = '\u05D9\u05E7\u05D5\u05E7';
 
 /// "ידוד" — צורת התצוגה החלופית של שם הוי"ה ([HolyNameStyle.daletDalet]).
 const String holyNameDaletPlaceholder = '\u05D9\u05D3\u05D5\u05D3';
 
-/// כל צורות התצוגה של שם הוי"ה שמשתמש עשוי להקליד בחיפוש.
+/// הכינויים שהחיפוש מרחיב לכתיב שבמקור.
 const List<String> holyNamePlaceholders = [
   holyNamePlaceholder,
   holyNameDaletPlaceholder,
+  '\u05E6\u05D1\u05E7\u05D5\u05EA',
 ];
 
-/// [token] — מילה אחת של [splitQueryWords] — עם שם הוי"ה במקום "יקוק" ועם
-/// הניקוד שהוקלד, או `null` כשאינה מילת "יקוק".
+/// מחזיר את הכתיב המקורי של כינוי שלם, עם הניקוד ואותיות השימוש שהוקלדו.
 String? holyNameForPlaceholderWord(String token) {
   final m = _holyNamePlaceholderWord.firstMatch(token);
-  if (m == null) return null;
-  return '${m[1]}\u05D9${m[2]}\u05D4${m[4]}\u05D5${m[5]}\u05D4${m[6]}';
+  if (m != null) {
+    return '${m[1]}\u05D9${m[2]}\u05D4${m[4]}\u05D5${m[5]}\u05D4${m[6]}';
+  }
+  final tzevaot = _tzevaotPlaceholderWord.firstMatch(token);
+  return tzevaot == null
+      ? null
+      : '${tzevaot[1]}${tzevaot[2]}\u05D0${tzevaot[3]}';
 }
 
-/// מוסיף לכל מילת "יקוק" ב-[query] את שם הוי"ה כמילה חלופית: החיפוש וההדגשה
+/// מוסיף לכל כינוי נתמך ב-[query] את הכתיב המקורי כחלופה: החיפוש וההדגשה
 /// רצים על הטקסט המקורי, לא על התצוגה. קריאה חוזרת אינה משנה דבר.
 Map<int, List<String>> withHolyNameAlternatives(
   String query,
@@ -2387,7 +2557,7 @@ bool _isTeamimMark(int c) =>
     (c >= 0x0591 && c <= 0x05AF) || c == 0x05BD || c == 0x05BE || c == 0x05C0;
 
 /// מקף הופך לרווח; פסק (ורווח או מקף שצמודים לפניו), מתג וטעמים נמחקים.
-String removeTeamim(String s) {
+String removeTeamim(String s, {List<int>? sourceOffsets}) {
   if (!_nonLatin1.hasMatch(s)) return s;
   var firstChange = 0;
   while (firstChange < s.length && !_isTeamimMark(s.codeUnitAt(firstChange))) {
@@ -2400,331 +2570,22 @@ String removeTeamim(String s) {
   for (var i = 0; i < s.length; i++) {
     final c = s.codeUnitAt(i);
     if (c == 0x05BE) {
+      sourceOffsets?[n] = sourceOffsets[i];
       units[n++] = 0x20;
     } else if (c == 0x05C0) {
       final prev = i > 0 ? s.codeUnitAt(i - 1) : 0;
       if (prev == 0x20 || prev == 0x05BE) n--;
     } else if (c != 0x05BD && (c < 0x0591 || c > 0x05AF)) {
+      sourceOffsets?[n] = sourceOffsets[i];
       units[n++] = c;
     }
   }
+  if (sourceOffsets != null) sourceOffsets.length = n;
   return String.fromCharCodes(units, 0, n);
 }
 
 /// נורמליזציה להתאמת מקור: בלי ניקוד, טעמים, גרשיים ופיסוק; "שו"ע" → "שוע".
 /// "ב." → "ב א", "ב:" → "ב ב" לרצף 1–3 אותיות שלפניו אין גרש ("פ"א." = קיצור).
-String normalizeForFindRefMatch(String input) {
-  // שלב 1: כמו removeVolwels — מקף, פסק ו-| לרווח; ניקוד וטעמים נמחקים.
-  final units = Uint16List(input.length);
-  var n = 0;
-  for (var i = 0; i < input.length; i++) {
-    final c = input.codeUnitAt(i);
-    if (c == 0x05BE || c == 0x05C0 || c == 0x7C) {
-      units[n++] = 0x20;
-    } else if (c < 0x0591 || c > 0x05C7) {
-      units[n++] = c;
-    }
-  }
-
-  // שלב 2: ציון עמוד, מחיקת גרשיים, החלפת תווים אסורים ואיחוד רווחים.
-  final out = Uint16List(n + (n >> 1) + 1);
-  var m = 0;
-  var pendingSpace = false;
-  void emit(int c) {
-    if (_isFindRefQuote(c)) return;
-    if (c >= 0x41 && c <= 0x5A) {
-      c += 0x20;
-    } else if (!((c >= 0x61 && c <= 0x7A) ||
-        (c >= 0x30 && c <= 0x39) ||
-        (c >= 0x0590 && c <= 0x05FF))) {
-      pendingSpace = true;
-      return;
-    }
-    if (pendingSpace) {
-      if (m > 0) out[m++] = 0x20;
-      pendingSpace = false;
-    }
-    out[m++] = c;
-  }
-
-  var i = 0;
-  while (i < n) {
-    final c = units[i];
-    if (!_isHebrewLetter(c)) {
-      emit(c);
-      i++;
-      continue;
-    }
-    // תמיד תחילת רצף אותיות: אות שקודמת לה אות כבר נצרכה בתוך הרצף.
-    var end = i + 1;
-    while (end < n && _isHebrewLetter(units[end])) {
-      end++;
-    }
-    for (var k = i; k < end; k++) {
-      emit(units[k]);
-    }
-    if (end - i <= 3 &&
-        end < n &&
-        (units[end] == 0x2E || units[end] == 0x3A) &&
-        (end + 1 == n || _isRegExpWhitespace(units[end + 1])) &&
-        (i == 0 || !_isFindRefQuote(units[i - 1]))) {
-      pendingSpace = true;
-      emit(units[end] == 0x2E ? 0x05D0 : 0x05D1);
-      end++;
-    }
-    i = end;
-  }
-  return String.fromCharCodes(out, 0, m);
-}
-
-bool _isHebrewLetter(int c) => c >= 0x05D0 && c <= 0x05EA;
-
-bool _isFindRefQuote(int c) =>
-    c == 0x22 || c == 0x27 || c == 0x05F3 || c == 0x05F4;
-
-/// התווים ש-`\s` תופס ב-RegExp של Dart (תקן JS), לא ה-White_Space של trim.
-bool _isRegExpWhitespace(int c) {
-  if (c <= 0x20) return c == 0x20 || (c >= 0x09 && c <= 0x0D);
-  if (c < 0xA0) return false;
-  return c == 0xA0 ||
-      c == 0x1680 ||
-      (c >= 0x2000 && c <= 0x200A) ||
-      c == 0x2028 ||
-      c == 0x2029 ||
-      c == 0x202F ||
-      c == 0x205F ||
-      c == 0x3000 ||
-      c == 0xFEFF;
-}
-
-/// מחזיר את [titleToken] בלי אות-חיבור פותחת שהמשתמש עשוי לא להקליד —
-/// ה' הידיעה ("הטור" → "טור") או ו' החיבור ("וברכת" → "ברכת") — או null
-/// אם אין כזו.
-///
-/// הדרישה לאורך >= 3 מותירה שארית באורך >= 2, כדי שטוקן מיקום של אות בודדת
-/// ("עמוד א") לא ייבלע. [allowVav] כבוי בטוקן הפותח את הכותרת: שם ו' היא
-/// חלק מהשם ("ויקרא", "וזה לשונו", "וביום השבת") ולא אות חיבור.
-String? titleTokenWithoutConjunction(
-  String titleToken, {
-  required bool allowVav,
-}) {
-  if (titleToken.length < 3) return null;
-  final first = titleToken[0];
-  if (first == 'ה' || (allowVav && first == 'ו')) {
-    return titleToken.substring(1);
-  }
-  return null;
-}
-
-/// טוקני [normalizedTitle] בתוספת הגרסאות בלי אות-חיבור פותחת — לשאלה "האם
-/// המילה הזו היא מילה מכותרת הספר". ראו [titleTokenWithoutConjunction].
-Set<String> titleMatchTokens(String normalizedTitle) =>
-    titleMatchTokensOf(normalizedTitle.split(' '));
-
-/// [titleMatchTokens] לכותרת שכבר פוצלה לטוקנים.
-Set<String> titleMatchTokensOf(List<String> tokens) {
-  final result = <String>{...tokens};
-  for (var i = 0; i < tokens.length; i++) {
-    final bare = titleTokenWithoutConjunction(tokens[i], allowVav: i > 0);
-    if (bare != null) result.add(bare);
-  }
-  return result;
-}
-
-/// ציטוט דף מנותח: מספר הדף ועמוד אופציונלי ("א"/"ב").
-typedef DafCitation = ({String number, String? amud});
-
-/// בשו"ת היחידה שמצוטטת "סימן" נקראת בתוכן העניינים לעתים "שאלה"/"תשובה".
-const List<String> responsaUnitWords = ['שאלה', 'תשובה'];
-
-/// שמות שונים לאותה רמה ממוספרת ("כלל לה" מול "שער לה", ס"ק מול "סעיף").
-/// "פרק", "משנה" ו"סימן" אינם כאן: בספרים רבים יש תחתם רמה ממוספרת נוספת.
-const List<Set<String>> _structureWordGroups = [
-  {'שער', 'כלל', 'מאמר'},
-  {'סעיף', 'סק'},
-  {'הלכה', 'דין', 'אות', 'פסקה'},
-];
-
-bool _isSiman(String token) => token == 'סימן' || token == 'סי';
-
-/// מילת מבנה שיש לה שם חלופי בתוכן העניינים — ראו [matchesOtherStructureWord].
-bool isStructureWord(String token) =>
-    _isSiman(token) || _structureWordGroups.any((g) => g.contains(token));
-
-/// האם כותרת הערך [ownTokens] נקראת בשם חלופי של מילת המבנה [token].
-/// ל"סימן" החלופות הן [responsaUnitWords].
-bool matchesOtherStructureWord(String token, List<String> ownTokens) {
-  if (_isSiman(token)) return responsaUnitWords.any(ownTokens.contains);
-  for (final group in _structureWordGroups) {
-    if (group.contains(token)) {
-      return ownTokens.any((t) => t != token && group.contains(t));
-    }
-  }
-  return false;
-}
-
-/// מחזיר טוקן + גרסת טרנספוזיציה לאותיות עבריות דו-תווניות.
-/// לדוגמה: "טל" → ["טל", "לט"] (שתי שיטות מניין עבריות ל-39).
-List<String> hebrewTokenAlternatives(String token) {
-  if (token == 'סי') return const ['סי', 'סימן'];
-  // "סק" הפוך הוא "קס" (160) — מילת מבנה אינה מספר.
-  if (isStructureWord(token)) return [token];
-  if (token.length == 2) {
-    final c0 = token.codeUnitAt(0);
-    final c1 = token.codeUnitAt(1);
-    // אותיות עבריות U+05D0–U+05EA
-    if (c0 >= 0x05D0 &&
-        c0 <= 0x05EA &&
-        c1 >= 0x05D0 &&
-        c1 <= 0x05EA &&
-        c0 != c1) {
-      return [token, '${token[1]}${token[0]}'];
-    }
-  }
-  return [token];
-}
-
-/// האם [token] הוא ראשי-תיבות של [words] — כל מילה תורמת תחילית רצופה
-/// והצירוף שווה בדיוק לטוקן ("יוד" ← "יורה דעה", "אהע" ← "אבן העזר").
-/// הסף (3 תווים, שתי מילים לפחות) מונע מטוקן-מיקום קצר להיתפס ככותרת.
-bool hebrewAbbreviationMatchesWords(String token, List<String> words) {
-  if (token.length < 3 || words.length < 2) return false;
-
-  bool walk(int wordIndex, int pos) {
-    if (wordIndex == words.length) return pos == token.length;
-    final word = words[wordIndex];
-    final remaining = token.length - pos;
-    if (remaining <= 0) return false;
-    final maxLen = word.length < remaining ? word.length : remaining;
-    for (var len = 1; len <= maxLen; len++) {
-      if (word.codeUnitAt(len - 1) != token.codeUnitAt(pos + len - 1)) break;
-      if (walk(wordIndex + 1, pos + len)) return true;
-    }
-    return false;
-  }
-
-  return walk(0, 0);
-}
-
-/// מנתח טוקני-מיקום כציטוט דף בפורמט "מספר ואחריו עמוד אופציונלי" (אחרי הפשטת
-/// "דף"/"עמוד"). מחזיר null אם אינו ציטוט דף נקי — אז המתקשר משתמש בהתאמה
-/// הרגילה. הבחנה זו מונעת ש-"ב" בודד (מספר דף) ייתפס ע"י סימון צד ע"ב
-/// (הנקודתיים שבנרמול הופכות ל-"ב") של כל דף במסכת.
-DafCitation? parseDafCitation(List<String> tokens) {
-  final loc = tokens
-      .where((t) => t != 'דף' && t != 'עמוד')
-      .toList(growable: false);
-  if (loc.isEmpty) return null;
-
-  // מספר דף: 1–3 אותיות עבריות בלבד (כדי לא לתפוס מילות-הקשר כמו "ראשון").
-  final number = loc.first;
-  if (number.isEmpty ||
-      number.length > 3 ||
-      !number.codeUnits.every((c) => c >= 0x05D0 && c <= 0x05EA)) {
-    return null;
-  }
-
-  String? amud;
-  if (loc.length >= 2) {
-    if (loc[1] == 'א' || loc[1] == 'ב') {
-      amud = loc[1];
-    } else {
-      return null; // טוקן מיקום שני שאינו עמוד — אינו ציטוט דף פשוט
-    }
-  }
-  if (loc.length > (amud != null ? 2 : 1)) return null;
-  return (number: number, amud: amud);
-}
-
-/// ציטוט דף מהטוקן "דף" ואילך, גם כששם קודם לו ("מאימתי דף ב"), או null.
-DafCitation? parseDafCitationFromDafToken(List<String> tokens) {
-  final dafAt = tokens.indexOf('דף');
-  return dafAt < 0 ? null : parseDafCitation(tokens.sublist(dafAt));
-}
-
-/// התאמה מיקומית של טוקני ערך בפורמט "דף מספר עמוד" לציטוט דף [cite].
-/// מחזיר null אם הערך אינו בפורמט "דף ..." (אז המתקשר משתמש בהתאמה הרגילה),
-/// אחרת bool האם המספר (וגם העמוד, אם צוין בשאילתה) תואמים.
-///
-/// [implicitDaf] מקבל גם כותרת בלי "דף" — "ב." או "תלמוד ב." — ומיועד רק
-/// לשאילתה עם "דף" בספר שבנוי מדפים; אחרת "ב." הוא סעיף ממוספר.
-bool? matchDafCitation(
-  List<String> ownTokens,
-  DafCitation cite, {
-  bool implicitDaf = false,
-}) {
-  var heading = ownTokens;
-  if (implicitDaf && _isBareDafHeading(heading)) {
-    heading = ['דף', ...heading.sublist(heading.length - 2)];
-  }
-  if (heading.length < 2 || heading.first != 'דף') return null;
-  if (!hebrewTokenAlternatives(cite.number).contains(heading[1])) {
-    return false;
-  }
-  if (cite.amud != null) {
-    // "דף מג עמוד א": העמוד אחרי המילה "עמוד".
-    final amudAt = heading.length > 3 && heading[2] == 'עמוד' ? 3 : 2;
-    final entryAmud = heading.length > amudAt
-        ? _amudToken(heading[amudAt])
-        : null;
-    if (cite.amud != entryAmud) return false;
-  }
-  return true;
-}
-
-/// עמוד כטוקן מנורמל: "א"/"ב" (מ-"."/":" או "עמוד א") או "עא"/"עב" (ע"א/ע"ב).
-String? _amudToken(String token) => switch (token) {
-  'א' || 'עא' => 'א',
-  'ב' || 'עב' => 'ב',
-  _ => null,
-};
-
-/// "ב." / "תלמוד ב." אחרי נרמול: מספר דף ועמוד, בלי "דף".
-bool _isBareDafHeading(List<String> tokens) {
-  final start = tokens.length == 3 && tokens.first == 'תלמוד' ? 1 : 0;
-  if (tokens.length - start != 2) return false;
-  final number = tokens[start];
-  return number.length <= 3 &&
-      number.codeUnits.every((c) => c >= 0x05D0 && c <= 0x05EA) &&
-      (tokens[start + 1] == 'א' || tokens[start + 1] == 'ב');
-}
-
-/// האם כותרת ה"דף" הקרובה בנתיב (הערך עצמו או האב הקרוב) תואמת ל-[cite].
-/// "ב" של "דף יב" או של תת-כותרת תחתיו אינו דף ב.
-bool nearestDafInPathMatches(List<String> pathTokens, DafCitation cite) {
-  final dafAt = pathTokens.lastIndexOf('דף');
-  return dafAt >= 0 &&
-      matchDafCitation(pathTokens.sublist(dafAt), cite) == true;
-}
-
-/// בודק אם כותרת TOC תואמת להפניה חופשית של תוסף (למשל "ס\"ד ע\"ב" ↔ "דף סד:").
-/// תחילה התאמה גולמית, ואז התאמת טוקנים מנורמלים — כדי לגשר על פערי
-/// גרשיים, "דף"/"עמוד", וסימון העמוד ("ע\"א/ע\"ב" מול ".":/":") שבין התוסף ל-TOC.
-bool tocTextMatchesRef(String tocText, String ref) {
-  if (ref.isEmpty) return false;
-  if (tocText.contains(ref)) return true;
-  final refTokens = _refMatchTokens(ref);
-  if (refTokens.isEmpty) return false;
-  final tocTokens = _refMatchTokens(tocText);
-  // תת-רצף מסודר — הסדר מבדיל בין מספר הדף לציון העמוד,
-  // כך ש"ב ע\"א" (ב,א) לא יתאים ל"דף א:" (א,ב).
-  var ti = 0;
-  for (final token in refTokens) {
-    while (ti < tocTokens.length && tocTokens[ti] != token) {
-      ti++;
-    }
-    if (ti == tocTokens.length) return false;
-    ti++;
-  }
-  return true;
-}
-
-List<String> _refMatchTokens(String s) => normalizeForFindRefMatch(s)
-    .split(' ')
-    .map((t) => t == 'עא' ? 'א' : (t == 'עב' ? 'ב' : t))
-    .where((t) => t.isNotEmpty && t != 'דף' && t != 'עמוד')
-    .toList();
-
 //פונקציה לחלוקת מפרשים לפי תקופה
 ///
 /// [source] — המקור של הספר הפתוח: מפרשי מסד מצורף מסווגים קודם לפי הדורות

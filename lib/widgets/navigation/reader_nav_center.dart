@@ -1,6 +1,7 @@
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/material.dart';
 import 'package:otzaria/theme/app_density.dart';
+import 'package:otzaria/theme/app_tokens.dart';
 import 'package:otzaria/widgets/widgets_exports.dart';
 
 /// איפה [ReaderNavCenter] שם את החיצים בפריסה האחרונה: בסרגל, או (אין מקום
@@ -29,17 +30,22 @@ class ReaderNavCenter extends StatelessWidget {
   static const double navGap = 4.0;
 
   /// הרוחב שארבעת החיצים צריכים במרכז: ארבעה כפתורי סרגל ושני רווחים.
-  static double navButtonsWidth({required bool compact}) =>
-      4 * BarButton.toolbarWidth(compact) + 2 * navGap;
+  static double navButtonsWidth({required bool compact, bool touch = false}) =>
+      4 * BarButton.toolbarWidth(compact, touch: touch) + 2 * navGap;
 
   /// במרכז צר מזה הכפתורים בגודל compact גם בצפיפות רגילה.
   static const double _forceCompactBelow = 240.0;
 
   /// האם ארבעת החיצים נכנסים במרכז ברוחב [centerWidth].
-  static bool navFits(double centerWidth, {required bool isCompact}) =>
+  static bool navFits(
+    double centerWidth, {
+    required bool isCompact,
+    bool touch = false,
+  }) =>
       centerWidth >=
       navButtonsWidth(
         compact: isCompact || centerWidth < _forceCompactBelow,
+        touch: touch,
       );
 
   final Widget title;
@@ -90,10 +96,14 @@ class ReaderNavCenter extends StatelessWidget {
 
         // כל הארבעה או אף אחד: חץ בודד בלי בן זוגו, או שני חיצים בלי
         // מעבר הפרק, אינם ניווט שלם (#891 — אז הם לא היו בשום מקום).
-        final showNav = navFits(available, isCompact: isCompact);
+        final touch = BarButton.isTouch(context);
+        final showNav = navFits(available, isCompact: isCompact, touch: touch);
         placement?.arrowsInBar = showNav;
         final navButtonsWidth = showNav
-            ? ReaderNavCenter.navButtonsWidth(compact: forceCompact)
+            ? ReaderNavCenter.navButtonsWidth(
+                compact: forceCompact,
+                touch: touch,
+              )
             : 0.0;
 
         final remainingForTitle = (available - navButtonsWidth).clamp(
@@ -120,18 +130,42 @@ class ReaderNavCenter extends StatelessWidget {
               const SizedBox(width: navGap),
             ],
             Flexible(
-              child: ConstrainedBox(
-                // רוחב קבוע, כדי שהחיצים לא יזוזו לפי אורך הכותרת.
-                constraints: BoxConstraints.tightFor(width: remainingForTitle),
-                child: title,
-              ),
+              child: afterTitle == null
+                  ? ConstrainedBox(
+                      // רוחב קבוע, כדי שהחיצים לא יזוזו לפי אורך הכותרת.
+                      constraints: BoxConstraints.tightFor(
+                        width: remainingForTitle,
+                      ),
+                      child: title,
+                    )
+                  // הכותרת ו-afterTitle (מספר העמוד ב-PDF) קבוצה אחת, ממורכזת
+                  // באותו רוחב קבוע: המספר צמוד לכותרת ולא לחיצים (#4945).
+                  : SizedBox(
+                      width: remainingForTitle,
+                      child: Center(
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(child: title),
+                            if (remainingForTitle > AppTokens.spaceSM)
+                              const SizedBox(width: AppTokens.spaceSM),
+                            // afterTitle מתכווץ ויזואלית (scaleDown) כשהמרחב אוזל.
+                            ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxWidth:
+                                    (remainingForTitle - AppTokens.spaceSM)
+                                        .clamp(0.0, remainingForTitle),
+                              ),
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: afterTitle!,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
             ),
-            // afterTitle מתכווץ ויזואלית (scaleDown) כשהמרחב אוזל.
-            if (afterTitle != null)
-              ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: remainingForTitle),
-                child: FittedBox(fit: BoxFit.scaleDown, child: afterTitle!),
-              ),
             if (showNav) ...[
               const SizedBox(width: navGap),
               BarButton.icon(

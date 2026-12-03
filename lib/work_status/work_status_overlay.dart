@@ -73,26 +73,30 @@ class WorkStatusOverlay extends StatelessWidget {
                             ),
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(maxWidth: 380),
-                        child: isSingle
-                            ? _PrimaryItemRow(item: items.single)
-                            : Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  for (final (index, item)
-                                      in items.indexed) ...[
-                                    if (index > 0)
-                                      Divider(
-                                        height: 13,
-                                        color:
-                                            colorScheme.surfaceContainerHighest,
+                        // בחלון נמוך או בהודעה ארוכה הכרטיס מוגבל לגובה החלון,
+                        // והתוכן נגלל.
+                        child: SingleChildScrollView(
+                          child: isSingle
+                              ? _PrimaryItemRow(item: items.single)
+                              : Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    for (final (index, item)
+                                        in items.indexed) ...[
+                                      if (index > 0)
+                                        Divider(
+                                          height: 13,
+                                          color: colorScheme
+                                              .surfaceContainerHighest,
+                                        ),
+                                      _WorkItemRow(
+                                        key: ValueKey(item.id),
+                                        item: item,
                                       ),
-                                    _WorkItemRow(
-                                      key: ValueKey(item.id),
-                                      item: item,
-                                    ),
+                                    ],
                                   ],
-                                ],
-                              ),
+                                ),
+                        ),
                       ),
                     ),
                     Positioned(
@@ -391,19 +395,19 @@ class _ItemActionButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final button = action.emphasized
+    // ActionButton מדלג על ריחוף שחוזר על התווית.
+    return action.emphasized
         ? ActionButton.neutral(
             text: action.label,
             icon: action.icon,
+            tooltip: action.tooltip,
             onPressed: action.onPressed,
           )
         : ActionButton.ghost(
             text: action.label,
             icon: action.icon,
+            tooltip: action.tooltip,
             onPressed: action.onPressed,
           );
-    final tooltip = action.tooltip;
-    if (tooltip == null) return button;
-    return Tooltip(message: tooltip, child: button);
   }
 }

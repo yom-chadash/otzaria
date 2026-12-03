@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/material.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
@@ -8,6 +9,8 @@ import 'package:otzaria/text_book/bloc/text_book_state.dart';
 import 'package:positioned_sliver_list/positioned_list.dart';
 import 'package:otzaria/models/books.dart';
 import 'package:otzaria/utils/text/ref_helper.dart';
+import 'package:otzaria/utils/text/text_manipulation.dart'
+    show HolyNameStyle, replaceHolyNames;
 import 'package:flutter/scheduler.dart';
 import 'package:otzaria/widgets/navigation/nav_panel_search.dart';
 import 'package:otzaria/widgets/navigation/nav_tree_collapse_all_button.dart';
@@ -64,6 +67,7 @@ class _TocViewerState extends State<TocViewer>
   List<TocEntry>? _displaySource;
   String? _displayQuery;
   _TocDisplayData? _displayResult;
+  final _pathsByRoots = Expando<TocPathLookup>();
 
   // השיטוח משתנה רק כשהתצוגה או מצב ההרחבה משתנים.
   _TocDisplayData? _flatDisplay;
@@ -90,6 +94,10 @@ class _TocViewerState extends State<TocViewer>
   // בשדה החיפוש, כמו ב"איתור". מתאפס בכל שינוי שאילתה.
   int? _highlightedEntryIndex;
 
+  // השורה המסומנת בעץ. מעבר הכותרת הפעילה בזמן הקריאה מעדכן רק אותה, כדי
+  // שלא ייבנו מחדש כל השורות הגלויות אלא רק שתי השורות שסימונן השתנה.
+  final ValueNotifier<int?> _selectedEntry = ValueNotifier(null);
+
   final ItemScrollController _virtualScrollController = ItemScrollController();
   final ItemPositionsListener _virtualPositionsListener =
       ItemPositionsListener.create();
@@ -112,6 +120,7 @@ class _TocViewerState extends State<TocViewer>
     TocExpansionSettings.autoExpand.removeListener(_onAutoExpandChanged);
     _searchDebounce?.cancel();
     searchController.dispose();
+    _selectedEntry.dispose();
     super.dispose();
   }
 
@@ -162,7 +171,8 @@ class _TocViewerState extends State<TocViewer>
     if (next == current) return;
 
     final targetIndex = flat[next].entry.index;
-    setState(() => _highlightedEntryIndex = targetIndex);
+    _highlightedEntryIndex = targetIndex;
+    _selectedEntry.value = targetIndex;
     SchedulerBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final current = _displayDataFor(state);
@@ -171,6 +181,8 @@ class _TocViewerState extends State<TocViewer>
         display: current,
       );
     });
+    // כשהתוצאה כבר מסומנת ממיקום הקריאה, ה-notifier לא מבקש פריים.
+    SchedulerBinding.instance.ensureVisualUpdate();
   }
 
   /// גולל את הספר אל השורה של ערך ה-TOC (לחיצה על שורה או אנטר בחיפוש).
@@ -215,12 +227,12 @@ class _TocViewerState extends State<TocViewer>
 
   void _ensureParentsOpen(List<TocEntry> entries, int targetIndex) {
     if (!TocExpansionSettings.autoExpand.value) return;
-    final path = _findPath(entries, targetIndex);
+    final path = _pathFromEntry(entries, targetIndex).toList(growable: false);
     if (path.isEmpty) return;
 
     _collapsedByUser.retainWhere((index) => path.any((e) => e.index == index));
     var changed = false;
-    for (final entry in path) {
+    for (final entry in path.reversed) {
       if (entry.children.isNotEmpty &&
           _expanded[entry.index] != true &&
           !_collapsedByUser.contains(entry.index)) {
@@ -232,20 +244,10 @@ class _TocViewerState extends State<TocViewer>
     if (changed) setState(() => _expandedRevision++);
   }
 
-  // רץ בכל החלפת כותרת בגלילה על כל העץ: בלי איטרטור ובלי רשימה לכל צומת.
-  List<TocEntry> _findPath(List<TocEntry> entries, int targetIndex) {
-    for (var i = 0; i < entries.length; i++) {
-      final entry = entries[i];
-      if (entry.index == targetIndex) {
-        return [entry];
-      }
-
-      final subPath = _findPath(entry.children, targetIndex);
-      if (subPath.isNotEmpty) {
-        return [entry, ...subPath];
-      }
-    }
-    return const [];
+  Iterable<TocEntry> _pathFromEntry(List<TocEntry> roots, int targetIndex) {
+    // לתצוגה ללא כותרת הספר יכול להיות נתיב אחר לאותו אינדקס.
+    final lookup = _pathsByRoots[roots] ??= TocPathLookup(roots);
+    return lookup.fromEntry(targetIndex);
   }
 
   /// הכותרת של השורה הנבחרת, ובהיעדרה של השורה הגלויה הראשונה.
@@ -265,11 +267,19 @@ class _TocViewerState extends State<TocViewer>
       return activeIndex;
     }
     _flatItemsFor(display);
-    final path = _findPath(display.entries, activeIndex);
-    for (final entry in path.reversed) {
+    for (final entry in _pathFromEntry(display.entries, activeIndex)) {
       if (_flatEntryIndices.containsKey(entry.index)) return entry.index;
     }
     return activeIndex;
+  }
+
+  // ה-state שנשלח ל-BlocBuilder לא מתעדכן כשמשתנה רק מיקום הקריאה.
+  void _syncSelectedEntry() {
+    final state = context.read<TextBookBloc>().state;
+    if (state is! TextBookLoaded) return;
+    _selectedEntry.value =
+        _highlightedEntryIndex ??
+        _visibleActiveIndex(_activeTocIndex(state), _displayDataFor(state));
   }
 
   void _scrollToActiveItem(TextBookLoaded state) {
@@ -410,10 +420,10 @@ class _TocViewerState extends State<TocViewer>
   Widget _buildTocRow(
     TocEntry entry, {
     bool showFullText = false,
-    required int? activeIndex,
     required bool isExpanded,
     bool isGroupStart = false,
     bool isGroupEnd = false,
+    HolyNameStyle? holyNameStyle,
   }) {
     void navigateToEntry() {
       // לחיצה בתוצאות החיפוש מעבירה לשם גם את סימון הדפדוף בחיצים.
@@ -421,11 +431,10 @@ class _TocViewerState extends State<TocViewer>
       _navigateToLine(entry.index);
     }
 
-    // בזמן דפדוף בחיצים הסימון הוא של תוצאת הדפדוף, לא של מיקום הקריאה.
-    final bool selected = _highlightedEntryIndex != null
-        ? _highlightedEntryIndex == entry.index
-        : activeIndex == entry.index;
-    final title = showFullText ? entry.fullText : entry.text;
+    final text = showFullText ? entry.fullText : entry.text;
+    final title = holyNameStyle == null
+        ? text
+        : replaceHolyNames(text, style: holyNameStyle);
     // רמות ה-TOC מתחילות ב-1, ורמת ההזחה של עץ הניווט מתחילה ב-0.
     final level = (entry.level - 1).clamp(0, 100);
 
@@ -440,28 +449,38 @@ class _TocViewerState extends State<TocViewer>
       _expandedRevision++;
     });
 
-    // הלחיצה תמיד מנווטת; שורה סגורה גם נפתחת, ושורה פתוחה ופעילה גם מכווצת.
-    final toggleOnTap =
-        hasChildren && !showFullText && (!isExpanded || selected);
-    final tile = NavTreeTile.heading(
-      title: title,
-      // בחיפוש הפוקוס נשאר בשדה, והחיצים מדפדפים משם.
-      focusOnTap: !showFullText,
-      level: level,
-      isSelected: selected,
-      isExpanded: isExpanded,
-      hasChildren: hasChildren,
-      onTap: () {
-        if (toggleOnTap) setExpanded(!isExpanded);
-        navigateToEntry();
-      },
-      onToggleExpand: hasChildren ? () => setExpanded(!isExpanded) : null,
-    );
-
+    // אותו מופע נשמר כל עוד סימון השורה לא השתנה, ו-Flutter מדלג עליו.
+    Widget? tile;
+    bool? tileSelected;
     return NavTreeGroupCard(
       isGroupStart: isGroupStart,
       isGroupEnd: isGroupEnd,
-      child: tile,
+      child: ValueListenableBuilder<int?>(
+        valueListenable: _selectedEntry,
+        builder: (context, selectedIndex, _) {
+          final selected = selectedIndex == entry.index;
+          if (tile != null && tileSelected == selected) return tile!;
+          tileSelected = selected;
+          // הלחיצה תמיד מנווטת; שורה סגורה גם נפתחת, ושורה פתוחה ופעילה גם
+          // מכווצת.
+          final toggleOnTap =
+              hasChildren && !showFullText && (!isExpanded || selected);
+          return tile = NavTreeTile.heading(
+            title: title,
+            // בחיפוש הפוקוס נשאר בשדה, והחיצים מדפדפים משם.
+            focusOnTap: !showFullText,
+            level: level,
+            isSelected: selected,
+            isExpanded: isExpanded,
+            hasChildren: hasChildren,
+            onTap: () {
+              if (toggleOnTap) setExpanded(!isExpanded);
+              navigateToEntry();
+            },
+            onToggleExpand: hasChildren ? () => setExpanded(!isExpanded) : null,
+          );
+        },
+      ),
     );
   }
 
@@ -558,11 +577,11 @@ class _TocViewerState extends State<TocViewer>
 
   /// בונה רשימה וירטואלית מהעץ השטוח והממוטמן.
   Widget _buildVirtualizedTocList(
-    List<TocFlatItem> flat,
-    int? activeIndex, {
+    List<TocFlatItem> flat, {
     required bool isSearching,
     required String title,
     required _TocDisplayData display,
+    HolyNameStyle? holyNameStyle,
   }) {
     return ScrollablePositionedList.builder(
       itemScrollController: _virtualScrollController,
@@ -578,7 +597,12 @@ class _TocViewerState extends State<TocViewer>
         if (index == 0) {
           return KeyedSubtree(
             key: const ValueKey('toc-tree-header'),
-            child: _buildTreeHeader(title, display),
+            child: _buildTreeHeader(
+              holyNameStyle == null
+                  ? title
+                  : replaceHolyNames(title, style: holyNameStyle),
+              display,
+            ),
           );
         }
         final item = flat[index - 1];
@@ -587,10 +611,10 @@ class _TocViewerState extends State<TocViewer>
           child: _buildTocRow(
             item.entry,
             showFullText: isSearching,
-            activeIndex: activeIndex,
             isExpanded: item.isExpanded,
             isGroupStart: index == 1,
             isGroupEnd: index == flat.length,
+            holyNameStyle: holyNameStyle,
           ),
         );
       },
@@ -621,12 +645,12 @@ class _TocViewerState extends State<TocViewer>
       listener: (context, state) {
         if (state is TextBookLoaded) {
           _scrollToActiveItem(state);
+          _syncSelectedEntry();
         }
       },
       child: BlocBuilder<TextBookBloc, TextBookState>(
-        bloc: context.read<TextBookBloc>(),
-        // build רק כשהכותרת הפעילה או העץ משתנים: בניית העץ בכל שורה של
-        // גלילה יוצרת frames ארוכים בספרים עם אלפי כותרות.
+        // build רק כשהעץ משתנה: בניית העץ בכל שורה של גלילה יוצרת frames
+        // ארוכים בספרים עם אלפי כותרות. הכותרת הפעילה מתעדכנת ב-listener.
         buildWhen: (previous, current) {
           if (current is! TextBookLoaded) return true;
           if (previous is! TextBookLoaded) return true;
@@ -634,16 +658,13 @@ class _TocViewerState extends State<TocViewer>
                 previous.tableOfContents,
                 current.tableOfContents,
               ) ||
-              _activeTocIndex(previous) != _activeTocIndex(current);
+              previous.bodyDisplayProfile.holyName !=
+                  current.bodyDisplayProfile.holyName;
         },
         builder: (context, state) {
           if (state is! TextBookLoaded) return const Center();
           final display = _displayDataFor(state);
-          // מחושב פעם אחת ומועבר לכל הפריטים, כדי שהבנייה לא תהיה O(n²).
-          final int? activeIndex = _visibleActiveIndex(
-            _activeTocIndex(state),
-            display,
-          );
+          _syncSelectedEntry();
           final expandMenu = _buildExpandMenu(display);
 
           final delegate = NavPanelSearchDelegate(
@@ -682,10 +703,10 @@ class _TocViewerState extends State<TocViewer>
                     child: NavTreeFocusGroup(
                       child: _buildVirtualizedTocList(
                         _flatItemsFor(display),
-                        activeIndex,
                         isSearching: display.isSearching,
                         title: state.book.title,
                         display: display,
+                        holyNameStyle: state.bodyDisplayProfile.holyName.style,
                       ),
                     ),
                   ),

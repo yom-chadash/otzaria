@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:otzaria/core/app_paths.dart';
 import 'package:otzaria/data/data_providers/hive_data_provider.dart';
+import 'package:otzaria/find_ref/find_ref_preference_store.dart';
 import 'package:otzaria/personal_notes/services/personal_note_draft_service.dart';
 import 'package:otzaria/plugins/storage/plugin_system_database.dart';
 import 'package:otzaria/settings/engine/settings_repository.dart';
@@ -53,9 +54,9 @@ void main() {
       includeShamorZachor: false,
       includePlugins: false,
     );
-    final json =
-        jsonDecode(await File(result.path).readAsString())
-            as Map<String, dynamic>;
+    final json = jsonDecode(
+      await File(result.path).readAsString(),
+    ) as Map<String, dynamic>;
     return (json['settings'] as Map).cast<String, dynamic>();
   }
 
@@ -231,6 +232,24 @@ void main() {
       );
     });
 
+    test('גיבוי הגדרות כולל את מתג האיתור בלי נתוני הלמידה', () async {
+      await Settings.setValue<bool>(FindRefPreferenceStore.enabledKey, false);
+      await Settings.setValue<String>(
+        FindRefPreferenceStore.scoresKey,
+        '{"books":{"f|/library/private.pdf":[3,"ספר אישי"]}}',
+      );
+      await Settings.setValue<String>(
+        FindRefPreferenceStore.queriesKey,
+        '[["f|/library/private.pdf","ספר אישי",[7]]]',
+      );
+
+      final settings = await backupSettingsSection();
+
+      expect(settings[FindRefPreferenceStore.enabledKey], isFalse);
+      expect(settings, isNot(contains(FindRefPreferenceStore.scoresKey)));
+      expect(settings, isNot(contains(FindRefPreferenceStore.queriesKey)));
+    });
+
     test('מגבה את שאר הגדרות יומן Google למרות חסימת האסימון', () async {
       await Settings.setValue<bool>(
         SettingsRepository.keyGoogleCalendarEnabled,
@@ -248,6 +267,16 @@ void main() {
         settings[SettingsRepository.keyGoogleCalendarClientId],
         'client-123',
       );
+    });
+
+    test('היסטוריית בוררי הקבצים נשארת בהתקנה המקומית', () async {
+      const key = 'filePickerDirectory:plugin%3Aword.converter%3Aopen-file';
+      await Settings.setValue(key, tempDir.path);
+
+      final settings = await backupSettingsSection();
+
+      expect(settings, isNot(contains(key)));
+      expect(BackupService.isNonSettingKey(key), isTrue);
     });
 
     test('כל מפתח שנשמר ב-box ואינו חסום מופיע בגיבוי', () async {
@@ -421,6 +450,38 @@ void main() {
         Settings.getValue<String>(SettingsRepository.keyCustomFolders),
       );
       expect(restored.map((f) => f.path), [missingPath]);
+    });
+
+    test('שחזור הגדרות אינו דורס את נתוני הלמידה המקומיים', () async {
+      AppPaths.debugOverrideDataRootPath(tempDir.path);
+      await Settings.setValue<String>(
+        FindRefPreferenceStore.scoresKey,
+        'local',
+      );
+      await Settings.setValue<String>(
+        FindRefPreferenceStore.queriesKey,
+        'local-queries',
+      );
+      final backup = await writeBackup({
+        FindRefPreferenceStore.enabledKey: false,
+        FindRefPreferenceStore.scoresKey: 'from-backup',
+        FindRefPreferenceStore.queriesKey: 'queries-from-backup',
+      });
+
+      await BackupService.restoreFromBackup(backup.path);
+
+      expect(
+        Settings.getValue<bool>(FindRefPreferenceStore.enabledKey),
+        isFalse,
+      );
+      expect(
+        Settings.getValue<String>(FindRefPreferenceStore.scoresKey),
+        'local',
+      );
+      expect(
+        Settings.getValue<String>(FindRefPreferenceStore.queriesKey),
+        'local-queries',
+      );
     });
 
     test('גיבוי בלי סעיף הגדרות אינו מדווח על תיקיות', () async {

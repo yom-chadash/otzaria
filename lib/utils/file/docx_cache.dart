@@ -247,25 +247,33 @@ Future<String> _convertWithCache(
   final String text;
   try {
     text = await future;
-  } finally {
+  } catch (_) {
     _inFlight.remove(key);
+    rethrow;
   }
 
-  // שמירה ברקע (fire-and-forget): הטקסט כבר מוכן, אין צורך להמתין ל-DB.
-  unawaited(_persist(cachePath, size, mtime, converterVersion, text));
+  // השמירה ב-isolate נמשכת שניות; עד סופה פתיחה נוספת מקבלת את הטקסט מכאן.
+  unawaited(
+    _persist(
+      cachePath,
+      size,
+      mtime,
+      converterVersion,
+      text,
+    ).whenComplete(() => _inFlight.remove(key)),
+  );
   return text;
 }
 
-/// ההמרה עצמה. ה-bytes נקראים *בתוך* ה-[Isolate.run] (לא לפניו) כדי לא
-/// להעתיק buffer גדול (עשרות MB) בין ה-main isolate ל-worker — רק הנתיב
-/// והכותרת (מחרוזות קטנות) עוברים.
+/// הקובץ נקרא בתוך ה-isolate כדי לא להעתיק buffer גדול בין isolates.
+/// קריאה סינכרונית שם מעכבת את ה-GC של ה-UI עד שהדיסק עונה (#6327).
 Future<String> _convert(
   String path,
   String title,
   String Function(Uint8List, String) converter,
 ) {
-  return Isolate.run(() {
-    final bytes = File(path).readAsBytesSync();
+  return Isolate.run(() async {
+    final bytes = await File(path).readAsBytes();
     return converter(bytes, title);
   });
 }

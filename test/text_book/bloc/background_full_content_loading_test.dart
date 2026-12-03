@@ -76,7 +76,6 @@ void main() {
       tableOfContents: const [],
       removeNikud: false,
       visibleIndices: const [10],
-      pinLeftPane: false,
       searchText: 'שלום',
     ),
     act: (bloc) => bloc.add(
@@ -112,7 +111,6 @@ void main() {
     tableOfContents: const [],
     removeNikud: false,
     visibleIndices: visibleIndices,
-    pinLeftPane: false,
     searchText: '',
   );
 
@@ -285,10 +283,7 @@ void main() {
       await pumpEventQueue();
       final released = bloc.state as TextBookLoaded;
       expect(
-        CommentarySyncHelper.getCommentaryTargetIndex(
-          linksForCommentary: released.links,
-          logicalMainIndex: 1459,
-        ),
+        CommentarySyncIndex(released.links).targetIndexFor(1459),
         354,
       );
       expect(released.links, links);
@@ -419,7 +414,6 @@ void main() {
       tableOfContents: const [],
       removeNikud: false,
       visibleIndices: const [0],
-      pinLeftPane: false,
       searchText: '',
     ),
     act: (bloc) => bloc.add(
@@ -555,6 +549,7 @@ void main() {
     expect(updated.content, ['א', 'שורה מתוקנת', '', 'ד']);
     expect(updated.contentChanges?.fromVersion, selected.contentVersion);
     expect(updated.contentChanges?.ranges, [(first: 1, last: 1)]);
+    expect(updated.contentChanges?.previousContent, isNull);
     expect(updated.selectedIndex, 2);
     expect(updated.selectedIndices, {2});
     expect(updated.visibleIndices, [2]);

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:bloc/bloc.dart';
@@ -6,7 +7,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:flutter_test/flutter_test.dart';
+
 import '../helpers/memory_settings_cache.dart';
+
 import 'package:otzaria/data/constants/database_constants.dart';
 import 'package:otzaria/models/books.dart';
 import 'package:otzaria/pdf_book/bloc/pdf_book_bloc.dart';
@@ -25,6 +28,19 @@ import 'package:pdfrx/pdfrx.dart';
 
 // ─── fakes ───────────────────────────────────────────────────────────────────
 class _FakeDocumentRef extends Fake implements PdfDocumentRef {}
+
+class _DelayedPdfFile extends Fake implements File {
+  final checked = Completer<void>();
+  final result = Completer<bool>();
+
+  @override
+  Future<bool> exists() {
+    if (!checked.isCompleted) checked.complete();
+    return result.future;
+  }
+}
+
+final class _RealFiles extends IOOverrides {}
 
 class _ReadyPdfViewerController extends PdfViewerController {
   double? lastZoom;
@@ -102,7 +118,6 @@ PdfBookLoaded _loaded({
   int totalPages = 100,
   bool showLeftPane = false,
   bool showRightPane = false,
-  bool pinLeftPane = false,
   double zoom = 1.0,
   bool showZoomBar = false,
   PdfLayoutMode layoutMode = PdfLayoutMode.regularView,
@@ -113,7 +128,6 @@ PdfBookLoaded _loaded({
   totalPages: totalPages,
   showLeftPane: showLeftPane,
   showRightPane: showRightPane,
-  pinLeftPane: pinLeftPane,
   zoom: zoom,
   showZoomBar: showZoomBar,
   layoutMode: layoutMode,
@@ -211,11 +225,9 @@ void main() {
       addTearDown(bloc.close);
 
       bloc.add(const LoadPdfDocument());
-      final loading =
-          await bloc.stream.firstWhere(
-                (state) => state is PdfBookLoading,
-              )
-              as PdfBookLoading;
+      final loading = await bloc.stream.firstWhere(
+        (state) => state is PdfBookLoading,
+      ) as PdfBookLoading;
 
       expect(loading.book.path, activePath);
     });
@@ -308,13 +320,13 @@ void main() {
       );
     }
 
-    // issue #869: בלי סנכרון ה-notifier בטעינה, כפתור הסגירה בסרגל חישב
-    // כיוון הפוך (לפי tab.showLeftPane) והחלונית לא נסגרה.
+    // issue #869: מצב החלונית בטעינה זהה ל-tab.showLeftPane, שלפיו כפתור
+    // הסגירה בסרגל מחשב את הכיוון.
     blocTest<PdfBookBloc, PdfBookState>(
-      'פתיחה אוטומטית של חלונית הניווט מסנכרנת את tab.showLeftPane',
-      setUp: () => Settings.setValue<bool>('key-pin-sidebar', true),
-      tearDown: () => Settings.setValue<bool>('key-pin-sidebar', false),
-      build: () => _makeBloc(_tab()),
+      'חלונית שנפתחה עם הטאב פתוחה גם ב-state אחרי הטעינה',
+      build: () => _makeBloc(
+        PdfBookTab(book: _book(), pageNumber: 1, openLeftPane: true),
+      ),
       seed: () => PdfBookLoading(book: _book()),
       act: (b) =>
           b.add(DocumentReady(documentRef: _FakeDocumentRef(), totalPages: 5)),
@@ -322,6 +334,19 @@ void main() {
         expect((b.state as PdfBookLoaded).showLeftPane, isTrue);
         expect(b.tab.showLeftPane.value, isTrue);
       },
+    );
+
+    // רוחב חלונית המפרשים נשמר בהגדרות אבל לא נטען ב-PDF.
+    blocTest<PdfBookBloc, PdfBookState>(
+      'הרוחב השמור של חלונית המפרשים נטען בפתיחה',
+      setUp: () => Settings.setValue<double>('key-commentary-pane-width', 450),
+      tearDown: () =>
+          Settings.setValue<double>('key-commentary-pane-width', 400),
+      build: () => _makeBloc(_tab()),
+      seed: () => PdfBookLoading(book: _book()),
+      act: (b) =>
+          b.add(DocumentReady(documentRef: _FakeDocumentRef(), totalPages: 5)),
+      verify: (b) => expect((b.state as PdfBookLoaded).rightPaneWidth, 450),
     );
   });
 
@@ -688,16 +713,6 @@ void main() {
     );
 
     blocTest<PdfBookBloc, PdfBookState>(
-      'TogglePinLeftPane מחליף pin',
-      build: () => _makeBloc(_tab()),
-      seed: () => _loaded(pinLeftPane: false),
-      act: (b) => b.add(const TogglePinLeftPane()),
-      expect: () => [
-        isA<PdfBookLoaded>().having((s) => s.pinLeftPane, 'pinLeftPane', true),
-      ],
-    );
-
-    blocTest<PdfBookBloc, PdfBookState>(
       'UpdateSidebarWidth מעדכן רוחב',
       build: () => _makeBloc(_tab()),
       seed: () => _loaded(),
@@ -1057,9 +1072,9 @@ void main() {
         );
         addTearDown(bloc.close);
         bloc.add(const LoadPdfDocument());
-        final error =
-            await bloc.stream.firstWhere((s) => s is PdfBookError)
-                as PdfBookError;
+        final error = await bloc.stream.firstWhere(
+          (s) => s is PdfBookError,
+        ) as PdfBookError;
         expect(error.autoRetry, isFalse);
         expect(pdfViewerStaysMountedFor(error), isTrue);
 
@@ -1268,6 +1283,32 @@ void main() {
       act: (b) => _addAndAwaitState(b, const RetryLoad()),
       expect: () => [isA<PdfBookLoading>()],
     );
+
+    test('הצלחה מאוחרת נשמרת בזמן בדיקת הנתיב של ניסיון חוזר', () async {
+      final file = _DelayedPdfFile();
+      final tab = _tab(path: existingPdfPath);
+      await IOOverrides.runZoned(
+        () async {
+          final bloc = _makeBloc(tab);
+          addTearDown(bloc.close);
+          bloc.seed(PdfBookError(book: tab.book, message: 'הפתיחה התעכבה'));
+
+          bloc.add(const RetryLoad());
+          await file.checked.future;
+          final loaded = bloc.stream.firstWhere((s) => s is PdfBookLoaded);
+          bloc.add(
+            DocumentReady(documentRef: _FakeDocumentRef(), totalPages: 5),
+          );
+          await loaded;
+
+          file.result.complete(true);
+          await Future<void>.delayed(Duration.zero);
+          expect(bloc.state, isA<PdfBookLoaded>());
+        },
+        createFile: (path) =>
+            path == existingPdfPath ? file : _RealFiles().createFile(path),
+      );
+    });
 
     blocTest<PdfBookBloc, PdfBookState>(
       'RetryLoad מתעלם כשה-state אינו PdfBookError',

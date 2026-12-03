@@ -1,7 +1,10 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:kosher_dart/kosher_dart.dart';
+import 'package:otzaria/settings/l10n/chrome_directionality.dart';
 import 'package:otzaria/theme/theme_exports.dart';
 import 'package:otzaria/tools/calendar/bloc/calendar_cubit.dart';
 import 'package:otzaria/tools/calendar/helpers/calendar_date_helpers.dart';
@@ -18,6 +21,7 @@ Color? getDayBackgroundColor(
   if (isSelected || isToday) return null;
   if (jc.getDayOfWeek() == 7 ||
       jc.isYomTov() ||
+      jc.isErevYomTov() ||
       jc.isTaanis() ||
       jc.isRoshChodesh()) {
     return AppSurfaces.calendarSpecialDay(Theme.of(context).colorScheme);
@@ -72,131 +76,201 @@ Widget buildDayCell(
           : baseBackground;
       final elevation = (isHovered || isToday) ? AppTokens.elevation2 : 0.0;
 
-      return GestureDetector(
+      // קורא מסך: כפתור עם התאריך המלא ומצב "נבחר", לא אזור ללא שם.
+      return Semantics(
+        button: true,
+        selected: isSelected,
+        label: formatEventDate(gregorianDate),
         onTap: onTap,
-        child: Opacity(
-          opacity: isFromOtherMonth ? 0.4 : 1.0,
-          child: Material(
-            elevation: elevation,
-            color: Colors.transparent,
-            shadowColor: cs.shadow.withValues(alpha: 0.12),
-            borderRadius: AppTokens.borderRadiusAll,
-            child: Container(
-              margin: const EdgeInsets.all(2),
-              decoration: BoxDecoration(
-                color: tintedBackground,
-                borderRadius: AppTokens.borderRadiusAll,
-                border: Border.all(
-                  color: isSelected
-                      ? cs.primary
-                      : isToday
-                      ? cs.primary
-                      : cs.outlineVariant,
-                  width: isToday ? 2 : 1,
+        child: GestureDetector(
+          onTap: onTap,
+          child: Opacity(
+            opacity: isFromOtherMonth ? 0.4 : 1.0,
+            child: Material(
+              elevation: elevation,
+              color: Colors.transparent,
+              shadowColor: cs.shadow.withValues(alpha: 0.12),
+              borderRadius: AppTokens.borderRadiusAll,
+              child: Container(
+                margin: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
+                  color: tintedBackground,
+                  borderRadius: AppTokens.borderRadiusAll,
+                  border: Border.all(
+                    color: isSelected
+                        ? cs.primary
+                        : isToday
+                        ? cs.primary
+                        : cs.outlineVariant,
+                    width: isToday ? 2 : 1,
+                  ),
                 ),
-              ),
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final compactCell = constraints.maxHeight < 84;
-                  final primaryFontSize =
-                      state.calendarType == CalendarType.combined
-                      ? (compactCell ? 11.0 : 12.0)
-                      : (compactCell ? 12.0 : 14.0);
-                  final secondaryFontSize = compactCell ? 9.0 : 10.0;
-                  final monthLabelFontSize = compactCell ? 7.0 : 8.0;
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final compactCell = constraints.maxHeight < 84;
+                    final primaryFontSize =
+                        state.calendarType == CalendarType.combined
+                        ? (compactCell ? 11.0 : 12.0)
+                        : (compactCell ? 12.0 : 14.0);
+                    final secondaryFontSize = compactCell ? 9.0 : 10.0;
+                    final monthLabelFontSize = compactCell ? 7.0 : 8.0;
+                    final hebrewIsPrimary =
+                        state.calendarType != CalendarType.gregorian;
+                    final showGregorian =
+                        state.calendarType != CalendarType.hebrew;
+                    final primaryStyle = TextStyle(
+                      color: isSelected ? cs.onPrimaryContainer : cs.onSurface,
+                      fontWeight: isSelected
+                          ? FontWeight.bold
+                          : FontWeight.normal,
+                      fontSize: primaryFontSize,
+                    );
 
-                  return Padding(
-                    padding: EdgeInsets.fromLTRB(
-                      4,
-                      compactCell ? 3 : 4,
-                      4,
-                      compactCell ? 3 : 4,
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            if (state.calendarType == CalendarType.combined)
-                              Text(
-                                '${gregorianDate.day}',
-                                style: TextStyle(
-                                  color: isSelected
-                                      ? cs.onPrimaryContainer.withValues(
-                                          alpha: 0.85,
-                                        )
-                                      : cs.onSurfaceVariant,
-                                  fontSize: secondaryFontSize,
-                                ),
-                              ),
-                            const Spacer(),
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.end,
-                              children: [
-                                Text(
-                                  (state.calendarType == CalendarType.hebrew ||
-                                          state.calendarType ==
-                                              CalendarType.combined)
-                                      ? formatHebrewDay(
-                                          jewishDate.getJewishDayOfMonth(),
-                                        )
-                                      : '${gregorianDate.day}',
-                                  style: TextStyle(
-                                    color: isSelected
-                                        ? cs.onPrimaryContainer
-                                        : cs.onSurface,
-                                    fontWeight: isSelected
-                                        ? FontWeight.bold
-                                        : FontWeight.normal,
-                                    fontSize: primaryFontSize,
-                                  ),
-                                ),
-                                if ((state.calendarType ==
-                                            CalendarType.hebrew ||
-                                        state.calendarType ==
-                                            CalendarType.combined) &&
-                                    jewishDate.isJewishLeapYear() &&
-                                    (jewishDate.getJewishMonth() == 12 ||
-                                        jewishDate.getJewishMonth() == 13) &&
-                                    jewishDate.getJewishDayOfMonth() == 1)
-                                  Text(
-                                    getHebrewMonthNameFor(jewishDate),
-                                    style: TextStyle(
-                                      fontSize: monthLabelFontSize,
-                                      color: isSelected
-                                          ? cs.onPrimaryContainer
-                                          : cs.onSurfaceVariant,
+                    // גובה התוכן המינימלי: שורת המספרים (עם הגדלת הטקסט) והרווח
+                    // שמתחתיה, ובתוספת הריפוד. בתא נמוך מזה (חלון נמוך מאוד,
+                    // הגדלת טקסט) התוכן נחתך בתחתית התא ולא גולש ממנו.
+                    final contentMinHeight =
+                        MediaQuery.textScalerOf(
+                              context,
+                            ).scale(primaryFontSize) *
+                            1.5 +
+                        (compactCell ? 2 : 6) +
+                        (compactCell ? 6 : 8);
+                    final cellHeight = math.max(
+                      constraints.maxHeight,
+                      contentMinHeight,
+                    );
+                    return ClipRect(
+                      child: OverflowBox(
+                        alignment: Alignment.topCenter,
+                        minHeight: cellHeight,
+                        maxHeight: cellHeight,
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            4,
+                            compactCell ? 3 : 4,
+                            4,
+                            compactCell ? 3 : 4,
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              // התאריך העברי תמיד בימין התא והלועזי בשמאלו, בלי
+                              // קשר לכיוון הטקסט; ההגדרה קובעת רק איזה מהם ראשי.
+                              // בתא צר (320) ובהגדלת טקסט שני המספרים לא נכנסים בשורה:
+                              // הם מוקטנים כיחידה, ובמקום פנוי נשארים בקצוות.
+                              Directionality(
+                                textDirection: TextDirection.ltr,
+                                child: LayoutBuilder(
+                                  builder: (context, rowConstraints) => FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: AlignmentDirectional.centerStart,
+                                    child: ConstrainedBox(
+                                      constraints: BoxConstraints(
+                                        minWidth: rowConstraints.maxWidth,
+                                      ),
+                                      child: Row(
+                                        mainAxisAlignment: showGregorian
+                                            ? (hebrewIsPrimary
+                                                  ? MainAxisAlignment
+                                                        .spaceBetween
+                                                  : MainAxisAlignment.start)
+                                            : MainAxisAlignment.end,
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          if (showGregorian)
+                                            Text(
+                                              '${gregorianDate.day}',
+                                              style: hebrewIsPrimary
+                                                  ? TextStyle(
+                                                      color: isSelected
+                                                          ? cs.onPrimaryContainer
+                                                                .withValues(
+                                                                  alpha: 0.85,
+                                                                )
+                                                          : cs.onSurfaceVariant,
+                                                      fontSize:
+                                                          secondaryFontSize,
+                                                    )
+                                                  : primaryStyle,
+                                            ),
+                                          if (hebrewIsPrimary)
+                                            ContentDirectionality(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Text(
+                                                    formatHebrewDay(
+                                                      jewishDate
+                                                          .getJewishDayOfMonth(),
+                                                    ),
+                                                    style: primaryStyle,
+                                                  ),
+                                                  if (jewishDate
+                                                          .isJewishLeapYear() &&
+                                                      (jewishDate
+                                                                  .getJewishMonth() ==
+                                                              12 ||
+                                                          jewishDate
+                                                                  .getJewishMonth() ==
+                                                              13) &&
+                                                      jewishDate
+                                                              .getJewishDayOfMonth() ==
+                                                          1)
+                                                    Text(
+                                                      getHebrewMonthNameFor(
+                                                        jewishDate,
+                                                      ),
+                                                      style: TextStyle(
+                                                        fontSize:
+                                                            monthLabelFontSize,
+                                                        color: isSelected
+                                                            ? cs.onPrimaryContainer
+                                                            : cs.onSurfaceVariant,
+                                                      ),
+                                                    ),
+                                                ],
+                                              ),
+                                            ),
+                                        ],
+                                      ),
                                     ),
                                   ),
-                              ],
-                            ),
-                          ],
-                        ),
-                        SizedBox(height: compactCell ? 2 : 6),
-                        Expanded(
-                          child: LayoutBuilder(
-                            builder: (context, extrasConstraints) => Align(
-                              alignment: AlignmentDirectional.topStart,
-                              child: DayExtras(
-                                jewishCalendar: jewishCalendar,
-                                date: gregorianDate,
-                                maxVisibleItems: DayExtras.linesThatFit(
-                                  context,
-                                  extrasConstraints.maxHeight,
-                                  compact: compactCell,
                                 ),
-                                compact: compactCell,
-                                additionalInfoLines: additionalInfoLines,
-                                isSelected: isSelected,
                               ),
-                            ),
+                              SizedBox(height: compactCell ? 2 : 6),
+                              Expanded(
+                                child: LayoutBuilder(
+                                  builder: (context, extrasConstraints) =>
+                                      Align(
+                                        alignment:
+                                            AlignmentDirectional.topStart,
+                                        child: DayExtras(
+                                          jewishCalendar: jewishCalendar,
+                                          date: gregorianDate,
+                                          maxVisibleItems:
+                                              DayExtras.linesThatFit(
+                                                context,
+                                                extrasConstraints.maxHeight,
+                                                compact: compactCell,
+                                              ),
+                                          compact: compactCell,
+                                          additionalInfoLines:
+                                              additionalInfoLines,
+                                          isSelected: isSelected,
+                                        ),
+                                      ),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                      ],
-                    ),
-                  );
-                },
+                      ),
+                    );
+                  },
+                ),
               ),
             ),
           ),
@@ -266,10 +340,11 @@ class DayExtras extends StatelessWidget {
     final brightness = Theme.of(context).brightness;
     final events = context.read<CalendarCubit>().eventsForDate(date);
     final strut = _lineStrut(context, compact);
+    final jewishEvents = _calcJewishEvents(jewishCalendar);
 
     // inDialog: שורה מלאה בחלונית "כל הפריטים", בלי קיצור ובלי צבעי בחירה.
     final items = <Widget Function(bool inDialog)>[
-      for (final e in _calcJewishEvents(jewishCalendar))
+      for (final e in jewishEvents)
         (inDialog) => Text(
           e,
           maxLines: inDialog ? null : 1,
@@ -313,53 +388,116 @@ class DayExtras extends StatelessWidget {
           ),
         ),
       for (final info in additionalInfoLines)
-        (inDialog) => Text(
-          info,
-          maxLines: inDialog ? null : 1,
-          overflow: inDialog ? null : TextOverflow.ellipsis,
-          strutStyle: inDialog ? null : strut,
-          style: TextStyle(
+        (inDialog) {
+          final style = TextStyle(
             fontSize: inDialog ? 14 : (compact ? 9 : 10),
             color: isSelected && !inDialog ? cs.onPrimaryContainer : cs.primary,
             fontWeight: FontWeight.w600,
-          ),
-        ),
+            fontFeatures: const [FontFeature.tabularFigures()],
+          );
+          final lastSpace = info.lastIndexOf(' ');
+          if (inDialog || lastSpace == -1) {
+            return Text(
+              info,
+              maxLines: inDialog ? null : 1,
+              overflow: inDialog ? null : TextOverflow.ellipsis,
+              strutStyle: inDialog ? null : strut,
+              style: style,
+            );
+          }
+          // "זריחה 06:08": השם בתחילת השורה והשעה בסופה, בספרות ברוחב קבוע
+          // — כך השעות של כל השורות בתא עומדות זו מתחת לזו.
+          // בתא צר מאוד (שעון 12 שעות, הגדלת טקסט) השעה נחתכת במקום לגלוש.
+          return LayoutBuilder(
+            builder: (context, constraints) => Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    info.substring(0, lastSpace),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    strutStyle: strut,
+                    style: style,
+                  ),
+                ),
+                const SizedBox(width: AppTokens.spaceXS),
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: (constraints.maxWidth - AppTokens.spaceXS).clamp(
+                      0.0,
+                      double.infinity,
+                    ),
+                  ),
+                  child: Text(
+                    info.substring(lastSpace + 1),
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.clip,
+                    strutStyle: strut,
+                    style: style,
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
     ];
 
-    final hiddenCount = items.length - maxVisibleItems;
-    final lines = [for (final item in items.take(maxVisibleItems)) item(false)];
-    if (hiddenCount > 0) {
-      final lastItem = lines.last;
-      final minRowWidth = MediaQuery.textScalerOf(context).scale(44);
-      lines.last = LayoutBuilder(
-        builder: (context, constraints) {
-          final replacesLastItem = constraints.maxWidth < minRowWidth;
-          final moreLabel = _MoreItemsLabel(
-            hiddenCount: hiddenCount + (replacesLastItem ? 1 : 0),
-            compact: compact,
-            isSelected: isSelected,
-            strut: strut,
-            onTap: () => _showAllItems(context, items),
+    final showMore = items.length > maxVisibleItems;
+    Widget buildLines(bool moreTakesRow) {
+      final itemRows = maxVisibleItems - (moreTakesRow ? 1 : 0);
+      // משאירים שורה לאירוע משתמש מתוך השורות הפנויות לפריטים.
+      final shownJewish = (itemRows - (events.isEmpty ? 0 : 1)).clamp(
+        0,
+        jewishEvents.length,
+      );
+      final lines = [
+        for (final item in items.take(shownJewish)) item(false),
+        for (final item
+            in items
+                .skip(jewishEvents.length)
+                .take(
+                  itemRows - shownJewish,
+                ))
+          item(false),
+      ];
+      if (showMore) {
+        final moreLabel = _MoreItemsLabel(
+          hiddenCount: items.length - lines.length,
+          compact: compact,
+          isSelected: isSelected,
+          strut: strut,
+          onTap: () => _showAllItems(context, items),
+        );
+        if (moreTakesRow) {
+          lines.add(
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: AlignmentDirectional.centerStart,
+              child: moreLabel,
+            ),
           );
-          return replacesLastItem
-              ? FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: AlignmentDirectional.centerStart,
-                  child: moreLabel,
-                )
-              : Row(
-                  children: [
-                    Expanded(child: lastItem),
-                    moreLabel,
-                  ],
-                );
-        },
+        } else {
+          lines.last = Row(
+            children: [
+              Expanded(child: lines.last),
+              moreLabel,
+            ],
+          );
+        }
+      }
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: lines,
       );
     }
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: lines,
+
+    if (!showMore) return buildLines(false);
+    final minRowWidth = MediaQuery.textScalerOf(context).scale(44);
+    return LayoutBuilder(
+      builder: (context, constraints) =>
+          buildLines(constraints.maxWidth < minRowWidth),
     );
   }
 
@@ -376,7 +514,7 @@ class DayExtras extends StatelessWidget {
         size: AppDialogSize.small,
         scrollable: true,
         actions: [
-          ActionButton.recommended(
+          ActionButton.neutral(
             text: 'סגור',
             autofocus: true,
             onPressed: () => Navigator.of(dialogContext).pop(),
@@ -486,20 +624,35 @@ class HoverableDayCell extends StatefulWidget {
 }
 
 class _HoverableDayCellState extends State<HoverableDayCell> {
-  bool _showButton = false;
+  final _addButtonFocus = FocusNode();
   bool _isHovered = false;
   Widget? _addButton;
   ColorScheme? _addButtonScheme;
+
+  @override
+  void initState() {
+    super.initState();
+    _addButtonFocus.addListener(_handleAddButtonFocus);
+  }
+
+  void _handleAddButtonFocus() => setState(() {});
+
+  @override
+  void dispose() {
+    _addButtonFocus.dispose();
+    super.dispose();
+  }
 
   // אותו מופע בין בנייה לבנייה: בבחירת יום ובריחוף כל התאים נבנים מחדש,
   // ועדכון 42 הכפתורים הנסתרים היה רוב הזמן.
   Widget _buildAddButton(ColorScheme cs) {
     if (_addButton != null && _addButtonScheme == cs) return _addButton!;
     _addButtonScheme = cs;
-    return _addButton = Tooltip(
-      message: 'צור אירוע',
-      verticalOffset: -40.0,
+    return _addButton = TooltipTheme(
+      data: TooltipTheme.of(context).copyWith(verticalOffset: -40.0),
       child: IconButton.filled(
+        tooltip: 'צור אירוע',
+        focusNode: _addButtonFocus,
         icon: const Icon(FluentIcons.add_24_regular, size: AppTokens.iconSM),
         onPressed: () => widget.onAdd(),
         style: IconButton.styleFrom(
@@ -517,32 +670,24 @@ class _HoverableDayCellState extends State<HoverableDayCell> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final showButton = _isHovered || _addButtonFocus.hasFocus;
     return MouseRegion(
-      onEnter: (_) => setState(() {
-        _showButton = true;
-        _isHovered = true;
-      }),
-      onExit: (_) => setState(() {
-        _showButton = false;
-        _isHovered = false;
-      }),
+      onEnter: (_) => setState(() => _isHovered = true),
+      onExit: (_) => setState(() => _isHovered = false),
       child: Stack(
         alignment: Alignment.topCenter,
         children: [
           Listener(
-            onPointerDown: (_) => setState(() {
-              _showButton = true;
-              _isHovered = true;
-            }),
+            onPointerDown: (_) => setState(() => _isHovered = true),
             child: widget.builder(_isHovered),
           ),
           AnimatedOpacity(
-            opacity: _showButton ? 1.0 : 0.0,
+            opacity: showButton ? 1.0 : 0.0,
             duration: AppMotion.duration(context, AppTokens.animPanelOpacity),
             child: Padding(
               padding: const EdgeInsets.only(top: 12),
               child: IgnorePointer(
-                ignoring: !_showButton,
+                ignoring: !showButton,
                 child: _buildAddButton(cs),
               ),
             ),

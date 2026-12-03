@@ -1,14 +1,21 @@
 import 'dart:math' as math;
+
 import 'package:otzaria/work_status/work_status_cubit.dart';
+import 'package:otzaria/navigation/view/tab_background_painter.dart';
 import 'package:otzaria/navigation/view/tab_visuals.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/theme/theme_exports.dart';
+import 'package:otzaria/plugins/bloc/plugin_system_bloc.dart';
+import 'package:otzaria/plugins/bloc/plugin_system_state.dart';
 import 'package:otzaria/plugins/repository/plugin_registry_repository.dart';
+import 'package:otzaria/plugins/services/plugin_tab_info.dart';
+import 'package:otzaria/tabs/models/tool_tab.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:otzaria/core/windowing/app_window_caption.dart';
@@ -26,6 +33,9 @@ import 'package:otzaria/tabs/models/combined_tab.dart';
 import 'package:otzaria/tabs/models/commentators_tab.dart';
 import 'package:otzaria/tabs/models/pdf_tab.dart';
 import 'package:otzaria/tabs/models/searching_tab.dart';
+import 'package:otzaria/search/bloc/search_bloc.dart';
+import 'package:otzaria/search/bloc/search_state.dart';
+import 'package:otzaria/widgets/feedback/loading_indicator.dart';
 import 'package:otzaria/history/bloc/history_bloc.dart';
 import 'package:otzaria/history/bloc/history_event.dart';
 import 'package:otzaria/history/bloc/history_state.dart';
@@ -52,10 +62,17 @@ import 'package:otzaria/text_book/bloc/text_book_event.dart';
 import 'package:otzaria/text_book/bloc/text_book_state.dart';
 import 'package:otzaria/workspaces/bloc/workspace_bloc.dart';
 import 'package:otzaria/workspaces/bloc/workspace_state.dart';
+import 'package:otzaria/workspaces/workspace.dart';
 import 'package:window_manager/window_manager.dart' show WindowCaptionButton;
+
 import '../helpers/memory_settings_cache.dart';
 import '../test_helpers/fake_view_window.dart';
 import '../test_helpers/second_test_view.dart';
+
+/// SearchBloc שהטסט פולט לו state ישירות (emit מוגן).
+class _ControlledSearchBloc extends SearchBloc {
+  void emitState(SearchState state) => emit(state);
+}
 
 class _NewTabRegistryRepo extends Fake implements PluginRegistryRepository {
   @override
@@ -165,13 +182,159 @@ void main() {
         expect(find.text('סגור הכל'), findsOneWidget);
         expect(tabsBloc.addedEvents.whereType<RemoveTab>(), isEmpty);
       },
-      variant: TargetPlatformVariant.only(TargetPlatform.windows),
+      variant: const TargetPlatformVariant({
+        TargetPlatform.windows,
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
     );
   }
 
   setUp(() async {
     await Settings.init(cacheProvider: MemorySettingsCache());
   });
+
+  group('active workspace name in title-bar tooltip (issue #5501)', () {
+    final study = Workspace(id: 'a', name: 'עיון', tabs: const []);
+    final lesson = Workspace(id: 'b', name: 'שיעור', tabs: const []);
+
+    Future<void> pump(
+      WidgetTester tester, {
+      WorkspaceBloc? workspaceBloc,
+    }) async {
+      final tab = _makeTextTab('ספר א');
+      final tabsBloc = _TestTabsBloc(
+        TabsState(tabs: [tab], currentTabIndex: 0),
+      );
+      final navigationBloc = _TestNavigationBloc(
+        const NavigationState(currentScreen: Screen.reading),
+      );
+      final settingsBloc = _TestSettingsBloc(SettingsState.initial());
+      addTearDown(() async {
+        tab.dispose();
+        await tabsBloc.close();
+        await navigationBloc.close();
+        await settingsBloc.close();
+      });
+      await _setSurfaceSize(tester, const Size(1200, 800));
+      await _pumpTitleBar(
+        tester,
+        tabsBloc: tabsBloc,
+        navigationBloc: navigationBloc,
+        settingsBloc: settingsBloc,
+        workspaceBloc: workspaceBloc,
+      );
+    }
+
+    testWidgets('the tooltip names the active workspace and follows a switch', (
+      tester,
+    ) async {
+      final workspaceBloc = _TestWorkspaceBloc(
+        WorkspaceState(workspaces: [study, lesson], activeWorkspaceId: 'a'),
+      );
+      addTearDown(workspaceBloc.close);
+      await pump(tester, workspaceBloc: workspaceBloc);
+
+      expect(
+        find.byTooltip(RegExp('החלף שולחן עבודה.*נוכחי: עיון')),
+        findsOneWidget,
+      );
+
+      workspaceBloc.push(
+        WorkspaceState(workspaces: [study, lesson], activeWorkspaceId: 'b'),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byTooltip(RegExp('נוכחי: שיעור')), findsOneWidget);
+      expect(find.byTooltip(RegExp('נוכחי: עיון')), findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+    testWidgets(
+      'without an active workspace or a WorkspaceBloc the tooltip is unchanged',
+      (
+        tester,
+      ) async {
+        final workspaceBloc = _TestWorkspaceBloc(
+          WorkspaceState(workspaces: [study]),
+        );
+        addTearDown(workspaceBloc.close);
+        await pump(tester, workspaceBloc: workspaceBloc);
+        expect(
+          find.byTooltip(RegExp('^החלף שולחן עבודה \\(.*\\)\$')),
+          findsOneWidget,
+        );
+
+        await pump(tester);
+        expect(tester.takeException(), isNull);
+        expect(
+          find.byTooltip(RegExp('^החלף שולחן עבודה \\(.*\\)\$')),
+          findsOneWidget,
+        );
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.windows),
+    );
+  });
+
+  testWidgets(
+    'שחרור במקום פותח תפריט של כרטיסייה לא פעילה; תזוזה מסדרת כרטיסיות',
+    (tester) async {
+      final tabs = [
+        _makeTextTab('ספר א'),
+        _makeTextTab('ספר ב'),
+        _makeTextTab('ספר ג'),
+      ];
+      final tabsBloc = _SelectingTabsBloc(
+        TabsState(tabs: tabs, currentTabIndex: 0),
+      );
+      final navigationBloc = _TestNavigationBloc(
+        const NavigationState(currentScreen: Screen.reading),
+      );
+      final settingsBloc = _TestSettingsBloc(SettingsState.initial());
+      final workspaceBloc = _TestWorkspaceBloc();
+      addTearDown(() async {
+        for (final tab in tabs) {
+          tab.dispose();
+        }
+        await tabsBloc.close();
+        await navigationBloc.close();
+        await settingsBloc.close();
+        await workspaceBloc.close();
+      });
+      await _setSurfaceSize(tester, const Size(1200, 800));
+      await _pumpTitleBar(
+        tester,
+        tabsBloc: tabsBloc,
+        navigationBloc: navigationBloc,
+        settingsBloc: settingsBloc,
+        workspaceBloc: workspaceBloc,
+      );
+
+      final secondTab = find.text('ספר ב');
+      final first = await tester.startGesture(tester.getCenter(secondTab));
+      await tester.pump(kLongPressTimeout + const Duration(milliseconds: 100));
+      expect(secondTab, findsOneWidget);
+      await first.up();
+      await tester.pumpAndSettle();
+      expect(find.text('סגור הכל'), findsOneWidget);
+      expect(tabsBloc.state.currentTabIndex, 1);
+      expect(tabsBloc.addedEvents.whereType<MoveTab>(), isEmpty);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      final target = tester.getCenter(find.text('ספר ג'));
+      final second = await tester.startGesture(
+        tester.getCenter(find.text('ספר א')),
+      );
+      await tester.pump(kLongPressTimeout);
+      await second.moveTo(target);
+      await tester.pump();
+      await second.up();
+      await tester.pumpAndSettle();
+
+      expect(find.text('סגור הכל'), findsNothing);
+      expect(tabsBloc.addedEvents.whereType<MoveTab>(), hasLength(1));
+    },
+    variant: TargetPlatformVariant.mobile(),
+  );
 
   testWidgets(
     'adding a tab without plugins keeps correct width on its first frame',
@@ -357,47 +520,69 @@ void main() {
     expect(find.textContaining('פרק ב'), findsNothing);
   });
 
-  testWidgets('בכרטיסיות רבות וצרות המיקום של התאומות נשאר גלוי (issue #5146)', (
-    tester,
-  ) async {
-    final tabs = [
-      for (var i = 1; i <= 8; i++)
-        _makeTextTab('שולחן ערוך אורח חיים', currentTitle: 'סימן $i'),
-    ];
-    final tabsBloc = _TestTabsBloc(TabsState(tabs: tabs, currentTabIndex: 0));
-    final navigationBloc = _TestNavigationBloc(
-      const NavigationState(currentScreen: Screen.reading),
+  test('תאומות בכותרת דורשות כרטיסיות ספר נפרדות באותו שם', () {
+    final first = _makeTextTab('ספר א');
+    final second = _makeTextTab('ספר א')..isPinned = true;
+    final search = SearchingTab('ספר א', 'שאילתה');
+    final tool = ToolTab(toolId: 'builtin.test', title: 'ספר א');
+    addTearDown(first.dispose);
+    addTearDown(second.dispose);
+    addTearDown(search.dispose);
+    addTearDown(tool.dispose);
+
+    expect(tabsWithTwinTitle([first, first, search, tool]), isEmpty);
+    expect(
+      tabsWithTwinTitle([first, search, second, first, tool]),
+      unorderedEquals([first, second]),
     );
-    final settingsBloc = _TestSettingsBloc(SettingsState.initial());
-
-    addTearDown(() async {
-      for (final tab in tabs) {
-        tab.dispose();
-      }
-      await tabsBloc.close();
-      await navigationBloc.close();
-      await settingsBloc.close();
-    });
-
-    await _setSurfaceSize(tester, const Size(1200, 800));
-    await _pumpTitleBar(
-      tester,
-      tabsBloc: tabsBloc,
-      navigationBloc: navigationBloc,
-      settingsBloc: settingsBloc,
-    );
-
-    // הכותרת המלאה אינה נכנסת, ולכן המיקום מרונדר בנפרד משם הספר הנחתך.
-    for (var i = 1; i <= 8; i++) {
-      final locationAlone =
-          find.text(', סימן $i').evaluate().length +
-          find.text('סימן $i').evaluate().length;
-      expect(locationAlone, 1, reason: 'המיקום של כרטיסיה $i נחתך');
-    }
-    expect(tester.takeException(), isNull);
+    second.title = 'ספר ב';
+    expect(tabsWithTwinTitle([second, first, search, tool]), isEmpty);
   });
 
-  testWidgets('כרטיסיה שכותרתה נכנסת במלואה אינה מקבלת tooltip', (
+  testWidgets(
+    'בכרטיסיות רבות וצרות המיקום של התאומות נשאר גלוי (issue #5146)',
+    (
+      tester,
+    ) async {
+      final tabs = [
+        for (var i = 1; i <= 8; i++)
+          _makeTextTab('שולחן ערוך אורח חיים', currentTitle: 'סימן $i'),
+      ];
+      final tabsBloc = _TestTabsBloc(TabsState(tabs: tabs, currentTabIndex: 0));
+      final navigationBloc = _TestNavigationBloc(
+        const NavigationState(currentScreen: Screen.reading),
+      );
+      final settingsBloc = _TestSettingsBloc(SettingsState.initial());
+
+      addTearDown(() async {
+        for (final tab in tabs) {
+          tab.dispose();
+        }
+        await tabsBloc.close();
+        await navigationBloc.close();
+        await settingsBloc.close();
+      });
+
+      await _setSurfaceSize(tester, const Size(1200, 800));
+      await _pumpTitleBar(
+        tester,
+        tabsBloc: tabsBloc,
+        navigationBloc: navigationBloc,
+        settingsBloc: settingsBloc,
+      );
+
+      // הכותרת המלאה אינה נכנסת, ולכן המיקום מרונדר בנפרד משם הספר הנחתך.
+      for (var i = 1; i <= 8; i++) {
+        final locationAlone =
+            find.text(', סימן $i').evaluate().length +
+            find.text('סימן $i').evaluate().length;
+        expect(locationAlone, 1, reason: 'המיקום של כרטיסיה $i נחתך');
+      }
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('ריחוף מציג שם מלא גם לכותרת קצרה בלי להחליף כרטיסיה', (
     tester,
   ) async {
     final tab = _makeTextTab('ספר א');
@@ -424,8 +609,149 @@ void main() {
       settingsBloc: settingsBloc,
     );
 
-    expect(find.byTooltip('ספר א'), findsNothing);
+    expect(find.byTooltip('ספר א'), findsOneWidget);
+    expect(find.text('ספר א'), findsOneWidget);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    try {
+      await mouse.moveTo(tester.getCenter(find.byTooltip('ספר א')));
+      await tester.pumpAndSettle();
+      expect(find.text('ספר א'), findsNWidgets(2));
+      expect(tabsBloc.state.currentTabIndex, 0);
+      expect(tabsBloc.addedEvents.whereType<SetCurrentTab>(), isEmpty);
+      await mouse.moveTo(const Offset(5, 700));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('ספר א'), findsOneWidget);
+    } finally {
+      await mouse.removePointer();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+    }
   });
+
+  testWidgets('כרטיסיית תוסף מציגה את הכותרת והטולטיפ שהתוסף קבע', (
+    tester,
+  ) async {
+    final tab = ToolTab(
+      toolId: 'com.example.plugin',
+      title: 'שני טורים',
+      allowMultipleInstances: true,
+    );
+    final tabsBloc = _TestTabsBloc(TabsState(tabs: [tab], currentTabIndex: 0));
+    final navigationBloc = _TestNavigationBloc(
+      const NavigationState(currentScreen: Screen.reading),
+    );
+    final settingsBloc = _TestSettingsBloc(SettingsState.initial());
+    final pluginSystemBloc = _TestPluginSystemBloc();
+
+    addTearDown(() async {
+      tab.dispose();
+      await tabsBloc.close();
+      await navigationBloc.close();
+      await settingsBloc.close();
+      await pluginSystemBloc.close();
+    });
+
+    await _setSurfaceSize(tester, const Size(1200, 800));
+    await _pumpTitleBar(
+      tester,
+      tabsBloc: tabsBloc,
+      navigationBloc: navigationBloc,
+      settingsBloc: settingsBloc,
+      pluginSystemBloc: pluginSystemBloc,
+    );
+    expect(find.text('שני טורים'), findsOneWidget);
+
+    tab.applyPluginTabInfo(
+      PluginTabInfoUpdate.parse({
+        'title': 'בראשית א',
+        'tooltip': 'בראשית, פרק א',
+      }),
+    );
+    tabsBloc.emitState(
+      TabsState(tabs: [tab], currentTabIndex: 0, updateCounter: 1),
+    );
+    await tester.idle();
+    await tester.pump();
+
+    expect(find.text('בראשית א'), findsOneWidget);
+    expect(find.text('שני טורים'), findsNothing);
+    expect(find.byTooltip('בראשית, פרק א'), findsOneWidget);
+  });
+
+  for (final narrow in [false, true]) {
+    for (final combined in [false, true]) {
+      testWidgets('טולטיפ תוסף מתעדכן${narrow ? ' בכרטיסיה צרה' : ''}'
+          '${combined ? ' בחלונית משולבת' : ''}', (tester) async {
+        final plugin = ToolTab(
+          toolId: 'com.example.plugin',
+          title: 'שני טורים',
+          allowMultipleInstances: true,
+        );
+        final OpenedTab tab = combined
+            ? CombinedTab(rightTab: _makeTextTab('ספר'), leftTab: plugin)
+            : plugin;
+        final tabs = <OpenedTab>[
+          _makeTextTab('פעילה'),
+          tab,
+          if (narrow)
+            for (var i = 0; i < 98; i++) _makeTextTab('ספר $i'),
+        ];
+        final tabsBloc = _TestTabsBloc(
+          TabsState(tabs: tabs, currentTabIndex: 0),
+        );
+        final navigationBloc = _TestNavigationBloc(
+          const NavigationState(currentScreen: Screen.reading),
+        );
+        final settingsBloc = _TestSettingsBloc(SettingsState.initial());
+        final pluginSystemBloc = _TestPluginSystemBloc();
+        addTearDown(() async {
+          for (final tab in tabs) {
+            tab.dispose();
+          }
+          await tabsBloc.close();
+          await navigationBloc.close();
+          await settingsBloc.close();
+          await pluginSystemBloc.close();
+        });
+        await _setSurfaceSize(tester, const Size(1200, 800));
+        await _pumpTitleBar(
+          tester,
+          tabsBloc: tabsBloc,
+          navigationBloc: navigationBloc,
+          settingsBloc: settingsBloc,
+          pluginSystemBloc: pluginSystemBloc,
+        );
+        if (narrow) {
+          expect(find.byTooltip(tab.title), findsOneWidget);
+          expect(find.text(plugin.title), findsNothing);
+        }
+        plugin.applyPluginTabInfo(
+          PluginTabInfoUpdate.parse({
+            'title': 'בראשית א',
+            'tooltip': 'בראשית, פרק א',
+          }),
+        );
+        tabsBloc.emitState(
+          TabsState(tabs: tabs, currentTabIndex: 0, updateCounter: 1),
+        );
+        await tester.idle();
+        await tester.pump();
+        expect(
+          find.byTooltip(combined ? 'ספר\nבראשית, פרק א' : 'בראשית, פרק א'),
+          findsOneWidget,
+        );
+        expect(find.byTooltip(tab.title), findsNothing);
+        expect(find.text('שני טורים'), findsNothing);
+        if (narrow) {
+          expect(find.text('בראשית א'), findsNothing);
+        } else {
+          expect(find.text('בראשית א'), findsOneWidget);
+        }
+      });
+    }
+  }
 
   group('מיקום הכרטיסיות', () {
     /// שורת כותרת עם כרטיסיה אחת, במיקום הכרטיסיות הנתון.
@@ -655,6 +981,67 @@ void main() {
       );
     }
 
+    testWidgets(
+      'כרטיסיית חיפוש ברקע מציגה ספינר בזמן החיפוש (issue #5766)',
+      (tester) async {
+        final bloc = _ControlledSearchBloc();
+        await pumpTabs(tester, [
+          _makeTextTab('ספר פתוח'),
+          SearchingTab('חיפוש: קקק', 'קקק', searchBloc: bloc),
+        ]);
+        // מצב ה-BLoC מגיע ב-microtask, ובסרגל הוא מצויר רק בפריים שאחריו.
+        Future<void> pumpBlocUpdate() async {
+          await tester.pump();
+          await tester.pump();
+        }
+
+        Finder spinnerInStrip() => find.descendant(
+          of: find.byType(ReadingTabStrip),
+          matching: find.byType(LoadingIndicator),
+        );
+        expect(searchIconInStrip(), findsOneWidget);
+        expect(spinnerInStrip(), findsNothing);
+
+        bloc.emitState(bloc.state.copyWith(isLoading: true, isCounting: true));
+        await pumpBlocUpdate();
+        expect(spinnerInStrip(), findsOneWidget);
+        expect(searchIconInStrip(), findsNothing);
+        expect(tester.getSize(spinnerInStrip()), const Size(14, 14));
+        expect(find.text('קקק'), findsOneWidget, reason: 'הכותרת לא משתנה');
+
+        bloc.emitState(
+          bloc.state.copyWith(isLoading: false, isCounting: false),
+        );
+        await pumpBlocUpdate();
+        expect(spinnerInStrip(), findsNothing);
+        expect(searchIconInStrip(), findsOneWidget);
+      },
+    );
+
+    testWidgets('ספינר החיפוש בכרטיסיה צרה מוצג כמו האייקון (issue #5766)', (
+      tester,
+    ) async {
+      final tabs = crowdedTabs(10);
+      final bloc = _ControlledSearchBloc();
+      tabs[tabs.length - 1] = SearchingTab(
+        'חיפוש: קקק',
+        'קקק',
+        searchBloc: bloc,
+      );
+      bloc.emitState(bloc.state.copyWith(isLoading: true));
+      await pumpTabs(tester, tabs);
+
+      expect(
+        find.descendant(
+          of: find.byType(ReadingTabStrip),
+          matching: find.byType(LoadingIndicator),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('קקק'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('בכרטיסיה שאין בה מקום לאייקון אין אייקון ואין גלישה', (
       tester,
     ) async {
@@ -682,9 +1069,7 @@ void main() {
       await pumpTabs(tester, [_makeTextTab('ספר א'), _makeTextTab('ספר ב')]);
 
       final painted = find.byWidgetPredicate(
-        (w) =>
-            w is CustomPaint &&
-            w.painter.runtimeType.toString() == '_TabBackgroundPainter',
+        (w) => w is CustomPaint && w.painter is TabBackgroundPainter,
       );
       final size = tester.getSize(painted);
       expect(
@@ -859,7 +1244,41 @@ void main() {
       return cubit;
     }
 
-    for (final size in const [Size(360, 640), Size(844, 390)]) {
+    // טלפון לאורך: שורת כרום אחת, והפעולות של שורת הכותרת ב"עוד".
+    testWidgets('360×640: שורה אחת — הכרטיסיות ו"עוד", ובו כל הפעולות', (
+      tester,
+    ) async {
+      final cubit = await pumpPhone(tester, const Size(360, 640));
+      expect(
+        tester.getSize(find.byType(CustomTitleBar)).height,
+        AppDensity.of(
+          tester.element(find.byType(CustomTitleBar)),
+        ).captionHeight,
+        reason: 'שורה אחת ולא שתיים',
+      );
+      expect(find.text('ספר א'), findsOneWidget);
+      for (final moved in ['הגדרות תצוגת הספרים', 'מסך מלא']) {
+        expect(find.byTooltip(moved), findsNothing, reason: moved);
+      }
+      expect(find.byTooltip(RegExp('הצג היסטוריה')), findsNothing);
+
+      await tester.tap(find.byTooltip('עוד פעולות'));
+      await tester.pumpAndSettle();
+      for (final item in [
+        'היסטוריה',
+        'סימניות',
+        'החלף שולחן עבודה',
+        'הגדרות תצוגת הספרים',
+        'מסך מלא',
+      ]) {
+        expect(find.text(item), findsOneWidget, reason: item);
+      }
+      await tester.tap(find.text('מסך מלא'));
+      await tester.pumpAndSettle();
+      expect(cubit.state, isTrue);
+    });
+
+    for (final size in const [Size(844, 390)]) {
       testWidgets('${size.width.toInt()}×${size.height.toInt()}: הכפתור משמאל '
           'להגדרות, ונכנס למסך מלא', (tester) async {
         final cubit = await pumpPhone(tester, size);
@@ -1891,7 +2310,7 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.byType(LongPressDraggable<OpenedTab>),
+          find.bySubtype<LongPressDraggable<OpenedTab>>(),
           findsNothing,
         );
       },
@@ -1926,7 +2345,7 @@ void main() {
         );
 
         expect(
-          find.byType(LongPressDraggable<OpenedTab>),
+          find.bySubtype<LongPressDraggable<OpenedTab>>(),
           findsOneWidget,
         );
       },
@@ -2381,9 +2800,7 @@ void main() {
               matching: find.byType(CustomPaint),
             ),
           )
-          .where(
-            (w) => w.painter.runtimeType.toString() == '_TabBackgroundPainter',
-          )
+          .where((w) => w.painter is TabBackgroundPainter)
           .length;
       expect(paintedTabs, 3);
     });
@@ -2428,9 +2845,7 @@ void main() {
       // הצייר של הכרטיסיה הפעילה — היחיד מסוגו כשאין בחירה מרובה וריחוף.
       final painted = tester
           .widgetList<CustomPaint>(find.byType(CustomPaint))
-          .where(
-            (w) => w.painter.runtimeType.toString() == '_TabBackgroundPainter',
-          )
+          .where((w) => w.painter is TabBackgroundPainter)
           .toList();
       expect(painted, hasLength(1), reason: 'רק הכרטיסיה הפעילה נצבעת');
 
@@ -2700,10 +3115,10 @@ void main() {
           .tooltip!;
 
       final shortcut = ShortcutHelper.formatShortcutForDisplay('ctrl+w');
-      expect(closeTooltipOf('ספר א'), 'סגור כרטיסיה ($shortcut)');
+      expect(closeTooltipOf('ספר א'), 'סגור כרטיסייה ($shortcut)');
       expect(
         closeTooltipOf('ספר ב'),
-        'סגור כרטיסיה',
+        'סגור כרטיסייה',
         reason: 'הקיצור סוגר רק את הטאב הפעיל',
       );
     });
@@ -3295,6 +3710,99 @@ void main() {
     expect((searchX - bookmarkX).abs(), lessThan((tabX - bookmarkX).abs()));
   });
 
+  for (final (screen, title) in [
+    (Screen.settings, 'הגדרות'),
+    (Screen.reading, 'עיון'),
+  ]) {
+    testWidgets('בהגדלת טקסט ×2 הכותרת "$title" נכנסת בגובה השורה', (
+      tester,
+    ) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final tabsBloc = _TestTabsBloc(TabsState(tabs: [], currentTabIndex: 0));
+      final navigationBloc = _TestNavigationBloc(
+        NavigationState(currentScreen: screen),
+      );
+      final settingsBloc = _TestSettingsBloc(SettingsState.initial());
+      addTearDown(() async {
+        await tabsBloc.close();
+        await navigationBloc.close();
+        await settingsBloc.close();
+      });
+
+      await _setSurfaceSize(tester, const Size(1200, 800));
+      await _pumpTitleBar(
+        tester,
+        tabsBloc: tabsBloc,
+        navigationBloc: navigationBloc,
+        settingsBloc: settingsBloc,
+      );
+
+      // גודל ה-RenderParagraph מוגבל לגובה השורה גם כשהטקסט חורג ממנו.
+      final paragraph = tester.renderObject<RenderParagraph>(find.text(title));
+      expect(
+        paragraph.textSize.height,
+        lessThanOrEqualTo(paragraph.size.height),
+      );
+      final bar = tester.getRect(find.byType(CustomTitleBar));
+      final text = tester.getRect(find.text(title));
+      expect(text.top, greaterThanOrEqualTo(bar.top));
+      expect(
+        text.bottom,
+        lessThanOrEqualTo(bar.top + LayoutConstraints.windowCaptionHeight),
+      );
+    });
+  }
+
+  for (final compact in [false, true]) {
+    testWidgets('גובה השורה והכרטיסיה לפי הצפיפות (#4787): '
+        '${compact ? 'מצומצם' : 'רגיל'}', (tester) async {
+      final tab = _makeTextTab('ספר א');
+      final tabsBloc = _TestTabsBloc(
+        TabsState(tabs: [tab], currentTabIndex: 0),
+      );
+      final navigationBloc = _TestNavigationBloc(
+        const NavigationState(currentScreen: Screen.reading),
+      );
+      final settingsBloc = _TestSettingsBloc(SettingsState.initial());
+      addTearDown(() async {
+        tab.dispose();
+        await tabsBloc.close();
+        await navigationBloc.close();
+        await settingsBloc.close();
+      });
+
+      await _setSurfaceSize(tester, const Size(1200, 800));
+      await _pumpTitleBar(
+        tester,
+        tabsBloc: tabsBloc,
+        navigationBloc: navigationBloc,
+        settingsBloc: settingsBloc,
+        theme: AppThemeData.light(
+          AppThemeData.createColorScheme(
+            AppSeedColors.defaultLight,
+            Brightness.light,
+          ),
+          compactMenuMode: compact,
+        ),
+      );
+
+      final density = compact ? AppDensity.compact : AppDensity.regular;
+      expect(
+        tester.getSize(find.byType(CustomTitleBar)).height,
+        density.captionHeight,
+      );
+      expect(density.captionHeight, compact ? 32 : 40);
+      final tabBody = find.ancestor(
+        of: find.byType(Tab),
+        matching: find.byWidgetPredicate(
+          (w) => w is SizedBox && w.height == density.tabBodyHeight,
+        ),
+      );
+      expect(tabBody, findsOneWidget);
+    });
+  }
+
   testWidgets('כפתורי החלון המותאמים מוצגים גם במק', (tester) async {
     final tab = _makeTextTab('ספר א');
     final tabsBloc = _TestTabsBloc(
@@ -3539,6 +4047,7 @@ Future<void> _pumpTitleBar(
   ThemeData? theme,
   HistoryBloc? historyBloc,
   WorkspaceBloc? workspaceBloc,
+  PluginSystemBloc? pluginSystemBloc,
   WindowFullscreenCubit? fullscreenCubit,
   AppWindowRole? role,
   AppWindowController? controller,
@@ -3571,6 +4080,8 @@ Future<void> _pumpTitleBar(
             BlocProvider<HistoryBloc>.value(value: historyBloc),
           if (workspaceBloc != null)
             BlocProvider<WorkspaceBloc>.value(value: workspaceBloc),
+          if (pluginSystemBloc != null)
+            BlocProvider<PluginSystemBloc>.value(value: pluginSystemBloc),
         ],
         child: MaterialApp(
           builder: captionScope
@@ -3614,7 +4125,6 @@ TextBookTab _makeTextTab(String title, {String currentTitle = ''}) {
       removePunctuation: false,
       visibleIndices: const [0],
       selectedIndex: 0,
-      pinLeftPane: false,
       searchText: '',
       currentTitle: currentTitle,
     ),
@@ -3717,9 +4227,20 @@ class _TestSettingsBloc extends Bloc<SettingsEvent, SettingsState>
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _TestPluginSystemBloc extends Cubit<PluginSystemState>
+    implements PluginSystemBloc {
+  _TestPluginSystemBloc() : super(const PluginSystemLoaded([]));
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _TestWorkspaceBloc extends Cubit<WorkspaceState>
     implements WorkspaceBloc {
-  _TestWorkspaceBloc() : super(WorkspaceState.initial());
+  _TestWorkspaceBloc([WorkspaceState? initial])
+    : super(initial ?? WorkspaceState.initial());
+
+  void push(WorkspaceState state) => emit(state);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

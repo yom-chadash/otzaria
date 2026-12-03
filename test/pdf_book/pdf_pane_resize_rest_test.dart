@@ -8,7 +8,6 @@ import 'package:flutter_test/flutter_test.dart';
 // ignore: depend_on_referenced_packages
 import 'package:material_ui/material_ui.dart' as mui;
 import 'package:otzaria/models/books.dart';
-import 'package:otzaria/pdf_book/bloc/pdf_book_bloc.dart';
 import 'package:otzaria/pdf_book/bloc/pdf_book_event.dart' as pdf_events;
 import 'package:otzaria/pdf_book/bloc/pdf_book_state.dart';
 import 'package:otzaria/pdf_book/view/pdf_book_screen.dart';
@@ -25,6 +24,7 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:pdfrx/pdfrx.dart';
 
 import '../helpers/memory_settings_cache.dart';
+import '../helpers/pdf_viewer_mounted.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -97,6 +97,9 @@ void main() {
           localizationsDelegates: const [
             mui.DefaultMaterialLocalizations.delegate,
           ],
+          // כמו באפליקציה; פריסת הדחיקה מניחה RTL.
+          builder: (context, child) =>
+              Directionality(textDirection: TextDirection.rtl, child: child!),
           home: MultiBlocProvider(
             providers: [
               BlocProvider<SettingsBloc>.value(value: settings),
@@ -107,7 +110,7 @@ void main() {
           ),
         ),
       );
-      final bloc = tester.element(find.byType(PdfViewer)).read<PdfBookBloc>();
+      final bloc = await pumpUntilPdfViewer(tester);
       await settle(tester, 50);
       expect(bloc.state, isA<PdfBookLoaded>());
       bloc.add(
@@ -121,8 +124,12 @@ void main() {
         return rightPane ? s.rightPaneWidth : s.sidebarWidth;
       }
 
-      expect(width(), 300);
-      final handle = find.byType(ResizableDragHandle).hitTestable();
+      final initialWidth = rightPane ? 350 : 300;
+      expect(width(), initialWidth);
+      // רק קצה הידית שבתוך החלונית קולט פגיעות כשהחלונית דוחקת את התוכן.
+      final handle = find
+          .byType(ResizableDragHandle)
+          .hitTestable(at: Alignment(rightPane ? -0.9 : 0.9, 0));
       expect(handle, findsOneWidget);
 
       ResizableDragHandle handleWidget() =>
@@ -133,20 +140,20 @@ void main() {
       for (var i = 0; i < 10; i++) {
         handleWidget().onDragDelta!(rightPane ? 10 : -10);
         await tester.pump();
-        if (width() != 300) widthChangesDuringDrag++;
+        if (width() != initialWidth) widthChangesDuringDrag++;
       }
       final settingsDuringDrag = settings.events.length;
       handleWidget().onDragEnd!();
       await settle(tester, 4);
       expect(widthChangesDuringDrag, 0);
       expect(settingsDuringDrag, 0);
-      expect(width(), 400);
+      expect(width(), initialWidth + 100);
       final saved = settings.events.single;
       expect(
         rightPane
             ? (saved as UpdateCommentaryPaneWidth).commentaryPaneWidth
             : (saved as UpdateSidebarWidth).sidebarWidth,
-        400,
+        initialWidth + 100,
       );
 
       await tester.pumpWidget(const SizedBox.shrink());

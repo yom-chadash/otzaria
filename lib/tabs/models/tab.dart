@@ -11,6 +11,7 @@ import 'package:otzaria/tabs/models/commentators_tab.dart';
 import 'package:otzaria/tabs/models/pdf_commentators_tab.dart';
 import 'package:otzaria/tabs/models/tool_tab.dart';
 import 'package:otzaria/models/books.dart';
+import 'package:otzaria/utils/text/text_highlight_range.dart';
 import 'package:otzaria/text_book/utils/reading_position.dart';
 
 abstract class OpenedTab {
@@ -21,6 +22,9 @@ abstract class OpenedTab {
   /// מזהה רשומת ההיסטוריה שהטאב מעדכן, כדי ששני טאבים של אותו ספר יישמרו
   /// כשני מקומות. null = הרשומה היחידה של הספר (כמו ברשומות ישנות).
   String? historySlot;
+
+  /// מקור בקשת הפתיחה בספרייה, כדי שסגירת הטאב תעבור לשכן.
+  bool openedFromLibrary = false;
 
   OpenedTab(this.title, {this.isPinned = false, this.dedupeKey});
 
@@ -62,6 +66,7 @@ abstract class OpenedTab {
     ReadingAnchor? initialReadingAnchor,
     String searchText = '',
     String highlightText = '',
+    TextHighlightRange? highlightRange,
     int? permanentHighlightLine,
     List<String>? commentators,
     bool openLeftPane = false,
@@ -72,6 +77,8 @@ abstract class OpenedTab {
     int? pinpointHighlightSectionIndex,
     String? dedupeKey,
     ExternalBookMatches? externalMatches,
+    int? linkSelectedLine,
+    String? markerReference,
   }) {
     if (book is PdfBook) {
       return PdfBookTab(
@@ -98,6 +105,7 @@ abstract class OpenedTab {
       initialReadingAnchor: initialReadingAnchor,
       searchText: searchText,
       highlightText: highlightText,
+      highlightRange: highlightRange,
       permanentHighlightLine: permanentHighlightLine,
       commentators: commentators,
       openLeftPane: openLeftPane,
@@ -106,6 +114,8 @@ abstract class OpenedTab {
       pinpointHighlight: pinpointHighlight,
       pinpointHighlightSectionIndex: pinpointHighlightSectionIndex,
       dedupeKey: dedupeKey,
+      linkSelectedLine: linkSelectedLine,
+      markerReference: markerReference,
     );
   }
 

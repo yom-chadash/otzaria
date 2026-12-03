@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:otzaria/shortcuts/shortcut_helper.dart';
 
@@ -21,15 +22,40 @@ class ShortcutValidator {
   static const String openAdvancedSearchKey =
       'key-shortcut-open-advanced-search';
 
+  /// פתיחת טופס "דיווח על תקלה בתוכנה" — אופציונלי, ללא ברירת מחדל.
+  static const String openAppReportKey = 'key-shortcut-open-app-report';
+
+  /// פתיחת רשימת קיצורי המקשים (הגדרות ← קיצורים), ללא ברירת מחדל.
+  static const String openShortcutsListKey = 'key-shortcut-open-shortcuts-list';
+
+  /// חזרה לכרטיסייה האחרונה שנצפתה — אופציונלי, ללא ברירת מחדל.
+  static const String lastViewedTabKey = 'key-shortcut-last-viewed-tab';
+
   /// פתיחת חלון אוצריא נוסף — פעיל רק בפלטפורמה שתומכת בריבוי חלונות.
   static const String openNewWindowKey = 'key-shortcut-open-new-window';
 
   /// דיווח על טעות בספר — פועל רק כשיש בחירה בטקסט או קטע נבחר.
   static const String reportErrorKey = 'key-shortcut-report-error';
 
+  /// רענון ספר אישי פתוח — סורק מחדש את תיקיית הקובץ שלו.
+  static const String refreshBookKey = 'key-shortcut-refresh-book';
+
   /// דפדוף בין עמודי תיקון קוראים.
   static const String tikkunPrevPageKey = 'key-shortcut-tikkun-prev-page';
   static const String tikkunNextPageKey = 'key-shortcut-tikkun-next-page';
+
+  /// מקשי החיצים של אזור הקריאה בתצוגת הטקסט: עוד קיצור לפעולת הניווט
+  /// התואמת, שהקורא מפעיל לפי הפוקוס והבחירה. ביטולו משחרר את המקש.
+  static const String nextSegmentReaderKey = 'key-shortcut-next-segment-reader';
+  static const String prevSegmentReaderKey = 'key-shortcut-prev-segment-reader';
+  static const String nextTocReaderKey = 'key-shortcut-next-toc-reader';
+  static const String prevTocReaderKey = 'key-shortcut-prev-toc-reader';
+  static const List<String> readerShortcutKeys = [
+    nextSegmentReaderKey,
+    prevSegmentReaderKey,
+    nextTocReaderKey,
+    prevTocReaderKey,
+  ];
 
   static const Set<Set<String>> _compatibleShortcutGroups = {
     {'key-shortcut-add-note', 'key-shortcut-calendar-toggle-events'},
@@ -37,6 +63,10 @@ class ShortcutValidator {
       'key-shortcut-calendar-toggle-times',
       'key-shortcut-shamor-zachor-cycle-filter',
     },
+    {'key-shortcut-next-segment', nextSegmentReaderKey},
+    {'key-shortcut-prev-segment', prevSegmentReaderKey},
+    {'key-shortcut-next-toc', nextTocReaderKey},
+    {'key-shortcut-prev-toc', prevTocReaderKey},
   };
 
   static const Map<String, List<String>> legacyShortcutAliases = {
@@ -88,7 +118,7 @@ class ShortcutValidator {
       'key-shortcut-previous-pdf-location';
   static const String nextPdfLocationKey = 'key-shortcut-next-pdf-location';
 
-  /// מעבר בין התאמות החיפוש בתוך ספר PDF פתוח.
+  /// מעבר בין התאמות החיפוש בתוך ספר פתוח.
   static const String findNextKey = 'key-shortcut-find-next';
   static const String findPreviousKey = 'key-shortcut-find-previous';
 
@@ -196,11 +226,14 @@ class ShortcutValidator {
     'key-shortcut-close-tab',
     'key-shortcut-close-all-tabs',
     'key-shortcut-restore-closed-tab',
+    lastViewedTabKey,
     'key-shortcut-search-tabs',
     'key-shortcut-open-reading-screen',
     'key-shortcut-open-new-search',
     openAdvancedSearchKey,
+    openAppReportKey,
     'key-shortcut-open-settings',
+    openShortcutsListKey,
     'key-shortcut-open-more',
     'key-shortcut-open-bookmarks',
     'key-shortcut-open-history',
@@ -235,7 +268,9 @@ class ShortcutValidator {
     'key-shortcut-next-segment',
     'key-shortcut-prev-toc',
     'key-shortcut-next-toc',
+    ...readerShortcutKeys,
     reportErrorKey,
+    refreshBookKey,
     // פתיחת כלים — אופציונלי, ללא ברירת מחדל (ראה openToolShortcutKeys).
     'key-shortcut-open-tool-calendar',
     'key-shortcut-open-tool-shamor-zachor',
@@ -275,11 +310,14 @@ class ShortcutValidator {
     'key-shortcut-close-tab': 'ctrl+w',
     'key-shortcut-close-all-tabs': 'ctrl+shift+w',
     'key-shortcut-restore-closed-tab': 'ctrl+shift+t',
+    lastViewedTabKey: '',
     'key-shortcut-search-tabs': 'ctrl+shift+a',
     'key-shortcut-open-reading-screen': 'ctrl+r',
     'key-shortcut-open-new-search': 'ctrl+shift+f',
     openAdvancedSearchKey: '',
+    openAppReportKey: '',
     'key-shortcut-open-settings': 'ctrl+comma',
+    openShortcutsListKey: '',
     'key-shortcut-open-more': 'ctrl+m',
     'key-shortcut-open-bookmarks': 'ctrl+shift+b',
     'key-shortcut-open-history': 'ctrl+h',
@@ -313,7 +351,12 @@ class ShortcutValidator {
     'key-shortcut-next-segment': 'alt+arrowdown',
     'key-shortcut-prev-toc': 'alt+pageup',
     'key-shortcut-next-toc': 'alt+pagedown',
+    nextSegmentReaderKey: 'arrowleft',
+    prevSegmentReaderKey: 'arrowright',
+    nextTocReaderKey: 'ctrl+arrowleft',
+    prevTocReaderKey: 'ctrl+arrowright',
     reportErrorKey: 'ctrl+shift+r',
+    refreshBookKey: 'f5',
     'key-shortcut-open-tool-calendar': '',
     'key-shortcut-open-tool-shamor-zachor': '',
     'key-shortcut-open-tool-measurements': '',
@@ -343,11 +386,14 @@ class ShortcutValidator {
     'key-shortcut-close-tab': 'סגור ספר נוכחי',
     'key-shortcut-close-all-tabs': 'סגור כל הספרים',
     'key-shortcut-restore-closed-tab': 'פתח כרטיסייה אחרונה שנסגרה',
+    lastViewedTabKey: 'חזרה לכרטיסייה האחרונה שנצפתה',
     'key-shortcut-search-tabs': 'חיפוש כרטיסיות',
     'key-shortcut-open-reading-screen': 'עיון',
     'key-shortcut-open-new-search': 'חיפוש חדש בכל הספרים',
     openAdvancedSearchKey: 'חיפוש מתקדם',
+    openAppReportKey: 'דיווח על תקלה בתוכנה',
     'key-shortcut-open-settings': 'הגדרות',
+    openShortcutsListKey: 'רשימת קיצורי המקשים',
     'key-shortcut-open-more': 'כלים',
     'key-shortcut-open-bookmarks': 'סימניות',
     'key-shortcut-open-history': 'היסטוריה',
@@ -364,8 +410,8 @@ class ShortcutValidator {
     fitPdfViewKey: 'התאם לרוחב / לעמוד שלם (PDF)',
     previousPdfLocationKey: 'חזרה למיקום הקודם (PDF)',
     nextPdfLocationKey: 'מעבר קדימה למיקום הבא (PDF)',
-    findNextKey: 'תוצאת החיפוש הבאה (PDF)',
-    findPreviousKey: 'תוצאת החיפוש הקודמת (PDF)',
+    findNextKey: 'תוצאת החיפוש הבאה',
+    findPreviousKey: 'תוצאת החיפוש הקודמת',
     'key-shortcut-calendar-toggle-times': 'לוח שנה: פתיחה/סגירה זמני היום',
     'key-shortcut-calendar-toggle-events': 'לוח שנה: פתיחה/סגירה אירועים',
     'key-shortcut-calendar-today': 'לוח שנה: מעבר להיום',
@@ -381,7 +427,12 @@ class ShortcutValidator {
     'key-shortcut-next-segment': 'הקטע הבא',
     'key-shortcut-prev-toc': 'הדף/פרק הקודם',
     'key-shortcut-next-toc': 'הדף/פרק הבא',
+    nextSegmentReaderKey: 'הקטע הבא (באזור הקריאה)',
+    prevSegmentReaderKey: 'הקטע הקודם (באזור הקריאה)',
+    nextTocReaderKey: 'הדף/פרק הבא (באזור הקריאה)',
+    prevTocReaderKey: 'הדף/פרק הקודם (באזור הקריאה)',
     reportErrorKey: 'דווח על טעות בספר',
+    refreshBookKey: 'רענון ספר אישי',
     'key-shortcut-open-tool-calendar': 'פתיחת לוח שנה',
     'key-shortcut-open-tool-shamor-zachor': 'פתיחת שמור וזכור',
     'key-shortcut-open-tool-measurements': 'פתיחת מדות ושיעורים',
@@ -485,6 +536,12 @@ class ShortcutValidator {
     if (normalizedDefaultKey.isEmpty) return false;
     for (final key in shortcutKeys) {
       if (key == settingKey) continue;
+      // ברירת המחדל החדשה של הרענון מפנה מקום ל-F5 של תוסף קיים.
+      if (key == refreshBookKey &&
+          normalizedDefaultKey == _defaultShortcuts[refreshBookKey] &&
+          !Settings.containsKey(refreshBookKey)) {
+        continue;
+      }
       if (_pluginShortcuts.containsKey(key)) {
         final userValue = Settings.getValue<String>(key);
         if (userValue != null &&
@@ -502,6 +559,36 @@ class ShortcutValidator {
     }
     return false;
   }
+
+  /// מקש אזור הקריאה ([readerShortcutKeys]) ש-[event] מפעיל, או null. עם
+  /// טקסט מסומן Ctrl+חץ שייך לבחירה. [byDefault] — לפי ברירות המחדל.
+  static String? readerShortcutFor(
+    KeyEvent event, {
+    bool hasSelection = false,
+    bool byDefault = false,
+  }) {
+    for (final key in readerShortcutKeys) {
+      final shortcut = byDefault
+          ? _defaultShortcuts[key]
+          : getShortcutValue(key);
+      if (shortcut == null ||
+          !ShortcutHelper.matchesReaderShortcut(event, shortcut)) {
+        continue;
+      }
+      final parts = shortcut.split('+');
+      final movesSelection =
+          hasSelection &&
+          parts.contains('ctrl') &&
+          parts.last.startsWith('arrow');
+      return movesSelection ? null : key;
+    }
+    return null;
+  }
+
+  /// מקש ברירת מחדל של אזור הקריאה שהמשתמש שחרר בהגדרות.
+  static bool isReleasedReaderKey(KeyEvent event) =>
+      readerShortcutFor(event, byDefault: true) != null &&
+      readerShortcutFor(event) == null;
 
   static bool canShareShortcut(String firstKey, String secondKey) {
     final normalizedFirst = canonicalSettingKey(firstKey);

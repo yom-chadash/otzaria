@@ -131,6 +131,18 @@ export interface ThemeSurfaces {
   card: string;
   /** רקע הסרגל העליון (AppTopBar) — רקע פס הכותרת של התוסף. */
   topBar: string;
+  /** הקו הדק בין אזורי החלון (`#rrggbb`). אוצריא מציירת אותו רק בערכת "לבן"
+   *  בבהיר, שבה האזורים כמעט באותו לבן; גם הקו סביב פריט נבחר בה הוא באותו צבע.
+   *  `null` בכל ערכה אחרת, שם כל אזור שומר על ההפרדה שלו בגוון. */
+  regionBorder: string | null;
+  /** אזהרה: אייקון, מסגרת וטקסט מודגש (כמו `MetaChip.warning` ו-`AppInfoBanner.warning`). */
+  warning: string;
+  /** טקסט ואייקון על `warning`. */
+  onWarning: string;
+  /** רקע של באנר, הודעה או תגית אזהרה. */
+  warningContainer: string;
+  /** טקסט ואייקון על `warningContainer`. */
+  onWarningContainer: string;
 }
 
 /** סולם הריווח של אוצריא, בפיקסלים. */
@@ -268,6 +280,21 @@ export interface BookMeta {
   topics?: string[];
   categoryPath?: string | null;
   external?: { provider: 'hebrewbooks' | 'otzar'; id: number | string };
+}
+
+/** מטא־נתונים שמורים בלבד; הקריאה אינה פותחת מסד או בודקת עדכונים. */
+export interface AttachedDatabaseMetadata {
+  /** המזהה השמור. ייחודי בין רשומות במצב ok. */
+  slug: string;
+  displayName: string;
+  /** הגרסה שנקראה לאחרונה מהמסד, או null אם אינה ידועה. */
+  dbVersion: string | null;
+  status: 'ok' | 'unreachable' | 'invalid' | 'duplicateSlug';
+  /**
+   * true: קיימת הצעת עדכון שמורה; false: המסד נמצא מעודכן או שעדכון הותקן;
+   * null: אין מצב שמור התואם למסד ולגרסה, הבדיקה פעילה או כשלה ללא הצעה.
+   */
+  updateAvailable: boolean | null;
 }
 
 /** ארגומנטים ל-`library.resolveRef`. */
@@ -482,8 +509,11 @@ export type SearchWordMatchMode = 'all' | 'anyWord' | 'mostWords' | 'atLeast';
 /** פרמטרי `search.query` — כל מה שמסך החיפוש של אוצריא שולח למנוע. */
 export interface SearchQueryParams {
   query: string;
+  /** `true` = `query` הוא רג'קס עטוף `/…/` (עד 300 תווים) במצב `exact`. ברירת המחדל היא סדר הספרייה וללא איחוד. פרמטרים שאינם נתמכים מחזירים `error.invalid_params`. */
+  regex?: boolean;
   negativeQuery?: string;
   mode?: SearchMode;
+  /** ברג'קס חוצה רווחים נתמך רק `catalogue`. */
   order?: SearchOrder;
   /** נחתך ל-500; יחד עם offset אסור לעבור את חלון 10,000 התוצאות. */
   limit?: number;
@@ -492,6 +522,7 @@ export interface SearchQueryParams {
   /** במצב fuzzy הטווח הנתמך הוא 0–2. */
   distance?: number;
   proximityScope?: SearchProximityScope;
+  /** ברג'קס נתמך רק `none`. */
   grouping?: SearchGrouping;
   wordMatchMode?: SearchWordMatchMode;
   /** חוקי רק ב-advanced יחד עם wordMatchMode: 'atLeast'. */
@@ -547,7 +578,7 @@ export interface SearchQueryChunk {
   /** מספר ה-chunk, החל מ-0. */
   sequence: number;
   results: SearchQueryHit[];
-  /** זמין מה-chunk הראשון; null רק אם המנוע טרם החזיר ספירה. */
+  /** הספירה, או null עד שהיא זמינה. ברג'קס חוצה רווחים הספירה עשויה להגיע אחרי התוצאות. */
   total: number | null;
   groupCount: number | null;
   /** `true` = שאילתה רחבה מדי; התוצאות והספירה חלקיות. */
@@ -572,6 +603,161 @@ export interface SearchOptionsCatalog {
   defaultLimit: number;
 }
 
+// ---------------------------------------------------------------------------
+// semantic.* — the meaning-based search space (from 0.9.99)
+// ---------------------------------------------------------------------------
+
+/** What `semantic.getStatus` reports. Access to search data requires `phase: 'ready'`. */
+export type SemanticPhase =
+  | 'ready'
+  | 'consentRequired'
+  | 'needsDownload'
+  | 'vectorsNotPublished'
+  | 'downloading'
+  | 'installing'
+  | 'failed'
+  | 'hidden';
+
+export interface SemanticLimits {
+  maxPoints: number;
+  maxK: number;
+  defaultK: number;
+  maxCandidates: number;
+  defaultMaxCandidates: number;
+  /** All the lists of one `semantic.nearest` answer together. */
+  maxHits: number;
+  maxExcludeSpans: number;
+  maxPointTextLength: number;
+  maxEmbedTexts: number;
+  /** Per text, measured in UTF-16 code units (`String.length`). */
+  maxEmbedTextLength: number;
+  maxTokenTexts: number;
+  maxTokenTextsLength: number;
+  maxScopeEntries: number;
+}
+
+export interface SemanticStatus {
+  phase: SemanticPhase;
+  /** With `hidden`: `unsupportedPlatform` | `engineNotInBuild`. */
+  hiddenReason?: string;
+  /** With `failed`: the kind of the last failure. */
+  failure?: string;
+  /** While downloading or installing; `fraction` is null when the size is unknown. */
+  progress?: { item: 'model' | 'vectors' | 'install'; fraction: number | null };
+  modelFamilyId: string | null;
+  /** The width of the vectors. */
+  dim: number | null;
+  vectorsReleaseTag: string | null;
+  vectorsLibraryVersion: number | null;
+  /** Changes with every install and compaction of the vectors. Scores are
+   *  comparable only within one `modelFamilyId` and one generation. */
+  generation: number | null;
+  limits: SemanticLimits;
+}
+
+/** A text, embedded as a query (default) or as a stored line is embedded; or a
+ *  vector of the set's width, base64 of float32 little-endian, scaled to unit length. */
+export type SemanticPoint =
+  | { text: string; as?: 'query' | 'passage' }
+  | { vector: string };
+
+/** Lines `from` to `to` (inclusive) of one book, by line index. */
+export type SemanticLineSpan = BookIdentity & { from: number; to: number };
+
+export interface SemanticNearestParams {
+  /** 1 to 64 points, searched in one pass over the vectors. */
+  from: SemanticPoint[];
+  /** Vectors each point's scan returns; default 50, at most 2000. A vector can
+   *  stand for several lines (the same text in several books). */
+  k?: number;
+  /** `best` (default): one list, every line once at its best score over the points.
+   *  `perPoint`: one list per point, in their order. */
+  pool?: 'best' | 'perPoint';
+  /** `best` only: the most vectors kept before they are resolved to lines;
+   *  default 1000, at most 5000. */
+  maxCandidates?: number;
+  /** `best` only: score every line against every point, in `pointScores`. */
+  rescore?: boolean;
+  minScore?: number;
+  /** Lines never returned, such as the passage the points were taken from. */
+  exclude?: SemanticLineSpan[];
+  // Scope, as in `search.query`; all official books by default.
+  categories?: string[];
+  books?: BookIdentity[];
+  authors?: string[];
+  eras?: string[];
+  baseBooksOnly?: boolean;
+  facets?: string[];
+}
+
+/** A line found. The text is not included: read it with `library.getBookContent`
+ *  under `library.content.read`. */
+export interface SemanticHit extends BookIdentity {
+  book: string;
+  categoryPath?: string | null;
+  reference: string;
+  index: number;
+  /** Which window of a long line matched; 0 for the line's start. */
+  window: number;
+  /** Ranked as the search screen ranks, with its long-line penalties. */
+  score: number;
+  /** The point that found the line best, by its index in `from`. */
+  point: number;
+  /** With `rescore`: the score for each point; null where the line has no vector. */
+  pointScores?: Array<number | null>;
+}
+
+export type SemanticNearestChunk =
+  | { type: 'progress'; phase: 'searching' }
+  /** `point` is set with `pool: 'perPoint'`; a list may come in several chunks. */
+  | { type: 'hits'; point?: number; hits: SemanticHit[] }
+  | {
+      type: 'done';
+      generation: number;
+      vectorsLibraryVersion: number;
+      /** More lines than `limits.maxHits`; the lists were cut. */
+      clipped: boolean;
+    };
+
+export interface SemanticTokenCounts {
+  /** Each text as the query sequence the model sees, role prefix and special tokens
+   *  included: a text fits one window when its count is at most `queryMaxTokens`. */
+  counts: number[];
+  queryMaxTokens: number;
+  /** What an empty query counts. */
+  overheadTokens: number;
+}
+
+export interface SemanticEmbedParams {
+  /** 1–64 non-blank texts, at most 20,000 UTF-16 code units each. The original
+   *  strings reach the encoder's normal recipe unchanged. */
+  texts: string[];
+  /** Default `query`: query prefix/cache/cap. `passage`: the stored-passage
+   *  recipe, requiring its model graph to be installed already. */
+  as?: 'query' | 'passage';
+}
+
+/** One atomic batch, in input order, from one model and vector-set generation.
+ *  These are newly encoded text vectors, not vectors read from library lines. */
+export interface SemanticEmbeddingBatch {
+  /** Each string decodes to exactly `dim * 4` bytes: finite, L2-normalized
+   *  float32 values in little-endian order. */
+  vectors: string[];
+  as: 'query' | 'passage';
+  modelFamilyId: string;
+  dim: number;
+  /** Role's sequence cap, including its prefix and special tokens. Longer
+   *  sequences are truncated by the encoder, not split into windows. */
+  maxTokens: number;
+  generation: number;
+  vectorsLibraryVersion: number;
+}
+
+export interface SemanticCoveredBooks {
+  /** Official books in the current catalog with at least one covered line. */
+  books: Array<BookIdentity & { title: string }>;
+}
+
 /**
  * ההרשאה נקבעת לפי ה-host שב-`url`: `localhost` / `::1` / `127.0.0.0`–`127.0.0.255`
  * דורשים `network.localhost`; כל יעד אחר (אינטרנט) דורש `network.access`.
@@ -587,6 +773,32 @@ export interface NetworkFetchParams {
   body?: string;
   /** ברירת מחדל 30,000; מקסימום 120,000 מילישניות. */
   timeoutMs?: number;
+}
+
+/** Same destination and resume rules as network.download; tracking is available from 0.9.99. */
+export interface NetworkDownloadParams {
+  url: string;
+  filename?: string;
+  /** A file in a folder granted by ui.pickFolder. Existing files are overwritten. */
+  destPath?: string;
+  resume?: boolean;
+  /** Optional, unique among active downloads in this instance; 1-64 ASCII letters, digits, _ or -. */
+  downloadId?: string;
+}
+
+export interface NetworkDownloadResult {
+  path: string;
+  filename: string;
+}
+
+/** Only the calling plugin instance receives these events (from 0.9.99). */
+export interface NetworkDownloadProgress {
+  downloadId: string;
+  /** Includes a validated saved prefix when resuming; may reset if the server restarts. */
+  receivedBytes: number;
+  /** null when the server did not provide a size. */
+  totalBytes: number | null;
+  state: 'downloading' | 'completed';
 }
 
 /**
@@ -618,6 +830,29 @@ export type NetworkFetchStreamChunk =
       /** מקטע UTF-8; גבול המקטע אינו בהכרח גבול שורה. */
       body: string;
     };
+
+/** מ-0.9.99: חילוץ zstd בדסקטופ בלבד, תחת הרשאת fs.folder_access. */
+export interface FsExtractZstdParams {
+  srcPath: string;
+  /** תיקיית האב קיימת והנתיב בתוך תיקייה מאושרת. */
+  destPath: string;
+  /** SHA-256 של הפלט הפרוס, 64 תווי hex. */
+  expectedSha256?: string;
+  /** מחיקת המקור רק אחרי פרסום מוצלח; ברירת מחדל false. */
+  deleteSource?: boolean;
+  /** אישור החלפת קובץ רגיל קיים; ברירת מחדל false. */
+  overwrite?: boolean;
+  /** מספר שלם חיובי; ברירת המחדל והתקרה הן 2 GiB. */
+  maxOutputBytes?: number;
+}
+
+export interface FsExtractZstdResult {
+  path: string;
+  size: number;
+  sha256: string;
+  /** false גם כשמחיקת המקור נכשלה או שהוא השתנה; הפלט המוכן נשמר. */
+  sourceDeleted: boolean;
+}
 
 /**
  * הגדרות פתיחת טאב חיפוש (`reader.openSearchTab` → `settings`).
@@ -737,6 +972,29 @@ export interface BookLink {
   targetCategoryId: number | null;
   /** מוחזר רק כאשר `includeAnchors: true` ולקישור יש עוגן. */
   anchor?: LinkAnchor;
+  /** רק עם `direction: 'both'` (מ-0.9.99). */
+  direction?: 'outgoing';
+}
+
+/**
+ * קישור נכנס מ-`library.getLinks` עם `direction: 'incoming'` או `'both'`
+ * (מ-0.9.99): הקישור כפי שנשמר בספר האחר, בסוג החיבור המקורי. כל השורות 0-based.
+ */
+export interface IncomingBookLink {
+  direction: 'incoming';
+  /** הספר ששומר את הקישור. */
+  sourceTitle: string;
+  sourceLine: number;
+  /** סוף טווח בצד הספר האחר, או `null`. */
+  sourceLineEnd: number | null;
+  sourceHeRef: string;
+  /** מקור הספר האחר: `'o'` רשמי או `'d:<slug>'` למסד ספרים מצורף. */
+  sourceSource: string;
+  sourceCategoryId: number | null;
+  /** השורה בחלון שהקישור מצביע אליה. */
+  targetLine: number;
+  connectionType: string;
+  isCommentary: boolean;
 }
 
 /** הערת שוליים אחת, כפי שמוחזרת מ-`library.getLineNotes`. */
@@ -757,8 +1015,10 @@ export interface GetLineNotesResult {
   notes: LineNote[];
 }
 
-export interface GetLinksResult {
-  links: BookLink[];
+export interface GetLinksResult<Direction extends 'outgoing' | 'incoming' | 'both' = 'outgoing'> {
+  links: (Direction extends 'outgoing' ? BookLink
+    : Direction extends 'incoming' ? IncomingBookLink
+    : BookLink | IncomingBookLink)[];
   /** `true` כשהתשובה נחתכה בתקרת 2,000 הרשומות. */
   truncated: boolean;
 }
@@ -944,6 +1204,53 @@ export interface ReaderTabIndexArgs {
 export interface UiSetUnsavedChangesArgs {
   hasChanges: boolean;
   message?: string;
+}
+
+/**
+ * ארגומנטים ל-`ui.setTabInfo`. חובה לפחות אחד מהשדות.
+ *
+ * שדה חסר — ללא שינוי. `null`, מחרוזת ריקה או רווחים בלבד — חזרה לברירת
+ * המחדל (שם התוסף; הטולטיפ הרגיל). `title` עד 80 תווים, שורה אחת; `tooltip`
+ * עד 300 תווים, ושורות חדשות נשמרות. ארוך מזה נחתך.
+ */
+export interface UiSetTabInfoArgs {
+  title?: string | null;
+  tooltip?: string | null;
+}
+
+/**
+ * ארגומנטים ל-`ui.setFullscreen` (מ-0.9.99).
+ *
+ * `true` נכנס למסך מלא של אוצריא — רק מפעולת משתמש, ורק במסך העיון. `false`
+ * יוצא. Escape ו"חזור" יוצאים תמיד, בלי לשאול את התוסף.
+ */
+export interface UiSetFullscreenArgs {
+  fullscreen: boolean;
+}
+
+/** תוצאת `ui.isSaferModeActive` (מ-0.9.99). */
+export interface UiSaferModeStatusResult {
+  /** `true` כשמצב סייפר פעיל ומוגדרת בו סיסמה. */
+  active: boolean;
+}
+
+/**
+ * ארגומנטים ל-`ui.verifySaferMode` (מ-0.9.99).
+ *
+ * `title` (עד 120 תווים, שורה אחת) ו-`hint` (עד 400 תווים) מחליפים את כותרת
+ * הדיאלוג ואת הודעת ההסבר. שדה חסר או ריק משתמש בברירת המחדל של אוצריא.
+ */
+export interface UiVerifySaferModeArgs {
+  title?: string | null;
+  hint?: string | null;
+}
+
+/** תוצאת `ui.verifySaferMode` (מ-0.9.99). */
+export interface UiVerifySaferModeResult {
+  /** `true` אם מצב סייפר כבוי או שהסיסמה אומתה; `false` בביטול או כשאין חלון. */
+  verified: boolean;
+  /** `true` כשמצב סייפר פעיל ומוגדרת בו סיסמה. */
+  active: boolean;
 }
 
 /** ארגומנטים ל-`bookmarks.add`. הספר מזוהה ב-`id` או ב-`bookId`. */
@@ -1246,6 +1553,21 @@ export interface ReaderRefState {
   currentRef: string | null;
 }
 
+/** Request-local native copy settings. Omitted fields inherit the user's copy profile. */
+export interface ReaderCopySelectionOptions {
+  profile?: {
+    nikud?: 'show' | 'hide';
+    teamim?: 'show' | 'hide' | 'followNikud';
+    punctuation?: 'show' | 'hide';
+    holyName?: 'asIs' | 'kufKuf' | 'hehApostrophe' | 'doubleYod' | 'daletDalet';
+    anchorMarkers?: 'show' | 'hide';
+    divineNames?: 'asIs' | 'substitute';
+  };
+  headers?: 'none' | 'book_name' | 'book_and_path';
+  /** Write only text/plain; the default also writes the native formatted HTML. */
+  plainTextOnly?: boolean;
+}
+
 /**
  * A reader selection. From 0.9.98.1 `text`, `renderedSelectedText` and
  * `normalizedSelectedText` follow the user's divine-names setting (see
@@ -1502,6 +1824,14 @@ export interface SectionTextMapResult {
 export interface HighlightStyle {
   /** Safe CSS color: #RRGGBB or #RRGGBBAA. */
   backgroundColor: string;
+  /**
+   * Text colour over the highlight. When it is omitted and the highlight paints
+   * a background (`markerMode: 'text-background'`, the default), the app picks
+   * dark (`#1F1F1F`) or white from the luminance of `backgroundColor`, so the
+   * text stays readable in every theme, dark included. A very transparent
+   * background (low `opacity`) keeps the theme colour, because readability then
+   * depends on the reading background. A value set here always wins.
+   */
   foregroundColor?: string;
   opacity?: number;
   underline?: boolean;
@@ -1604,7 +1934,12 @@ export type ContextMenuContext =
    * `ReaderSelection.pageNumber`. From 0.9.98.1. */
   | 'reader-pdf'
   /** Like `reader-pdf`, with selected text on the page. From 0.9.98.1. */
-  | 'reader-pdf-selection';
+  | 'reader-pdf-selection'
+  /** Right-click on a book in the library (tree row, grid card or search
+   * result). Opt-in. The selection carries the book identity and
+   * `categoryPath`, with no text or position. Not shown for external
+   * provider books. From 0.9.99. */
+  | 'library-book';
 
 export interface ContextMenuColor {
   id: string;
@@ -1686,25 +2021,52 @@ export interface UpdateContextMenuItemArgs {
   patch: Partial<Omit<ContextMenuItem, 'id'>>;
 }
 
-export interface ContextMenuItemClickedEvent {
+/** The book targeted by a `library-book` menu item. From 0.9.99. */
+export interface LibraryBookSelection {
+  id: number | null;
+  bookId: string;
+  bookUid: string;
+  bookTitle: string;
+  type: Exclude<BookType, 'external'>;
+  source: 'library' | 'user' | 'attached';
+  external?: BookMeta['external'];
+  /** The category path as returned by `library.getTree`. */
+  categoryPath: string | null;
+  text: '';
+}
+
+interface ContextMenuItemClickedEventBase {
   itemId: string;
-  selection: ReaderSelection;
-  /** Legacy fields retained for existing plugins. `selectedText` follows the
-   * user's divine-names setting unless the item set `rawDivineNames`. */
-  selectedText: string;
-  currentRef: string | null;
   currentBook: string;
   currentBookId: string;
-  currentIndex: number;
   /** The `param` value passed to `reader.addContextMenuItem`, or null. */
   param: unknown;
 }
+
+export interface ReaderContextMenuItemClickedEvent extends ContextMenuItemClickedEventBase {
+  selection: ReaderSelection;
+  /** Follows the user's divine-names setting unless the item set `rawDivineNames`. */
+  selectedText: string;
+  currentRef: string | null;
+  currentIndex: number;
+}
+
+export interface LibraryBookContextMenuItemClickedEvent extends ContextMenuItemClickedEventBase {
+  selection: LibraryBookSelection;
+  selectedText: '';
+  currentRef: null;
+  currentIndex: null;
+}
+
+export type ContextMenuItemClickedEvent =
+  | ReaderContextMenuItemClickedEvent
+  | LibraryBookContextMenuItemClickedEvent;
 
 export interface ContextMenuColorClickedEvent {
   itemId: string;
   colorId: string;
   color: string;
-  selection: ReaderSelection;
+  selection: ReaderSelection | LibraryBookSelection;
 }
 
 export type ToolbarContext = 'reader-text' | 'reader-pdf';
@@ -1822,6 +2184,7 @@ export interface CalendarEventPayload {
 // ---------------------------------------------------------------------------
 
 export interface OtzariaEventMap {
+  'network.downloadProgress': NetworkDownloadProgress;
   /** Fired once after the SDK is ready, carries full boot context. */
   'plugin.boot': BootPayload;
   /** Fired once after boot. Payload is null. */
@@ -1832,6 +2195,13 @@ export interface OtzariaEventMap {
   'plugin.resumed': null;
   /** Theme / dark-mode changed. */
   'theme.changed': ThemePayload;
+  /**
+   * The app window entered or left fullscreen (from 0.9.99): the toolbar button,
+   * F11, Escape, Back on Android, or an automatic exit when the user navigates
+   * to another screen. Fired only to plugins shown in that window. A baseline
+   * permission: no declaration needed. Older hosts never fire it.
+   */
+  'ui.fullscreenChanged': { fullscreen: boolean };
   /** Top-level screen navigation changed. */
   /**
    * שים לב: 'more' אינו משודר יותר — כלים ותוספים חיים ככרטיסיות בתוך
@@ -1874,16 +2244,7 @@ export interface OtzariaEventMap {
    */
   'app.command': PluginCommandPayload;
   /** User clicked a plugin-registered context menu item. Sent only to the registering plugin. */
-  'reader.context_menu_item_clicked': {
-    itemId: string;
-    selectedText: string;
-    currentRef: string;
-    currentBook: string;
-    currentBookId: string;
-    currentIndex: number;
-    /** The `param` value passed to `reader.addContextMenuItem`, or null. */
-    param: unknown;
-  };
+  'reader.context_menu_item_clicked': ContextMenuItemClickedEvent;
   /**
    * The plugin page was opened via `plugin.openSelf`, or by another plugin via
    * `plugin.openOther` — in which case `openedBy` holds that plugin's id.
@@ -2346,13 +2707,15 @@ export interface BinaryWriteTicket {
   /** ISO-8601. */
   expiresAt: string;
   maxBytes: number;
+  /** מסלול „שמור בשם”; חסר במארח ישן. document-copy אינו מחזיר token לכתיבה. */
+  saveAsMode?: 'file' | 'document-copy';
 }
 
 /** תוצאת `fs.commitUserFileWrite`. */
 export interface UserFileWriteResult {
   /** `true` כשהמשתמש ביטל את „שמור בשם”. אין שינוי בקובץ ובהרשאות. */
   cancelled: boolean;
-  /** token לכתיבה — אפשר להעביר אותו כ-`targetToken` בשמירה הבאה. */
+  /** token לכתיבה במערכת הקבצים. אינו מוחזר משמירה כעותק דרך SAF ב־Android. */
   token?: string;
   name?: string;
   size?: number;
@@ -2496,8 +2859,15 @@ export interface InstalledFontFamily {
  * Result of `fonts.listInstalled`: the font families present on this machine.
  *
  * Lets a plugin see what actually exists before it picks a substitute, instead
- * of guessing or probing `fonts.resolveFamilies` family by family. A platform
- * with no implementation returns an empty `families` — that is not an error.
+ * of guessing or probing `fonts.resolveFamilies` family by family. On Windows
+ * the list comes from GDI; on macOS and Linux from the app's own font scanner
+ * (`.ttf`/`.otf` files and `.ttc`/`.otc` collections in the font folders; each
+ * face in a collection counts as a family of its own, and legacy `.dfont` files
+ * are not scanned), where `scripts` is derived from the cmap coverage of that
+ * face and `monospace` from the `post` table. Android returns an empty `families` — that is not an
+ * error. On iOS the list holds only fonts the user imported as a file
+ * (ttf/otf/ttc/otc in the app folder); the iOS system fonts are not listed and
+ * cannot be given to plugins (there are no bytes).
  *
  * Legacy Windows raster fonts (`.fon`) are excluded: a WebView cannot render
  * them, so their names would not be usable in CSS.
@@ -2505,7 +2875,7 @@ export interface InstalledFontFamily {
 export interface ListInstalledFontsResult {
   /** The installed families, sorted by name, each name appearing once. */
   families: InstalledFontFamily[];
-  /** The host platform, e.g. `'windows'`. */
+  /** The host platform, e.g. `'windows'`, `'macos'`, `'linux'`. */
   platform: string;
 }
 
@@ -2529,6 +2899,23 @@ export interface SubmitBookCorrectionParams {
    * `forceFreeText: true` (`error.invalid_params`).
    */
   requireTextCorrection?: boolean;
+}
+
+export interface GetBookCorrectionStatusParams {
+  /** The `reportId` that was passed to `feedback.submitBookCorrection`. */
+  reportId: string;
+}
+
+export interface GetBookCorrectionStatusResult {
+  /**
+   * `queued`: still in Otzaria's local queue. `sent`: recorded as sent. `rejected`:
+   * permanently rejected by the server. `unknown`: not found (deleted, trimmed
+   * from the sent history, restored from a backup, or caught between the queue
+   * and the history). `unknown` is not final: keep the previous state.
+   */
+  status: 'queued' | 'sent' | 'rejected' | 'unknown';
+  reportId: string;
+  nativeReportId: string;
 }
 
 export interface SubmitBookCorrectionResult {
@@ -2575,6 +2962,7 @@ export type OtzariaMethod =
   | 'library.resolveCategoryPaths'
   | 'library.getTree'
   | 'library.listRecentBooks'
+  | 'library.listAttachedDatabases'
   | 'library.getBookContent'
   | 'library.getBookToc'
   | 'library.listBookAltStructures'
@@ -2596,6 +2984,11 @@ export type OtzariaMethod =
   | 'search.setFieldText'
   | 'search.setFieldActionState'
   | 'search.endFieldSession'
+  | 'semantic.getStatus'
+  | 'semantic.countTokens'
+  | 'semantic.embed'
+  | 'semantic.nearest'
+  | 'semantic.getCoveredBooks'
   | 'reader.openBook'
   | 'reader.openBookAtRef'
   | 'reader.printRange'
@@ -2610,6 +3003,7 @@ export type OtzariaMethod =
   | 'reader.closeTab'
   | 'reader.activateTab'
   | 'reader.getSelection'
+  | 'reader.copySelection'
   | 'reader.getActiveCommentators'
   | 'reader.setActiveCommentators'
   | 'reader.getPageShapeLayout'
@@ -2647,7 +3041,12 @@ export type OtzariaMethod =
   | 'ui.printFile'
   | 'ui.exportPdf'
   | 'ui.setUnsavedChanges'
+  | 'ui.setTabInfo'
+  | 'ui.setFullscreen'
+  | 'ui.isSaferModeActive'
+  | 'ui.verifySaferMode'
   | 'fs.extractZip'
+  | 'fs.extractZstd'
   | 'fs.deleteFile'
   | 'fs.pickUserFile'
   | 'fs.resolveFileUrl'
@@ -2676,6 +3075,7 @@ export type OtzariaMethod =
   | 'publishedData.listOwn'
   | 'feedback.sendEmail'
   | 'feedback.submitBookCorrection'
+  | 'feedback.getBookCorrectionStatus'
   | 'feedback.report'
   | 'feedback.hasReporterEmail'
   | 'history.list'
@@ -2701,6 +3101,7 @@ export type OtzariaMethod =
   | 'database.batchQuery'
   | 'network.fetchStream'
   | 'network.download'
+  | 'network.cancelDownload'
   | 'network.fetchFile'
   | 'fs.pickUserFile'
   | 'fs.resolveFileUrl'
@@ -2777,6 +3178,17 @@ export interface OtzariaGlobal {
     payload?: RawDivineNamesOption
   ): Promise<OtzariaResponse<ReaderSelection | null>>;
 
+  /**
+   * From 0.9.99. Requires reader.open and the host's user-activation check.
+   * Copies the captured native main-text selection in the originating window,
+   * subject to publisher limits. No text, range, path, or book ID is accepted.
+   * False leaves the clipboard unchanged when there is no effective selection.
+   */
+  call(
+    method: 'reader.copySelection',
+    payload?: ReaderCopySelectionOptions
+  ): Promise<OtzariaResponse<{ copied: boolean }>>;
+
   call(
     method: 'reader.findTextOccurrences',
     payload: FindTextOccurrencesArgs
@@ -2787,11 +3199,61 @@ export interface OtzariaGlobal {
     payload: GetSectionTextMapArgs
   ): Promise<OtzariaResponse<SectionTextMapResult>>;
 
+  /** חילוץ מאומת ושמירה אטומית ב-Windows/macOS/Linux; מ-0.9.99. */
+  call(
+    method: 'fs.extractZstd',
+    payload: FsExtractZstdParams
+  ): Promise<OtzariaResponse<FsExtractZstdResult>>;
+
   /** בקשת HTTP שמזרימה כותרות ומקטעי גוף עם הגעתם. */
   call(
     method: 'network.fetchStream',
     payload: NetworkFetchParams
   ): AsyncIterable<NetworkFetchStreamChunk>;
+
+  /** A tracked call keeps the same result as the original network.download API. */
+  call(
+    method: 'network.download',
+    payload: NetworkDownloadParams
+  ): Promise<OtzariaResponse<NetworkDownloadResult>>;
+
+  /** Cancels only an active download in this instance; false after completion or if unknown. */
+  call(
+    method: 'network.cancelDownload',
+    payload: { downloadId: string }
+  ): Promise<OtzariaResponse<{ cancelled: boolean }>>;
+
+  /** The state of the meaning-based search (from 0.9.99). Requires search.semantic.read. */
+  call(method: 'semantic.getStatus'): Promise<OtzariaResponse<SemanticStatus>>;
+
+  /** Token counts, to cut a long passage into windows that fit (from 0.9.99). */
+  call(
+    method: 'semantic.countTokens',
+    payload: { texts: string[] }
+  ): Promise<OtzariaResponse<SemanticTokenCounts>>;
+
+  /** Encode texts under search.semantic.read, with a 120-second deadline (from 0.9.99).
+   *  One active batch per page; conflicts are preempted, failures are atomic. */
+  call(
+    method: 'semantic.embed',
+    payload: SemanticEmbedParams
+  ): Promise<OtzariaResponse<SemanticEmbeddingBatch>>;
+
+  /**
+   * The lines nearest up to 64 points, in one pass (from 0.9.99). A new call from
+   * the same plugin page ends the previous one (it finishes without a `done`
+   * chunk); a search the user runs in Otzaria ends it with `error.preempted`;
+   * `return()` on the iterator cancels it.
+   */
+  call(
+    method: 'semantic.nearest',
+    payload: SemanticNearestParams
+  ): AsyncIterable<SemanticNearestChunk>;
+
+  /** The books the installed vectors cover (from 0.9.99). */
+  call(
+    method: 'semantic.getCoveredBooks'
+  ): Promise<OtzariaResponse<SemanticCoveredBooks>>;
 
   /** Waits for the print dialog to finish, without the generic 30-second RPC timeout. */
   call(
@@ -2804,6 +3266,11 @@ export interface OtzariaGlobal {
     method: 'reader.openSearchTab',
     payload: OpenSearchTabArgs
   ): Promise<OtzariaResponse<boolean>>;
+
+  /** צילום מטא־נתונים של המסדים המצורפים, ללא סריקה או רשת (מ-0.9.99). */
+  call(
+    method: 'library.listAttachedDatabases'
+  ): Promise<OtzariaResponse<AttachedDatabaseMetadata[]>>;
 
   /** עץ הספרייה; עם `types` — תת-עץ גזום. `null` כש-`path` לא נמצא. */
   call(
@@ -2908,10 +3375,56 @@ export interface OtzariaGlobal {
     payload: { token: string; jobName?: string }
   ): Promise<OtzariaResponse<{ printed: boolean }>>;
 
+  /**
+   * Sets the title and/or tooltip of this plugin instance's own tab. A missing
+   * field is left as is; null or an empty string restores the default. Resolves
+   * to false when the instance has no tab (e.g. a background instance).
+   * Since 0.9.99.
+   */
+  call(
+    method: 'ui.setTabInfo',
+    payload: UiSetTabInfoArgs
+  ): Promise<OtzariaResponse<boolean>>;
+
+  /**
+   * Returns whether Safer Mode is active with a password configured.
+   * Since 0.9.99.
+   */
+  call(
+    method: 'ui.isSaferModeActive'
+  ): Promise<OtzariaResponse<UiSaferModeStatusResult>>;
+
+  /**
+   * Prompts for the Safer Mode password when Safer Mode is active, or resolves
+   * immediately with `{ verified: true, active: false }` when inactive.
+   * When active, call directly from a click handler in a visible plugin.
+   * Since 0.9.99.
+   */
+  call(
+    method: 'ui.verifySaferMode',
+    payload?: UiVerifySaferModeArgs
+  ): Promise<OtzariaResponse<UiVerifySaferModeResult>>;
+
   call(
     method: 'feedback.submitBookCorrection',
     payload: SubmitBookCorrectionParams
   ): Promise<OtzariaResponse<SubmitBookCorrectionResult>>;
+
+  /** Requests incoming library links, or both directions (from 0.9.99). */
+  call<Direction extends 'incoming' | 'both'>(
+    method: 'library.getLinks',
+    payload: Record<string, unknown> & { direction: Direction }
+  ): Promise<OtzariaResponse<GetLinksResult<Direction>>>;
+
+  /**
+   * State of a correction report this plugin submitted (`queued` reports are
+   * sent later by Otzaria's own queue). Read-only, own reports only.
+   * Since 0.9.99.
+   */
+  call(
+    method: 'feedback.getBookCorrectionStatus',
+    payload: GetBookCorrectionStatusParams
+  ): Promise<OtzariaResponse<GetBookCorrectionStatusResult>>;
 
   /**
    * Call a Host API method.

@@ -13,6 +13,23 @@ abstract class ReportMessages {
       'התוכנה נתקעה או נסגרה כנראה בגלל כונן נייד איטי. '
       'מומלץ להעביר את ההתקנה הניידת לכונן פנימי או לכונן מהיר יותר.';
 
+  static const linkTargetReview =
+      'ההצעה תישלח לצוות אוצריא לבדיקת יעד הקישור. השינוי ייבחן בידי עורך.';
+  static const linkTargetRequired =
+      'יש לציין יעד מדויק מוצע, עד 2000 תווים. אפשר לשמור טיוטה חלקית בכל עת.';
+  static const unreadableSavedReports =
+      'חלק מהדיווחים נשמרו במבנה שגרסה זו אינה יכולה לקרוא. הם נשמרו ללא שינוי; ניתן לגבות אותם ולפתוח בגרסה תואמת.';
+  static const reportQueueReadFailed =
+      'לא ניתן לקרוא את הדיווחים השמורים. נסו שוב; הדיווחים לא נמחקו.';
+  static const linkContextUnavailable =
+      'לא ניתן להכין דיווח לקישור הזה: פרטי המקור חורגים ממגבלות הדיווח או אינם תקינים.';
+  static const linkTargetOffline =
+      'הצעת הקישור נשמרת במלואה. לשליחה ממחשב אחר יש לייצא סקריפט שליחה; איסוף בעדכון אופליין דורש גרסה התומכת בהצעות קישור.';
+  static const linkDraftInvalid =
+      'פרטי הקישור בטיוטה אינם תקינים. הטיוטה נשמרה; יש לפתוח דיווח חדש מתוך הקישור.';
+  static const linkTargetNotSupported =
+      'השרת עדיין אינו תומך בהצעות ליעדי קישורים. הדיווח לא סומן כנשלח; ההצעה נשמרה וניתן לנסות שוב לאחר עדכון השרת.';
+
   // ── שליחה ישירה (DirectErrorReportService) ─────────────────────────────
 
   // "נקלט" ולא "אושר": הקליטה אינה הכרעה בתוכן הדיווח.
@@ -86,7 +103,6 @@ abstract class ReportMessages {
 
   static const String selectTextToReport =
       'יש לסמן טקסט או לבחור קטע לפני דיווח על טעות.';
-  static const String cannotOpenMailApp = 'לא ניתן לפתוח את תוכנת הדואר';
   static const String cannotOpenEditPage = 'לא ניתן לפתוח את עמוד העריכה.';
   static const String cannotIdentifyReportedBook =
       'לא ניתן לזהות את הספר לדיווח.';
@@ -135,6 +151,8 @@ abstract class ReportMessages {
   static const String removedFromQueue = 'הדיווח הוסר מהתור.';
   static const String deletedFromHistory = 'הדיווח נמחק מההיסטוריה.';
   static const String historyCleared = 'היסטוריית הדיווחים נוקתה.';
+  static const String historyExportSaved = 'היסטוריית הדיווחים נשמרה';
+  static const String historyExportFailed = 'שגיאה בייצוא היסטוריית הדיווחים';
   static const String pendingCleared = 'הדיווחים השמורים נמחקו.';
   static const String noPendingToSend = 'לא נמצאו דיווחים שמורים לשליחה.';
   static const String noPendingToExport = 'אין דיווחים שמורים לייצוא.';

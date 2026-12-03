@@ -1,9 +1,11 @@
-import 'package:otzaria/core/windowing/app_window_keys.dart';
 import 'dart:async';
 
 import 'package:flutter/widgets.dart';
+import 'package:otzaria/core/windowing/app_window_keys.dart';
 import 'package:otzaria/utils/text/text_manipulation.dart' as utils;
 import 'package:otzaria/text_book/utils/inline_notes_utils.dart';
+import 'package:otzaria/text_book/utils/book_note_report.dart';
+import 'package:otzaria/utils/ui/context_menu_utils.dart';
 import 'package:otzaria/text_book/repository/book_notes_repository.dart';
 import 'package:otzaria/text_book/models/book_notes.dart';
 import 'package:otzaria/divine_names/models/divine_name_spans.dart';
@@ -54,6 +56,10 @@ mixin PanelAnchorLinksMixin<T extends StatefulWidget> on State<T> {
   /// האם הקטע מדגיש את הציטוט המקושר ([Link.linkedAnchorStart]); אז גם בהערה.
   bool get highlightsLinkedAnchor => false;
 
+  /// גם סמני-האות של מפרש-על (שער הציון במשנה ברורה), ולא רק ציטוטי
+  /// הלינקר — כמו בצורת הדף, לפי "ציוני המפרשים" במפרשים.
+  bool get showsCommentatorAnchors => false;
+
   bool get hasPanelLinks =>
       _anchorLinks.isNotEmpty || _noteLinks.isNotEmpty || _hasStoredNotes;
 
@@ -99,6 +105,23 @@ mixin PanelAnchorLinksMixin<T extends StatefulWidget> on State<T> {
 
   Timer? _anchorHoverTimer;
 
+  bool isPanelBookNotePreviewUrl(String url) =>
+      url.startsWith('otzaria://book-note') ||
+      url.startsWith('otzaria://note-marker');
+
+  /// במגע, הקשה על סמן הערת שוליים פותחת את החלונית מיד.
+  void handleBookNoteTouchPreview(
+    String url,
+    Offset globalPosition, {
+    TextDisplayProfile? displayProfile,
+  }) => handleAnchorPreview(
+    url,
+    globalPosition,
+    onOpen: openPanelAnchor,
+    displayProfile: displayProfile,
+    hoverMode: false,
+  );
+
   // Flutter קורא ל-onExit של ספאן גם אחרי שהחלונית הוסרה מהעץ, וכבר אין context.
   AppWindowKeys? _anchorHoverWindow;
 
@@ -107,13 +130,13 @@ mixin PanelAnchorLinksMixin<T extends StatefulWidget> on State<T> {
     _anchorHoverGeneration++;
   }
 
-  /// ריחוף על ציטוט — תצוגה מקדימה אחרי השהיה, כמו בגוף הספר (ההשהיה מונעת
-  /// הבהובים כשהסמן רק חולף). [onOpen] — לחיצה על כותרת החלונית.
-  void handleAnchorHover(
+  /// תצוגה מקדימה. בריחוף מחכים מעט לפני הפתיחה כדי למנוע הבהוב.
+  void handleAnchorPreview(
     String url,
     Offset globalPosition, {
     required void Function(Link link) onOpen,
     TextDisplayProfile? displayProfile,
+    bool hoverMode = true,
   }) {
     _anchorHoverWindow = AppWindowKeys.of(context);
     LinkPreviewOverlay.cancelScheduledHide(_anchorHoverWindow);
@@ -126,26 +149,32 @@ mixin PanelAnchorLinksMixin<T extends StatefulWidget> on State<T> {
         : anchorLinkFromUrl(url);
     if (!isNoteMarker && !isBookNote && anchorLink == null) return;
     if (anchorLink != null) prefetchLinkPreview(anchorLink);
-    _anchorHoverTimer = Timer(AppTokens.hoverPreviewDelay, () async {
-      final lineIndex = int.tryParse(
-        Uri.tryParse(url)?.queryParameters['line'] ?? '',
-      );
+    final delay = hoverMode ? AppTokens.hoverPreviewDelay : Duration.zero;
+    _anchorHoverTimer = Timer(delay, () async {
+      final line = isNoteMarker ? noteMarkerLineFromUrl(url) : null;
       final link =
           anchorLink ??
-          await numberedNoteLinkFromUrl(url, [
-            for (final candidate in _noteLinks)
-              if (candidate.index1 == (lineIndex ?? -1) + 1) candidate,
-          ]);
+          (line == null
+              ? null
+              : await numberedNoteLinkFromUrl(url, [
+                  for (final candidate in _noteLinks)
+                    if (candidate.index1 == line + 1) candidate,
+                ]));
       if (!mounted || generation != _anchorHoverGeneration) return;
       if (link == null) {
-        _showBookNotePreview(url, globalPosition, displayProfile);
+        _showBookNotePreview(
+          url,
+          globalPosition,
+          displayProfile,
+          hoverMode: hoverMode,
+        );
         return;
       }
       LinkPreviewOverlay.show(
         context,
         link: link,
         globalPosition: globalPosition,
-        hoverMode: true,
+        hoverMode: hoverMode,
         displayProfile: displayProfile,
         onOpen: () {
           LinkPreviewOverlay.dismiss(window: _anchorHoverWindow);
@@ -158,8 +187,9 @@ mixin PanelAnchorLinksMixin<T extends StatefulWidget> on State<T> {
   void _showBookNotePreview(
     String url,
     Offset globalPosition,
-    TextDisplayProfile? displayProfile,
-  ) {
+    TextDisplayProfile? displayProfile, {
+    required bool hoverMode,
+  }) {
     final lineIndex = int.tryParse(
       Uri.tryParse(url)?.queryParameters['line'] ?? '',
     );
@@ -171,6 +201,7 @@ mixin PanelAnchorLinksMixin<T extends StatefulWidget> on State<T> {
     final lineNotes = _targetNotes.notesAt(lineIndex);
     if (lineNotes.isEmpty) return;
     final String? note;
+    var reportUrl = url;
     if (url.startsWith('otzaria://book-note')) {
       note = inlineNoteFromPreviewUrl(
         const [],
@@ -180,6 +211,10 @@ mixin PanelAnchorLinksMixin<T extends StatefulWidget> on State<T> {
       );
     } else {
       final match = numberedBookNoteFromUrl(url, lineNotes);
+      if (match != null) {
+        reportUrl =
+            'otzaria://book-note?line=$lineIndex&note=${lineNotes.indexOf(match)}';
+      }
       note = match == null
           ? null
           : BookNotes.toInlineHtml(
@@ -192,10 +227,25 @@ mixin PanelAnchorLinksMixin<T extends StatefulWidget> on State<T> {
             );
     }
     if (note == null) return;
+    final bookNotes = _targetNotes;
+    final link = anchorSourceLink;
+    late final reportTarget = bookNotePreviewReportTarget(
+      const [],
+      reportUrl,
+      bookNotes: bookNotes,
+    );
+    late final reportBook = ContextMenuUtils.bookNoteReportBookForLink(link);
     LinkPreviewOverlay.showContent(
       context,
       globalPosition: globalPosition,
-      hoverMode: true,
+      hoverMode: hoverMode,
+      additionalSelectionActions: (previewContext, selectedText) =>
+          ContextMenuUtils.bookNotePreviewReportActions(
+            context: previewContext,
+            book: reportBook,
+            target: reportTarget,
+            selectedText: selectedText,
+          ),
       contentBuilder: (_) => InlineBookNotePreviewContent(
         content: note!,
         displayProfile: displayProfile,
@@ -207,32 +257,42 @@ mixin PanelAnchorLinksMixin<T extends StatefulWidget> on State<T> {
   /// גוף ההערה [note] (מיקום ב-`notesAt`) של שורה [lineIndex] בקטע, עם חלקי
   /// הציטוטים שבו — ה-href מפנה לאותה רשימה כמו בשורה.
   String _noteBodyWithAnchors(int lineIndex, int note, String body) {
-    final notes = _targetNotes.notesAt(lineIndex);
-    final anchors = _anchorsAt(lineIndex);
-    var html = !anchorLinksEnabled || anchors.isEmpty
-        ? body
-        : injectLinkAnchorMarkers(
-            rawLine: body,
-            anchorLinks: anchors,
-            styleIndexByCommentator: const {},
-            lineIndex: lineIndex,
-            rangesOnly: true,
-            notes: notes,
-            note: note,
-          );
-    if (highlightsLinkedAnchor && lineIndex == anchorSourceLink.index2 - 1) {
-      final linked = linkedAnchorSpan(note: note);
-      if (linked != null) {
-        html = wrapVisibleRange(
-          html: html,
-          start: linked.start,
-          end: linked.end!,
-          openTag: '<span class="link-anchor-range">',
-          closeTag: '</span>',
-        );
+    return _decorateLineAnchors(body, lineIndex, note: note);
+  }
+
+  String _decorateLineAnchors(String body, int lineIndex, {int? note}) {
+    String decorate(String html) {
+      if (note == null) {
+        html = injectDivineNameMarkers(html, _targetNames, lineIndex);
       }
+      final linked = lineIndex == anchorSourceLink.index2 - 1
+          ? linkedAnchorSpan(note: note)
+          : null;
+      if (linked == null) return html;
+      return wrapVisibleRange(
+        html: html,
+        start: linked.start,
+        end: linked.end!,
+        openTag: '<span class="link-anchor-range">',
+        closeTag: '</span>',
+      );
     }
-    return html;
+
+    final anchors = _anchorsAt(lineIndex);
+    if (!anchorLinksEnabled || !_targetNotesLoaded || anchors.isEmpty) {
+      return decorate(body);
+    }
+    return injectLinkAnchorMarkers(
+      rawLine: body,
+      anchorLinks: anchors,
+      styleIndexByCommentator: anchorStyleIndexByCommentator(anchors),
+      lineIndex: lineIndex,
+      rangesOnly: !showsCommentatorAnchors,
+      notes: _targetNotes.notesAt(lineIndex),
+      note: note,
+      decorateBeforePointMarkers: decorate,
+      splitRangesAtPointMarkers: showsCommentatorAnchors,
+    );
   }
 
   void _openNoteAnchor(String url) {
@@ -249,6 +309,7 @@ mixin PanelAnchorLinksMixin<T extends StatefulWidget> on State<T> {
   /// בטקסט השמור ([note] null) או בגוף ההערה [note]; null עד שההערות נטענו
   /// או כשאין לו חלק שם.
   LinkAnchorSpan? linkedAnchorSpan({int? note}) {
+    if (!highlightsLinkedAnchor) return null;
     final start = anchorSourceLink.linkedAnchorStart;
     final end = anchorSourceLink.linkedAnchorEnd;
     if (start == null || end == null || end <= start) return null;
@@ -341,7 +402,7 @@ mixin PanelAnchorLinksMixin<T extends StatefulWidget> on State<T> {
       for (final link in cached.anchored)
         if (link.index1 >= line &&
             link.index1 <= (anchorSourceLink.index2End ?? line) &&
-            _hasRangeSpan(link))
+            (showsCommentatorAnchors || _hasRangeSpan(link)))
           link,
     ];
     final nextNotes = numberedNoteLinks([
@@ -397,18 +458,7 @@ mixin PanelAnchorLinksMixin<T extends StatefulWidget> on State<T> {
   ];
 
   String _injectLineLinks(String rawLine, int lineIndex) {
-    final anchors = _anchorsAt(lineIndex);
-    final html = anchors.isEmpty || !_targetNotesLoaded
-        ? rawLine
-        : injectLinkAnchorMarkers(
-            rawLine: rawLine,
-            anchorLinks: anchors,
-            styleIndexByCommentator: const {},
-            lineIndex: lineIndex,
-            rangesOnly: true,
-            notes: _targetNotes.notesAt(lineIndex),
-          );
-    final marked = injectDivineNameMarkers(html, _targetNames, lineIndex);
+    final marked = _decorateLineAnchors(rawLine, lineIndex);
     if (!anchorLinksEnabled) return marked;
     final lineNotes = _targetNotes.notesAt(lineIndex);
     var result = lineNotes.isEmpty
@@ -520,8 +570,10 @@ class _PanelAnchoredTextState extends State<PanelAnchoredText>
       onAnchorHover: !hasPanelLinks
           ? null
           : (url, position) =>
-                handleAnchorHover(url, position, onOpen: _navigateTo),
+                handleAnchorPreview(url, position, onOpen: _navigateTo),
       onAnchorHoverExit: !hasPanelLinks ? null : handleAnchorHoverExit,
+      onTouchPreview: !hasPanelLinks ? null : handleBookNoteTouchPreview,
+      touchPreviewFilter: isPanelBookNotePreviewUrl,
     );
   }
 }

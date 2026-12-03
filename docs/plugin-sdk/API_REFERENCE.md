@@ -65,6 +65,8 @@
 | `bookmarks.remove` | קלט | קלט | קלט | קלט |
 | `search.fullText` | ✗ (ראה הערה) | ✓ | — | — |
 | `search.query` | ✓ | ✓ | ✓ | ✓ |
+| `semantic.nearest` | ✓ | ✓ | ✓ | ✓ |
+| `semantic.getCoveredBooks` | ✓ | ✓ | ✓ | ✓ |
 | `library.getBookContent` | ✗ | ✗ | ✓ | — |
 | `library.getBookToc` | ✗ | ✗ | ✓ | — |
 | `library.getBookAltToc` | ✗ | ✗ | ✓ | — |
@@ -228,6 +230,7 @@ if (response.success) {
 | `error.payload_too_large` / `error.section_too_large` | `too_large` | הקלט או הקטע גדולים מדי |
 | `error.unknown_method` | `unsupported` | ה-method אינו קיים במארח הזה — איות שגוי, או API חדש מ-`minAppVersion` שהוצהר |
 | `error.unavailable` | `unsupported` | ה-API קיים אך אינו זמין בהקשר הנוכחי (אין טאב קריאה פעיל, שירות כבוי) |
+| `error.preempted` | `conflict` | המשתמש הריץ חיפוש באוצריא, והוא קדם לפעולה של התוסף; אפשר לנסות שוב (`retryable: true`) |
 | `error.unsupported_context` / `error.unsupported_layer` | `unsupported` | ההקשר או השכבה אינם נתמכים לפעולה הזו |
 | `error.internal` | `internal` | שגיאה פנימית בצד אוצריא |
 
@@ -276,6 +279,7 @@ if (response.success) {
 | `library.resolveBooks` | 0.9.97 |
 | `library.resolveCategoryPaths` | 0.9.97 |
 | `library.listRecentBooks` | 0.9.89 |
+| `library.listAttachedDatabases` | 0.9.99 |
 | `library.getBookContent` | 0.9.89 |
 | `library.getBookToc` | 0.9.89 |
 | `library.listBookAltStructures` | 0.9.96 |
@@ -292,6 +296,7 @@ if (response.success) {
 | `library.setProviderBooks` | 0.9.98 |
 | `network.fetchStream` | 0.9.97 |
 | `network.download` | 0.9.93 |
+| `network.cancelDownload` | 0.9.99 |
 | `network.fetchFile` | 0.9.98.1 |
 | `search.fullText` | 0.9.89 |
 | `search.query` | 0.9.97 |
@@ -299,6 +304,11 @@ if (response.success) {
 | `search.setFieldText` | 0.9.98.1 |
 | `search.setFieldActionState` | 0.9.98.1 |
 | `search.endFieldSession` | 0.9.98.1 |
+| `semantic.getStatus` | 0.9.99 |
+| `semantic.countTokens` | 0.9.99 |
+| `semantic.embed` | 0.9.99 |
+| `semantic.nearest` | 0.9.99 |
+| `semantic.getCoveredBooks` | 0.9.99 |
 | `reader.openBook` | 0.9.89 |
 | `reader.openBookAtRef` | 0.9.89 |
 | `reader.printRange` | 0.9.98.1 |
@@ -312,6 +322,7 @@ if (response.success) {
 | `reader.closeTab` | 0.9.97 |
 | `reader.activateTab` | 0.9.97 |
 | `reader.getSelection` | 0.9.89 |
+| `reader.copySelection` | 0.9.99 |
 | `reader.getActiveCommentators` | 0.9.97 |
 | `reader.setActiveCommentators` | 0.9.97 |
 | `reader.getPageShapeLayout` | 0.9.97 |
@@ -373,7 +384,12 @@ if (response.success) {
 | `ui.printFile` | 0.9.98.1 |
 | `ui.exportPdf` | 0.9.97 |
 | `ui.setUnsavedChanges` | 0.9.97 |
+| `ui.setTabInfo` | 0.9.99 |
+| `ui.setFullscreen` | 0.9.99 |
+| `ui.isSaferModeActive` | 0.9.99 |
+| `ui.verifySaferMode` | 0.9.99 |
 | `fs.extractZip` | 0.9.93 |
+| `fs.extractZstd` | 0.9.99 |
 | `fs.deleteFile` | 0.9.93 |
 | `fs.pickUserFile` | 0.9.94 |
 | `fs.resolveFileUrl` | 0.9.94 |
@@ -397,6 +413,7 @@ if (response.success) {
 | `feedback.sendEmail` | 0.9.89 |
 | `feedback.report` | 0.9.97 |
 | `feedback.submitBookCorrection` | 0.9.98.1 |
+| `feedback.getBookCorrectionStatus` | 0.9.99 |
 | `feedback.hasReporterEmail` | 0.9.97 |
 | `history.list` | 0.9.89 |
 | `history.listSearches` | 0.9.89 |
@@ -490,25 +507,28 @@ const { data } = await Otzaria.call('app.getTheme');
 //     lineHeight:             1.5,
 //     commentatorsFontFamily: "NotoRashiHebrew",
 //     commentatorsFontSize:   22,
-//     uiFontFamily:           "Rubik",           // גופן הממשק — כפתורים ותפריטים
+//     uiFontFamily:           "Rubik",           // גופן ממשק לתאימות (0.9.97); מארח ישן בלי uiFont
 //     uiFont:                 "'Segoe UI', …, system-ui, sans-serif", // גופן הממשק של אוצריא עצמה (0.9.99)
 //   },
 //   // מ-0.9.99 — אופציונליים, חסרים במארח ישן:
-//   surfaces: { reader: "#...", panel: "#...", card: "#...", topBar: "#..." },
+//   surfaces: { reader: "#...", panel: "#...", card: "#...", topBar: "#...",
+//               regionBorder: "#..." | null,   // קו בין אזורים: רק ב"לבן" בבהיר
+//               warning: "#...", onWarning: "#...",
+//               warningContainer: "#...", onWarningContainer: "#..." },
 //   radius:   8,
 //   spacing:  { "2xs": 2, xs: 4, sm: 8, smd: 12, md: 16, lg: 24, xl: 32 },
 //   density:  { compact: false, topBarHeight: 56, fieldHeight: 48 }
 // }
 ```
 
-> **משטחים, ריווח וצפיפות (מ-0.9.99):** `surfaces` הם רקעי המסכים של אוצריא כפי שהם מצוירים בפועל. במצב כהה רקע הלוח אינו אף תפקיד של `colorScheme`, ולכן תוסף שרוצה להיראות כמו מסך כלים מקורי צובע את הטאב ב-`surfaces.panel` ואת פס הכותרת ב-`surfaces.topBar`. `density` משקף את ההגדרה "צפיפות ממשק", ו-`theme.changed` נשלח גם כשהיא משתנה. כל השדות האלה נוספו בלי לשנות שדה קיים, ולכן תוסף שמשתמש בהם צריך ערך ברירת מחדל למארח ישן, או `minAppVersion` של `0.9.99`.
+> **משטחים, ריווח וצפיפות (מ-0.9.99):** `surfaces` הם רקעי המסכים של אוצריא כפי שהם מצוירים בפועל. במצב כהה רקע הלוח אינו אף תפקיד של `colorScheme`, ולכן תוסף שרוצה להיראות כמו מסך כלים מקורי צובע את הטאב ב-`surfaces.panel` ואת פס הכותרת ב-`surfaces.topBar`. `surfaces.regionBorder` הוא הקו הדק בין אזורים שאוצריא מציירת בערכת "לבן" בבהיר (שבה פס הכותרת והגוף כמעט באותו לבן), ו-`null` בכל ערכה אחרת. `surfaces.warning`, `onWarning`, `warningContainer` ו-`onWarningContainer` הם צבעי האזהרה של האפליקציה (שבב ובאנר אזהרה). `density` משקף את ההגדרה "צפיפות ממשק", ו-`theme.changed` נשלח גם כשהיא משתנה. כל השדות האלה נוספו בלי לשנות שדה קיים, ולכן תוסף שמשתמש בהם צריך ערך ברירת מחדל למארח ישן, או `minAppVersion` של `0.9.99`.
 
 הצבעים הם **Material Design 3 Color Roles** בפורמט hex RGB (`#rrggbb`).
 ראה [DESIGN_GUIDE.md](DESIGN_GUIDE.md) להסבר מלא על השימוש בהם.
 
 > **`surfaceContainerHigh` — רקע פס הכותרת שלך.** התוסף נפתח כטאב קריאה ואוצריא אינה מציירת כותרת מעל ה-WebView; שם התוסף חייב להופיע בפס עליון קבוע בצבע הזה, כדי שיתיישר עם הסרגל העליון של מסכי הספרים. ראה [DESIGN\_GUIDE.md § סרגל כותרת התוסף](DESIGN_GUIDE.md#סרגל-כותרת-התוסף-top-bar).
 
-> **גופנים מוטמעים אוטומטית:** כל הגופנים המובנים של אוצריא (`FrankRuhlCLM`, `TaameyDavidCLM`, `Shofar`, `NotoRashiHebrew`, `KeterYG`, `NotoSerifHebrew`, `Tinos`, `Rubik`, `TaameyAshkenaz`) נטענים ב-WebView של התוסף כ-`@font-face` עוד לפני ה-`plugin.boot`, ואיתם גם גופן מערכת שהמשתמש בחר בהגדרות. אין צורך לארוז קבצי גופן — מספיק `font-family: 'FrankRuhlCLM', serif;`. כל משפחה נשלחת עם ה-face הבולד האמיתי שלה (או עם טווח משקלים בגופן משתנה), כך ש-`font-weight: bold` מקבל ציור אות אמיתי ולא עיבוי מלאכותי. לממשק עצמו השתמש ב-`uiFontFamily` ולא בגופן הקריאה — גופן ספרים בכפתור בן 12px נראה מטושטש.
+> **גופנים מוטמעים אוטומטית:** כל הגופנים המובנים של אוצריא (`FrankRuhlCLM`, `TaameyDavidCLM`, `Shofar`, `NotoRashiHebrew`, `KeterYG`, `NotoSerifHebrew`, `Tinos`, `Rubik`, `TaameyAshkenaz`) נטענים ב-WebView של התוסף כ-`@font-face` עוד לפני ה-`plugin.boot`, ואיתם גם גופן מערכת שהמשתמש בחר בהגדרות. אין צורך לארוז קבצי גופן — מספיק `font-family: 'FrankRuhlCLM', serif;`. כל משפחה נשלחת עם ה-face הבולד האמיתי שלה (או עם טווח משקלים בגופן משתנה), כך ש-`font-weight: bold` מקבל ציור אות אמיתי ולא עיבוי מלאכותי. לממשק עצמו השתמש ב-`typography.uiFont` (גופן הממשק של אוצריא, מ-0.9.99; ב-CSS `var(--font-ui)`), ובמארח ישן ב-`uiFontFamily` (Rubik), ולא בגופן הקריאה — גופן ספרים בכפתור בן 12px נראה מטושטש.
 
 ### `app.getLocale`
 מחזיר את שפת הממשק שבחר המשתמש (או שפת המערכת, בזיהוי אוטומטי) ואת כיוון
@@ -805,7 +825,7 @@ const hebrew = data.families.filter(f => f.scripts.includes('hebrew'));
 | שדה | טיפוס | הסבר |
 |---|---|---|
 | `families` | array | המשפחות המותקנות, ממוינות לפי שם. כל שם מופיע פעם אחת. |
-| `platform` | string | הפלטפורמה, למשל `windows`. |
+| `platform` | string | הפלטפורמה, למשל `windows`, `macos`, `linux`. |
 
 כל פריט ב-`families`:
 
@@ -815,7 +835,7 @@ const hebrew = data.families.filter(f => f.scripts.includes('hebrew'));
 | `scripts` | string[] | מתוך `latin` `hebrew` `arabic` `cyrillic` `greek` `cjk` `thai` `symbol`. משפחה מרובת-שפות נושאת כמה. |
 | `monospace` | boolean | `true` לגופן ברוחב קבוע, למשל `Consolas`. |
 
-פלטפורמה שאין בה מימוש מחזירה `families: []` — זו אינה שגיאה, ועליכם ליפול חזרה למדיניות התחליפים שלכם.
+ב-Windows הרשימה מ-GDI. ב-macOS ובלינוקס היא מהסורק של אוצריא (קבצי `.ttf`/`.otf` ואוספי `.ttc`/`.otc` בתיקיות הגופנים): כל face באוסף נחשב משפחה בנפרד; `scripts` נגזר מכיסוי ה-cmap של אותו face, ו-`monospace` מטבלת `post`. גופני `.dfont` (macOS ישנים) אינם נסרקים. ב-Android מוחזר `families: []` — זו אינה שגיאה, ועליכם ליפול חזרה למדיניות התחליפים שלכם. ב-iOS הרשימה כוללת רק גופנים שהמשתמש ייבא כקובץ (ttf/otf/ttc/otc, בתיקיית האפליקציה); גופני המערכת של iOS אינם ברשימה ואינם ניתנים לתוספים (אין בתים).
 
 שתי מגבלות ב-Windows, שנובעות מ-GDI עצמו:
 
@@ -1018,6 +1038,30 @@ const { data } = await Otzaria.call('library.listRecentBooks');
 // [{ bookId: "בראשית", title: "בראשית", ref: "פרק א" }, ...]
 ```
 
+### `library.listAttachedDatabases`
+**הרשאה:** `library.books.read` · **מגרסה:** 0.9.99
+
+צילום מטא־נתונים של כל המסדים המצורפים המוגדרים, לפי סדר העדיפות השמור,
+כולל מסדים מוסתרים מעץ הספרייה ומסדים שאינם זמינים כרגע. התשובה כוללת מטא־נתונים בלבד, ללא נתיבים, כתובות עדכון או תוכן ספרים.
+הקריאה אינה פותחת מסד, ממתינה לטעינת הקטלוג, סורקת תיקיות או מתחילה בדיקת עדכון.
+
+```javascript
+const { data } = await Otzaria.call('library.listAttachedDatabases');
+// [{ slug: "my-library", displayName: "הספרייה שלי", dbVersion: "42",
+//    status: "ok", updateAvailable: null }]
+```
+
+| שדה | משמעות |
+|---|---|
+| `slug` | מזהה הספרייה כפי שנשמר בהגדרה. הוא ייחודי בין רשומות במצב `ok` ועשוי להופיע גם ברשומות במצבים אחרים. |
+| `displayName` | השם שמוצג למשתמש. |
+| `dbVersion` | מחרוזת הגרסה מהבדיקה האחרונה של המסד, או `null` אם אינה ידועה. |
+| `status` | המצב האחרון שנבדק: `ok`, `unreachable`, `invalid` או `duplicateSlug`. |
+| `updateAvailable` | מצב העדכון השמור: `true` כשקיימת הצעת עדכון, גם בזמן התקנה או אחרי כשל ששמר את ההצעה; `false` אחרי בדיקה שהמסד מעודכן או אחרי התקנת עדכון מוצלחת; `null` כשלא ידוע — לפני בדיקה, בזמן בדיקה או אחרי כשל ללא הצעה. |
+
+הערכים הם מהבדיקה האחרונה. כשאין מצב עדכון שמור התואם למסד ולגרסה הרשומים, מוחזר `null` (המצב אינו ידוע).
+כל קריאה מקבלת צילום חדש של המצב באותו רגע; אין כאן פעולה לצירוף, עדכון או הסרת מסד.
+
 ### `library.getTree`
 **הרשאה:** `library.books.read`
 
@@ -1125,6 +1169,19 @@ const { data } = await Otzaria.call('library.getBookContent', {
   [האזהרה](#rawdivinenames--טקסט-כפי-שנשמר) לפני שימוש.
 - `textReaderDisplay: true` (קורא משובץ בלבד) — פרופיל התצוגה של הכרטיסייה,
   כולל החלפת שאר השמות; ראו [DEFAULT_TEXT_READER.md](DEFAULT_TEXT_READER.md).
+
+**טעינת ספרים רבים:** הקריאה הראשונה לספר טוענת אותו כולו, והקריאות הבאות
+לאותו ספר מגיעות מהמטמון. בתור יש שני מקומות משותפים, ותוסף שאין לו
+טעינה פעילה יכול להתחיל מיד כל עוד רצות פחות מארבע טעינות בסך הכול. טעינה
+שנמשכת 30 שניות מפנה מקום בתור וממשיכה להיספר בתקרה. התוסף שלה ממתין
+לסיומה לפני שיתחיל טעינה נוספת.
+
+- `error.timeout` — הטעינה לא התחילה בזמן. אפשר לנסות שוב.
+- `error.unavailable` — הדף נסגר או נטען מחדש בזמן שהבקשה המתינה בתור.
+
+טענו ספרים שלמים ברצף, או לכל היותר שניים-שלושה במקביל. `Promise.all` על
+מאות ספרים לא מאיץ את הטעינה, ובקשות שממתינות יותר מדי מקבלות `error.timeout`.
+חלקים של אותו ספר אפשר לבקש במקביל.
 
 ### `library.getBookToc`
 **הרשאה:** `library.content.read`
@@ -1368,6 +1425,23 @@ const { data } = await Otzaria.call('library.getCommentators', {
   `rawDivineNames: true` מחזיר אותו כפי שנשמר (⚠️ [האזהרה](#rawdivinenames--טקסט-כפי-שנשמר)).
   ערך שאינו בוליאני נדחה ב-`error.invalid_params` גם בלי `includeAnchors`.
   `targetHeRef` ו-`targetTitle` הם מפתחות ונשארים תמיד כפי שנשמרו.
+- `direction` (מ-0.9.99) — `'outgoing'` (ברירת המחדל: התשובה הרגילה, בלי שינוי),
+  `'incoming'` או `'both'`. `'incoming'` מחזיר את הקישורים שספרים אחרים שומרים
+  **אל** שורות החלון — למשל מסורת הש"ס שנשמרה רק בצד השני — כפי שנשמרו: בסוג
+  החיבור המקורי ובלי סינוני התצוגה של הממשק. כל רשומה נכנסת היא הקישור
+  השמור: `sourceTitle`/`sourceLine`/`sourceLineEnd`/`sourceHeRef` — הספר
+  והשורה ששומרים אותו, `sourceSource` ו-`sourceCategoryId` — זהות הספר (כמו
+  `targetSource`/`targetCategoryId` ביוצאים, כך שספרים שווי-שם ממסדים שונים
+  נבדלים), `targetLine` — השורה בחלון. קישור לטווח מופיע בכל שורת יעד מכוסה בחלון.
+  `connectionTypes`, `targetTitles`
+  ו-`targetTitlePrefixes` חלים בנכנסים על הספר האחר (`sourceTitle`);
+  `includeAnchors` אינו חל עליהם. הקישורים הנכנסים נקראים מהמסד של הספר עצמו
+  (הרשמי או המסד המצורף); קישורי-משתמש וקישורים בין מסדים אינם נכללים בהם.
+  `'both'` — היוצאים ואחריהם הנכנסים, ובכל רשומה `direction`. קישור הפניה
+  שהממשק מציג גם בצד השני עשוי להופיע בה פעמיים: פעם כיוצא (כפי שהוא מוצג
+  בספר) ופעם כנכנס (כפי שנשמר). המגבלות (חלון, 2,000 רשומות, `truncated`) חלות
+  על התשובה כולה. ערך אחר: `error.invalid_params`. גרסה קודמת מתעלמת מהפרמטר
+  ומחזירה יוצאים — רשומה בלי `direction` היא יוצאת.
 
 ```javascript
 const { data } = await Otzaria.call('library.getLinks', {
@@ -1394,6 +1468,22 @@ const { data } = await Otzaria.call('library.getLinks', {
 //     anchor: { start: 4, end: 9, label: "א" }  // רק עם includeAnchors
 //   }]
 // }
+```
+
+```javascript
+// direction: 'incoming' — מסורת הש"ס שמצביעה אל הדף
+const { data } = await Otzaria.call('library.getLinks', {
+  bookId: 'שבת', startLine: 120, endLine: 140,
+  direction: 'incoming', connectionTypes: ['MESORAT_HASHAS']
+});
+// { truncated: false,
+//   links: [{
+//     direction: "incoming",
+//     sourceTitle: "עירובין", sourceLine: 210, sourceLineEnd: null,
+//     sourceHeRef: "עירובין יג, ב", sourceSource: "o", sourceCategoryId: 31,
+//     targetLine: 131,           // השורה בחלון
+//     connectionType: "MESORAT_HASHAS", isCommentary: false
+//   }] }
 ```
 
 ### `library.getLineNotes`
@@ -1686,6 +1776,69 @@ if (folder.success && folder.data.path) {
 `error.forbidden` (URL לא ברשימת ההיתר, או `destPath` מחוץ לתיקייה מאושרת),
 `error.invalid_params` (URL חסר/לא תקין), `error.internal` (כשל הורדה).
 
+#### התקדמות וביטול (מגרסה 0.9.99)
+
+`downloadId` הוא פרמטר אופציונלי של `network.download`: מזהה בן 1–64 אותיות
+לטיניות, ספרות, `_` או `-`, ייחודי בין ההורדות הפעילות **במופע הקורא**.
+התשובה נשארת `{ path, filename }`; קריאה ללא מזהה ממשיכה לעבוד כמו קודם.
+מזהה פעיל כפול נדחה ב־`error.invalid_params`.
+
+רק המופע שהתחיל את הקריאה מקבל `network.downloadProgress`:
+
+```ts
+{ downloadId: string, receivedBytes: number, totalBytes: number | null,
+  state: 'downloading' | 'completed' }
+```
+
+האירוע הראשון כולל את נקודת ההתחלה; ב־resume היא כוללת את הקידומת השמורה
+שאומתה. `totalBytes` הוא `null` כשהשרת אינו מספק גודל. אם השרת מתחיל מחדש
+במקום להמשיך, מונה ההתקדמות חוזר לאפס. עדכוני ביניים מאוחדים לעד כעשרה
+בשנייה; יש גם עדכון סיום. בייטים שהתקבלו עדיין אינם הבטחה להצלחת הקובץ:
+`completed` מופיע אחרי כתיבה ואימות, ותוצאת ה־RPC היא תוצאת הפעולה.
+כשל במסירת אירוע הסיום אינו הופך קובץ שכבר הושלם לכשל; יש להסתמך על תשובת
+ה־RPC גם אם אירוע זה לא הגיע.
+
+```javascript
+const downloadId = crypto.randomUUID();
+const onProgress = event => {
+  if (event.downloadId === downloadId) updateProgress(event);
+};
+Otzaria.on('network.downloadProgress', onProgress);
+try {
+  const result = await Otzaria.call('network.download', {
+    url, destPath, resume: true, downloadId
+  });
+  if (result.success) showDownloadedFile(result.data);
+} finally {
+  Otzaria.off('network.downloadProgress', onProgress);
+}
+// בפעולת הביטול של הממשק, בזמן שההורדה פעילה:
+// await Otzaria.call('network.cancelDownload', { downloadId });
+```
+
+הסרת הדף או סגירת המופע מבטלות את ההורדות שלו. מזהה במופע אחר, גם של אותו
+תוסף, אינו מזוהה כאן ואינו ניתן לביטול. אין אירוע שידור לכל התוספים ואין
+צורך בהרשאת `events.subscribe` נוספת, לרבות
+`events.subscribe:network.downloadProgress`: מספיק לרשום מאזין באמצעות
+`Otzaria.on('network.downloadProgress', handler)` לפני תחילת ההורדה.
+הרשאות הרשת והנתיב של ההורדה עצמה נשארות כמתואר לעיל.
+סגירת הדף או שלילת הגישה שומרות את קוד `error.unavailable` של ה־API הקיים.
+
+### `network.cancelDownload`
+**מגרסה:** 0.9.99 · **הרשאה:** אין הרשאה נוספת — אפשר לבטל רק פעולה של המופע הקורא.
+
+פרמטר: `{ downloadId }`. תשובה: `{ cancelled: boolean }`. `true` אומר שבקשת
+הביטול התקבלה לפעולה פעילה; הבטחת `network.download` המקורית תסתיים
+ב־`error.cancelled`. מזהה לא פעיל, ביטול חוזר או פעולה שכבר השלימה כתיבה
+ואימות מחזירים `false`. ביטול לאחר גבול הסיום אינו מוחק את הקובץ המוכן.
+קריאת ביטול תקינה זמינה גם כשהתוסף מיצה את מכסת קריאות ה־RPC; בדיקת ה־nonce
+והבעלות על הפעולה עדיין נאכפות.
+
+ללא `resume`, כשל וביטול מנקים את הקובץ החלקי. עם `resume: true`, נשמר רק
+חלקי שעומד בכללי ה־ETag החזק וגבולות הטווח הקיימים, כדי שאפשר יהיה להמשיך
+אותו בקריאה הבאה. יש להמתין לסיום ההבטחה המקורית לפני ניסיון חדש לאותו נתיב;
+בעלות על מזהה פעולה אינה נעילת קובץ משותפת בין חלונות.
+
 ### `network.fetchFile`
 **הרשאה:** `network.access` ליעד אינטרנט, `network.localhost` ליעד מקומי (מאוצריא גרסה 0.9.98.1 ואילך אחת אינה מחליפה את השנייה) · **מגרסה:** 0.9.98.1
 
@@ -1812,16 +1965,17 @@ for await (const chunk of chunks) {
 | פרמטר | ברירת מחדל | משמעות |
 |-------|-----------|--------|
 | `query` | — (חובה) | מחרוזת החיפוש |
+| `regex` | `false` | `true` = `query` הוא רג'קס עטוף `/…/` (עד 300 תווים), והוא עובר למנוע כמו שהוא, כמו בחיפוש `/…/` של האפליקציה. בלעדיו השאילתה מנוקה כטקסט רגיל. רק עם `mode: 'exact'`; רג'קס לא תקין, וכל שילוב עם `negativeQuery`, `options`, `wordOptions`, `alternativeWords`, `customSpacing`, `distance`, `proximityScope`, `wordMatchMode`, `wordMatchCount`, `anyOrder` או המקבילים השליליים, מחזירים `error.invalid_params` |
 | `negativeQuery` | `''` | מילים ש**לא** יופיעו בתוצאה |
 | `mode` | `'exact'` | `'exact'` מדויק, `'advanced'` מתקדם (אפשרויות/חלופות/מרווחים), `'fuzzy'` מקורב (מרחק עריכה) |
 | `limit` / `offset` | `50` / `0` | דפדוף. `limit` נחתך ל-500, ו-`offset + limit` הממשיים אינם יכולים לעלות על 10,000 |
-| `order` | `'relevance'` | `'relevance'` \| `'catalogue'` (סדר הספרייה) \| `'generation'` (סדר הדורות) |
+| `order` | `'relevance'` (ברג'קס `'catalogue'`) | `'relevance'` \| `'catalogue'` (סדר הספרייה) \| `'generation'` (סדר הדורות). ברג'קס חוצה רווחים נתמך רק `'catalogue'` |
 | `distance` | `0` | מספר המילים המותר בין מילות החיפוש; במצב `'fuzzy'` הטווח הוא 0–2 |
 | `proximityScope` | `'wordDistance'` | `'wordDistance'` מרווח מילים \| `'sameParagraph'` באותה פסקה \| `'sameSection'` תחת אותה כותרת |
 | `wordMatchMode` | `'all'` | `'all'` \| `'anyWord'` \| `'mostWords'` \| `'atLeast'` |
 | `wordMatchCount` | `2` | מספר המילים הנדרש; ניתן לשלוח רק עם `mode: 'advanced'` ו-`wordMatchMode: 'atLeast'` |
 | `anyOrder` (מגרסה 0.9.98.1) | `false` | `true` = אותו מרווח כמו בחיפוש לפי הסדר (`distance`), אבל המילים יכולות להופיע בכל סדר; חל גם על `negativeQuery` ואינו משפיע על שאילתה של מילה אחת. נדחה במצב `'fuzzy'`, עם `proximityScope` שאינו `'wordDistance'`, עם `wordMatchMode` שאינו `'all'` ועם `customSpacing` |
-| `grouping` | `'none'` | `'none'` \| `'sameSection'` (איחוד לפי סעיף) \| `'identicalText'` (איחוד טקסט זהה) |
+| `grouping` | `'none'` | `'none'` \| `'sameSection'` (איחוד לפי סעיף) \| `'identicalText'` (איחוד טקסט זהה). ברג'קס נתמך רק `'none'` |
 | `options` | `{}` | אפשרויות מילה שחלות על **כל** מילות השאילתה |
 | `wordOptions` | `{}` | אפשרויות פר-מילה במפתח `"{מילה}_{אינדקס}"`; גובר על `options` |
 | `alternativeWords` | `{}` | מילים חלופיות לפי אינדקס מילה: `{ "0": ["אהבת", "יאהב"] }` |
@@ -1829,6 +1983,9 @@ for await (const chunk of chunks) {
 | `negativeDistance`, `negativeProximityScope`, `negativeOptions`, `negativeWordOptions`, `negativeAlternativeWords`, `negativeCustomSpacing` | כמו החיוביים | אותם פרמטרים עבור `negativeQuery` |
 | `includeBookCounts` | `false` | להחזיר גם ספירת תוצאות לפי ספר |
 | `rawDivineNames` (מגרסה 0.9.98.1) | `false` | `true` = `text` של התוצאות עם שם הוי"ה כפי שנשמר. ⚠️ ראו [האזהרה](#rawdivinenames--טקסט-כפי-שנשמר) |
+
+ברג'קס חוצה רווחים המנוע שומר עד 100,000 שורות תואמות. שאילתה שחורגת
+ממגבלות העבודה של המנוע מסומנת ב-`truncated`.
 
 **היקף החיפוש** (ניתן לשלב; ריק = כל הספרייה):
 
@@ -1846,9 +2003,11 @@ for await (const chunk of chunks) {
 
 **פלט — `AsyncIterable` של chunks**
 
-הקריאה אינה מחזירה `Promise` ואינה ממתינה לכל התוצאות. משתמשים ב־`for await`;
-הפסקת הלולאה (`break` או `return`) מבטלת את החיפוש בצד אוצריא. ה־chunk הראשון
-נושא את הספירות, והבאים נושאים עד 50 תוצאות כל אחד.
+משתמשים ב־`for await` כדי לקבל תוצאות בהדרגה. הפסקת הלולאה
+(`break` או `return`) מבטלת את החיפוש בצד אוצריא. כל chunk
+נושא עד 50 תוצאות. ברג'קס חוצה רווחים התוצאות עשויות להגיע לפני הספירה.
+במנות האלה `total` הוא `null`, והמנה של הספירה מגיעה בסיום הסריקה.
+ברוב החיפושים הספירות מגיעות במנה הראשונה.
 
 > **צרכן איטי קוטע את הזרם.** ה-SDK מחזיק תור של 256 chunks; אם הלולאה אינה
 > מדביקה את הקצב, הזרם נכשל עם `Stream consumer is too slow` והחיפוש מבוטל.
@@ -1870,7 +2029,7 @@ for await (const chunk of chunks) {
     merged: [{ id, type, bookId, source, book, categoryPath, reference, index }]
                             // רק כשיש איחוד; לכל אח זהות וקטגוריה מלאות
   }],
-  total: 812,             // סך ההתאמות; זמין מה-chunk הראשון
+  total: 812,             // סך ההתאמות, או null עד שהספירה זמינה
   groupCount: null,       // מספר הקבוצות כש-grouping פעיל, אחרת null
   truncated: false,       // true = שאילתה רחבה מדי, התוצאות והספירה חלקיות
   limit: 100, offset: 0,
@@ -1999,6 +2158,179 @@ await Otzaria.call('search.endFieldSession', { sessionId, submit: true });
 התוסף מקבל `search.fieldAction.ended` עם `reason: 'plugin'`. אם השדה מכיל
 `://`, הגשה נדחית ב-`error.invalid_params` גם אם התוסף לא כתב טקסט; אפשר לסיים
 את הסשן ללא הגשה. Enter של המשתמש ממשיך לעבוד כרגיל.
+
+---
+
+## semantic.* - חיפוש חכם (לפי משמעות)
+
+מגרסה 0.9.99. **הרשאה:** `search.semantic.read`.
+
+המודל והווקטורים שאוצריא מורידה לחיפוש החכם, לכלים שליד הקורא: מקבילות
+לקטע הנקרא, השוואת מפרש לטקסט־הבסיס, אשכולות, מסלול בין קטעים. הכול רץ
+במחשב של המשתמש.
+
+**כללים**
+
+- **הסכמה ונתונים.** הקריאות לנתונים זמינות ב-`phase: 'ready'`, כשהמשתמש
+  העניק הסכמה לחיפוש החכם והנתונים מותקנים. ביטול ההסכמה או הרשאת התוסף
+  עוצר פעולה פעילה. כל המתודות דורשות הרשאת תוסף, כולל `semantic.getStatus`.
+- **ספרים.** החיפוש מוגבל לספרי הטקסט הרשמיים במסד ולמסכתות ה־PDF
+  המצורפות. הספרים חייבים להימצא בקטלוג הנוכחי.
+- **הטקסט אינו בתשובות.** שורה שנמצאה מזוהה בזהות ספר ו-`index`; את הטקסט
+  קוראים ב-`library.getBookContent` בהרשאת `library.content.read`.
+- **סריקה אחת לדף.** `semantic.nearest` חדש מאותו דף של התוסף מסיים את הקודם
+  (הוא מסתיים בלי chunk של `done`), כמו הקלדה במסך החיפוש. `return()` על
+  האיטרטור מבטל את הסריקה במנוע.
+- **קידוד אצווה אחת לדף.** `semantic.embed` פעיל דוחה `embed` או `nearest`
+  נוספים באותו דף ב־`error.preempted`; גם `nearest` פעיל דוחה `embed`.
+  קריאת `embed` אחת מחויבת כבקשה אחת במגביל הקצב, ללא תלות במספר הטקסטים.
+- **המשתמש קודם.** חיפוש שהמשתמש מריץ באוצריא מסיים סריקה פעילה של תוסף
+  ב-`error.preempted`. בקשות שמגיעות בזמן חיפוש פעיל נדחות באותו קוד.
+- **ציונים.** `score` מדורג כמו במסך החיפוש, עם הקנס של חלונות בשורה ארוכה.
+  ציונים ברי־השוואה רק באותו `modelFamilyId` ובאותו `generation`.
+
+### `semantic.getStatus`
+**הרשאה:** `search.semantic.read`
+
+```javascript
+const { data } = await Otzaria.call('semantic.getStatus');
+// {
+//   phase: 'ready',   // 'consentRequired' | 'needsDownload' | 'vectorsNotPublished'
+//                     // | 'downloading' | 'installing' | 'failed' | 'hidden'
+//   modelFamilyId: 'otzaria/Meivin-Embed-QA491-native256', dim: 256,
+//   vectorsReleaseTag: 'vectors-qa491-v30-…', vectorsLibraryVersion: 30, generation: 7,
+//   limits: { maxPoints: 64, maxK: 2000, defaultK: 50, maxCandidates: 5000, … }
+// }
+```
+
+`hiddenReason` מופיע עם `'hidden'`, `failure` עם `'failed'`, ו-`progress`
+(`{ item, fraction }`) בזמן הורדה או התקנה.
+
+### `semantic.countTokens`
+**הרשאה:** `search.semantic.read`
+
+```javascript
+const { data } = await Otzaria.call('semantic.countTokens', { texts: [a, b] });
+// { counts: [41, 300], queryMaxTokens: 256, overheadTokens: 3 }
+```
+
+כל ספירה היא של הרצף המלא שהמודל רואה כשאילתה, כולל קידומת התפקיד והטוקנים
+המיוחדים: טקסט נכנס בחלון אחד כש-`count <= queryMaxTokens`, וארוך ממנו נחתך.
+עד 5,000 טקסטים ו-2,000,000 תווים בקריאה, ועד 20,000 תווים לטקסט. הקריאה הראשונה פותחת את המודל.
+
+### `semantic.embed`
+**הרשאה:** `search.semantic.read`
+
+קידוד מקומי של טקסטים שהתוסף מספק, ללא קריאת שורות מהספרייה. תוסף שקורא
+טקסט מספר עדיין צריך הרשאת `library.content.read` עבור פעולת הקריאה ההיא.
+
+```javascript
+const { success, data, error } = await Otzaria.call('semantic.embed', {
+  texts: ['אמר רבא', 'אמר אביי'],
+  as: 'query',
+});
+// data: {
+//   vectors: ['…base64…', '…base64…'], as: 'query',
+//   modelFamilyId: 'otzaria/Meivin-Embed-QA491-native256', dim: 256,
+//   maxTokens: 128, generation: 7, vectorsLibraryVersion: 41
+// }
+```
+
+| פרמטר | ברירת מחדל | משמעות |
+|-------|-----------|--------|
+| `texts` | — (חובה) | מערך של 1–64 מחרוזות לא ריקות ולא רווחים בלבד; עד 20,000 יחידות UTF-16 (`String.length`) לכל טקסט |
+| `as` | `'query'` | `'query'` או `'passage'`; תפקיד אחד לכל האצווה |
+
+הטקסטים נמסרים למתכון המודל כפי שהתקבלו, כולל רווחים. `query` משתמש
+בנרמול, בקידומת, במטמון ובמגבלת הרצף של שאילתת חיפוש. `passage` משתמש
+במתכון קטעי הספרייה ובמגבלת הקטעים; כשהמודל משתמש בגרף קטעים נפרד, הוא
+חייב להיות מותקן ומאומת כבר. הקריאה אינה מורידה מודל או וקטורים.
+`maxTokens` הוא מספר הטוקנים המרבי של התפקיד, כולל הקידומת והטוקנים
+המיוחדים. רצף ארוך נחתך בידי המקודד; הקריאה אינה מחלקת טקסט לחלונות.
+
+כל איבר ב־`vectors` מתאים לטקסט באותו אינדקס. זהו base64 של `dim` ערכי
+float32 סופיים בסדר little-endian — בדיוק `dim * 4` בתים. המנוע מחזיר
+וקטורים מנורמלים באורך L2 של 1; הגשר אינו מנרמל שוב ואינו הופך אותם למערך
+מספרים עשרוניים ב־JSON. אלה וקטורים חדשים של הטקסט שסופק, ולא פענוח של
+וקטורים מאוחסנים או מכומתים. יש לשמור יחד עם הווקטורים את `modelFamilyId`,
+`dim`, התפקיד ו־`generation` לפני השוואה או שימוש חוזר ב־`semantic.nearest`.
+
+התשובה אטומית: כל הטקסטים והמטא־נתונים מגיעים מאותו מודל ומאותו דור
+וקטורים. כשל, ביטול או החלפת המודל/הדור במהלך האצווה דוחים אותה כולה;
+אין תשובת prefix חלקית. סגירת דף התוסף, ביטול הרשאה/הסכמה והעברת הספרייה
+מבטלים את העבודה; חיפוש משתמש מבטל אותה ב־`error.preempted`.
+
+שגיאות אפשריות: `error.invalid_params` (קלט, תפקיד או גבול שאינו תקין),
+`permission_denied` / `error.permission_denied` (הרשאה חסרה או בוטלה),
+`error.unavailable` (המודל/הנתונים אינם זמינים או הוחלפו),
+`error.preempted` (חיפוש משתמש או פעולה מתנגשת באותו דף),
+`error.rate_limited`, `error.timeout` (120 שניות) ו־`error.internal`.
+קריאה זו מחזירה את מעטפת ה־RPC הרגילה, עם `success: false` ו־`error` בכשל.
+
+### `semantic.nearest`
+**הרשאה:** `search.semantic.read`
+
+השורות החיות הקרובות לעד 64 נקודות, במעבר אחד על הווקטורים. נקודה היא טקסט
+(מקודד כשאילתה, או `as: 'passage'` כמו שורה שמורה) או וקטור ברוחב הסט
+(`dim`), כ-base64 של float32 בסדר little-endian, למשל מרכז של אשכול.
+קידוד כקטע זמין כשהמודל המתאים כבר מותקן.
+
+```javascript
+const stream = Otzaria.call('semantic.nearest', {
+  from: windows.map((text) => ({ text })),
+  k: 100,
+  rescore: true,
+  exclude: [{ ...book, from: 120, to: 135 }],   // הקטע שממנו הנקודות נלקחו
+  categories: ['/תלמוד בבלי'],
+});
+
+for await (const chunk of stream) {
+  if (chunk.type === 'hits') show(chunk.hits);
+  if (chunk.type === 'done') console.log(chunk.generation);
+}
+```
+
+| פרמטר | ברירת מחדל | משמעות |
+|-------|-----------|--------|
+| `from` | — (חובה) | 1 עד 64 נקודות: `{ text, as? }` (`'query'` או `'passage'`, עד 20,000 תווים) או `{ vector }` |
+| `k` | `50` | כמה וקטורים כל נקודה מחזירה מהסריקה, עד 2,000. וקטור אחד יכול לייצג כמה שורות (אותו טקסט בכמה ספרים) |
+| `pool` | `'best'` | `'best'`: רשימה אחת, כל שורה פעם אחת בציון הטוב ביותר שלה. `'perPoint'`: רשימה לכל נקודה, לפי הסדר (נקודות × `k` עד 20,000) |
+| `maxCandidates` | `1000` | `'best'` בלבד: כמה וקטורים נשמרים לפני שהם נפתרים לשורות, עד 5,000 |
+| `rescore` | `false` | `'best'` בלבד: ציון לכל שורה מול כל נקודה, ב-`pointScores` (`null` לשורה שאין לה וקטור) |
+| `minScore` | — | שורות בציון נמוך ממנו מושמטות |
+| `exclude` | `[]` | עד 1,000 טווחי שורות (`{ ...זהות ספר, from, to }`) שלא יוחזרו |
+| `categories`, `books`, `authors`, `eras`, `baseBooksOnly`, `facets` | הספרייה הרשמית | ההיקף, כמו ב-[`search.query`](#searchquery), עם עד 128 ערכים בכל רשימה |
+
+**ה-chunks**, לפי הסדר:
+
+- `{ type: 'progress', phase: 'searching' }` — המודל נפתח והסריקה מתחילה.
+- `{ type: 'hits', hits, point? }` — עד 500 שורות לכל chunk; `point` עם
+  `'perPoint'`. כל רשימה נשלחת, גם ריקה.
+- `{ type: 'done', generation, vectorsLibraryVersion, clipped }`
+  — `clipped` מסמן שהוחזרו רק 20,000 השורות הראשונות.
+
+כל שורה: זהות ספר, `book`, `categoryPath`, `reference`, `index`, `window` (החלון
+בשורה ארוכה שנמצא; 0 לתחילת השורה), `score`, `point` (הנקודה שמצאה אותה בציון
+הגבוה ביותר) ו-`pointScores` עם `rescore`.
+
+שגיאות אפשריות: `error.invalid_params` (גם וקטור ברוחב שאינו של הסט),
+`error.not_found` (ספר ב-`books` או ב-`exclude`), `error.unavailable`,
+`error.preempted`, `error.timeout` (שתי דקות). בזרם, שגיאה נזרקת מהאיטרטור
+עם `code` ו-`retryable` על אובייקט ה-`Error`.
+
+**מגבלה ידועה:** עם היקף (`categories`, `books` וכו'), טקסט שהועתק לספר
+בהיקף אחרי בניית הווקטורים אינו נמצא, עד שהנתונים מתעדכנים.
+
+### `semantic.getCoveredBooks`
+**הרשאה:** `search.semantic.read`
+
+```javascript
+const { data } = await Otzaria.call('semantic.getCoveredBooks');
+// { books: [{ id, type, bookId, source, bookUid, title }, …] }
+```
+
+ספרים רשמיים שיש בהם לפחות שורה אחת שהווקטורים מכסים. אוצריא משתמשת
+במטמון הכיסוי של החיפוש החכם ומאמתת את גרסאות האינדקס והווקטורים בכל קריאה.
 
 ---
 
@@ -2447,6 +2779,67 @@ const { data } = await Otzaria.call('reader.getCurrentRef');
 //   currentRef: "בראשית פרק ג"
 // }
 ```
+
+### `reader.copySelection`
+
+**הרשאה:** `reader.open` · **מגרסה:** `0.9.99`
+
+מעתיקה ללוח את הבחירה בטקסט הראשי של קורא הטקסט הרגיל או צורת הדף. המקור הוא
+חלונית הקריאה של החלון שממנו הגיעה הקריאה; כאשר כרטיסיית כלי פעילה, זהו הקשר
+הקריאה האחרון באותו חלון. אין תמיכה במסלול זה בבחירת PDF, עמודת מפרשים, תצוגה
+מקדימה, קורא שמסופק בידי תוסף, נוסח מתוקן מקומי שאינו ממופה למקור או מופע רקע
+של תוסף שאין לו חלון מקור.
+
+יש לבצע את הקריאה ישירות מ־click handler. המארח מבצע את בדיקת הפעלת המשתמש
+הקיימת של מסלול ההדפסה. בגרסאות `WKWebView` שבהן `navigator.userActivation`
+אינו זמין, המארח מאפשר את הפעולה בחזית בכפוף להרשאה ולשאר בדיקות המקור. נדרשת
+הרשאת `reader.open` גם לפני הכנת העותק וגם לפני הכתיבה. שינוי בחירה, חלונית
+קריאה, קטלוג או דף תוסף מאז הגעת הקריאה למארח, וכן פירוק חלון המקור, מבטלים
+את הפעולה. מעבר לחלון אחר משאיר את הבקשה משויכת לחלון המקור.
+
+```javascript
+copyButton.addEventListener('click', async () => {
+  const result = await Otzaria.call('reader.copySelection', {
+    profile: { nikud: 'hide', teamim: 'hide', anchorMarkers: 'hide' },
+    headers: 'none',
+    plainTextOnly: true,
+  });
+  // result.data === { copied: true } only after a successful clipboard write.
+});
+```
+
+כל האפשרויות אופציונליות. השדות החסרים יורשים את פרופיל **ההעתקה** של המשתמש
+לאותו ספר ומצב תצוגה, ואת העדפת הכותרות. האפשרויות אינן נשמרות ואינן משנות את
+התצוגה או את תוכן הספר. מסלול ההעתקה המשותף מטפל בכותרות, HTML, ציוני מפרשים
+ושמות הקודש; בקשה זו אינה מבטיחה שחזור סימנים שאינם קיימים בבחירה המוצגת.
+
+| שדה | ערכים |
+|---|---|
+| `profile.nikud`, `profile.punctuation`, `profile.anchorMarkers` | `show` / `hide` |
+| `profile.teamim` | `show` / `hide` / `followNikud` |
+| `profile.holyName` | `asIs` / `kufKuf` / `hehApostrophe` / `doubleYod` / `daletDalet` |
+| `profile.divineNames` | `asIs` / `substitute` |
+| `headers` | `none` / `book_name` / `book_and_path` |
+| `plainTextOnly` | `true` כותב טקסט פשוט בלבד; `false` גם HTML מעוצב |
+
+המארח לוכד בעצמו את הטקסט ואת טווח שורות המקור; אי אפשר למסור `text`, `bookId`,
+נתיב, או טווח חלופי. בספר מוגן מותר להעתיק עד 40 שורות מקור. חריגה נדחית במלואה,
+ללא חיתוך סמוי; גם בחירה רציפה ללא מעברי שורה נספרת לפי שורות המקור. טווח שאינו
+ידוע או שלא נטען במלואו נדחה. כשיש כמה התאמות אפשריות לאותו מלל, הבדיקה כוללת
+את הטווח הרחב ביותר עד שקצוות הגרירה מזהים בחירה בשורה אחת.
+
+`{ copied: false }` משאיר את הלוח ללא שינוי כשאין בחירה או כשהסרת הציונים לא
+משאירה טקסט. תגובת הצלחה אינה מחזירה את תוכן הבחירה לתוסף. קודי השגיאה:
+
+| קוד | משמעות |
+|---|---|
+| `error.invalid_params` | שדה, טיפוס או ערך אפשרות אינו מוכר |
+| `error.forbidden` | חסרה הרשאה/הפעלת משתמש, ההרשאה בוטלה, או העתקה קודמת עדיין ממתינה |
+| `error.unsupported_context` | המשטח או טווח המקור אינם מתאימים להעתקה זו |
+| `error.copy_restricted` | הבחירה חורגת ממגבלת המו״ל |
+| `error.selection_changed` | מקור הפעולה השתנה לפני הכתיבה |
+| `error.clipboard_write` | הכתיבה ללוח נכשלה; לא מוחזר `copied: true` |
+| `error.timeout` | הבקשה חרגה מחסם הזמן. עותק שהכנתו עדיין ממתינה לא יישלח ללוח |
 
 ### `reader.getSelection`
 **הרשאה:** `reader.open`
@@ -3427,6 +3820,23 @@ for (const plugin of data) {
 `otzaria://library/reindex`,‏ `otzaria://info/...` והתקנה מקובץ מקומי
 (`otzaria://plugin/install-local`).
 
+### פתיחת הגדרות מסדי ספרים אישיים
+
+מגרסה **0.9.99**, אפשר להציע קישור ישיר לכרטיס ניהול המסדים המצורפים:
+
+```html
+<a href="otzaria://open/settings/library/attached-databases">ניהול מסדי הספרים</a>
+```
+
+לאחר לחיצה, ההגדרות נפתחות בלשונית ספרייה, גוללות אל הכרטיס ומדגישות אותו
+באותו חלון שבו מוצג התוסף. חלון אחר נשאר במיקומו. הקישור עובד גם לפני
+שמסך ההגדרות נפתח בפעם הראשונה וגם כשהוא כבר מוצג.
+
+זהו יעד קבוע; כתובת הקישור אינה מקבלת מזהי כרטיסים או סעיפים חופשיים.
+חלה עליו אותה דרישת מחוות משתמש: ניווט מסקריפט נחסם, ו־`app.openUrl` אינו
+מקבל כתובות `otzaria://`. הקישור פותח את מסך הניהול; הוא אינו מצרף מסד או
+משנה את הגדרות הספרייה.
+
 ### הפיכת כתובות שנכתבו כטקסט לקישורים
 
 כתובת שמופיעה כטקסט רגיל אינה לחיצה — בדיוק כמו בדפדפן. שתי דרכים להפוך אותה
@@ -3689,7 +4099,7 @@ Otzaria.on('ui.messageClicked', (data) => {
 **הרשאה:** `ui.feedback`
 
 הצגת דיאלוג אישור. הקריאה ממתינה להחלטת המשתמש ואינה נחתכת בתקרת ה־RPC הכללית של 30 שניות.
-מופע תוסף יכול להציג דיאלוג אישור אחד בכל רגע. ההגבלה חלה גם על אישורים מובנים שאוצריא מציגה בשם התוסף (פתיחת קישור חיצוני, יצירת קיצור דרך, `feedback.report`); בקשה מקבילה מחזירה `error.conflict`. סגירת החלון או המופע מסירה את דיאלוג האישור שלו ומסיימת אותו עם `confirmed: false`.
+מופע תוסף יכול להציג דיאלוג אישור אחד בכל רגע. ההגבלה חלה גם על אישורים מובנים שאוצריא מציגה בשם התוסף (פתיחת קישור חיצוני, יצירת קיצור דרך, `feedback.report`); בקשה מקבילה מחזירה `error.conflict`. החלפת הדף, סגירת החלון או סגירת המופע מסיימות את דיאלוג האישור עם `confirmed: false`.
 
 ```javascript
 const { data } = await Otzaria.call('ui.showConfirm', {
@@ -3827,6 +4237,7 @@ printButton.onclick = async () => {
 מייצאת את דף התוסף לקובץ PDF: אותו PDF שנשלח להדפסה, נשמר במקום שהמשתמש
 בוחר בדיאלוג המערכת. מחזירה `{ saved: true, name }` עם שם הקובץ שנשמר, או
 `{ saved: false, name: null }` אם המשתמש ביטל.
+ב־iOS, שמירה יכולה להצליח עם `name: null` כשהבורר אינו מספק שם מאומת.
 
 **הנתיב המלא אינו מוחזר** — התוסף אינו מקבל גישה למה שנשמר; רק שם הקובץ.
 מ-`fileName` נלקח שם מוצע לדיאלוג בלבד (מפרידי נתיב מוסרים ממנו).
@@ -3846,7 +4257,7 @@ printButton.onclick = async () => {
 ```javascript
 const res = await Otzaria.call('ui.exportPdf', {
   fileName: 'שני טורים',  // אופציונלי; שם מוצע בדיאלוג
-  title: 'ייצוא ל-PDF',   // אופציונלי; כותרת הדיאלוג
+  title: 'ייצוא ל-PDF',   // אופציונלי; כותרת הדיאלוג בשולחן העבודה
   pageSize: { widthMm: 210, heightMm: 297 },  // או 'a4'
   orientation: 'portrait',
   marginMm: 0,
@@ -3889,11 +4300,125 @@ async function save() {
 }
 ```
 
+### `ui.setTabInfo`
+**הרשאה:** (אין — משפיעה רק על הכרטיסיה של התוסף עצמו) | **מגרסה:** 0.9.99
+
+קובעת את הכותרת ואת הטולטיפ שמוצגים לכרטיסיה של המופע הקורא — ורק שלו. כך
+אפשר להבדיל בין כמה כרטיסיות של אותו תוסף (`allowMultipleInstances`), למשל
+להציג בכל אחת את הספר שפתוח בה במקום את שם התוסף.
+
+| שדה | תיאור |
+|-----|-------|
+| `title` | הכותרת בכרטיסיה, במקום שם התוסף. שורה אחת, עד 80 תווים. |
+| `tooltip` | הטקסט שמוצג בריחוף, במקום הטולטיפ הרגיל (שהוא הכותרת). עד 300 תווים; שורות חדשות נשמרות. כדי שהכותרת המלאה תופיע בו, כללו אותה. |
+
+- **שדה חסר** — ללא שינוי. **`null`, מחרוזת ריקה או רווחים בלבד** — חזרה לברירת
+  המחדל של אותו שדה. חובה למסור לפחות אחד מהשדות; ערך שאינו מחרוזת או `null`
+  מוחזר כ-`error.invalid_params`.
+- הטקסט מנוקה: תווי בקרה ותווי עקיפת כיוון מוסרים, רצפי רווחים ושורות בכותרת
+  מכווצים לרווח אחד, וטקסט ארוך נחתך.
+- בכרטיסיה משולבת עם טולטיפ מותאם, הטולטיפים של החלוניות מוצגים לפי סדרן,
+  בשורות נפרדות. חלונית בלי טולטיפ מותאם מציגה בו את כותרתה.
+- ההתאמה נשמרת עם הכרטיסיה (בסשן, בשולחנות עבודה ובשכפול), ולכן מוצגת מיד
+  בעלייה — עוד לפני שהתוסף נטען. מומלץ לקרוא ל-API גם ב-`plugin.boot`, כי
+  המצב שהתוסף מציג עשוי להשתנות בין ההפעלות.
+- מחזירה `true`, או `false` כשאין למופע כרטיסיה לעדכן (למשל מופע רקע, או
+  כרטיסיה שנסגרה).
+
+```javascript
+// מעדכנים בכל פעם שהספר שבכרטיסיה מתחלף
+async function onBookChanged(book) {
+  await Otzaria.call('ui.setTabInfo', {
+    title: book.title,
+    tooltip: `${book.title}\nשני טורים`
+  });
+}
+
+// חזרה לשם התוסף
+await Otzaria.call('ui.setTabInfo', { title: null, tooltip: null });
+```
+
+### `ui.setFullscreen`
+**הרשאה:** (אין — המשתמש תמיד יכול לצאת, ב-Escape, ב"חזור" או בכפתור היציאה)
+
+מכניסה את אוצריא למסך מלא, כמו F11, או מוציאה ממנו. במסך מלא שורת הכותרת,
+הכרטיסיות וסרגלי הניווט מוסתרים, וכרטיסיית התוסף ממלאת את החלון (בטלפון גם
+שורת המצב של המערכת מוסתרת).
+
+- `fullscreen` (חובה, בוליאני): `true` נכנס, `false` יוצא.
+- **כניסה רק מפעולת משתמש**, כמו `ui.print`: קריאה מטעינת הדף, מטיימר או
+  אחרי שרשרת `await` ארוכה מוחזרת ב-`error.forbidden`.
+- כניסה רק כשמסך מלא מותר: במסך העיון, עם כרטיסיה פתוחה. אחרת `error.forbidden`.
+- **אף פעם לא דביק:** Escape (גם כשהפוקוס בתוך התוסף), "חזור" באנדרואיד,
+  וכפתור היציאה שבסרגל יוצאים ממסך מלא בכל מקרה, ובלי לשאול את התוסף. גם מעבר
+  למסך אחר יוצא. אל תניחו שאתם עדיין במסך מלא: האזינו ל-[`ui.fullscreenChanged`](#event-uifullscreenchanged)
+  והחליפו תווית כפתור לפי `fullscreen` שבו, לא לפי הלחיצה שלכם.
+- יציאה (`false`) תמיד מותרת, גם בלי פעולת משתמש, וכשכבר לא במסך מלא אינה
+  עושה דבר.
+
+```javascript
+fullscreenButton.addEventListener('click', () => {
+  Otzaria.call('ui.setFullscreen', { fullscreen: true });
+});
+// התווית עוקבת אחרי המצב האמיתי, גם כשיוצאים ב-Escape
+Otzaria.on('ui.fullscreenChanged', ({ fullscreen }) => {
+  fullscreenButton.textContent = fullscreen ? 'יציאה ממסך מלא' : 'מסך מלא';
+});
+```
+
 > **`ui.print`, `ui.printFile` ו-`ui.exportPdf` דורשות פעולת משתמש מפורשת.** אוצריא בודקת ישירות ב-WebView
 > אם קיימת הפעלת-משתמש חולפת (`navigator.userActivation`), ולכן אין דרך
 > לזייף אותה מתוך התוסף. קריאה מטעינת הדף, מטיימר, או אחרי שרשרת `await`
 > ארוכה — מוחזרת ב-`error.forbidden`. קראו להן ישירות מתוך מטפל לחיצה.
 > בנוסף, דיאלוג אחד בכל רגע: קריאה נוספת בזמן שדיאלוג פתוח נדחית.
+
+### `ui.isSaferModeActive`
+**הרשאה:** (אין)
+
+מחזירה האם מצב סייפר פעיל כרגע ומוגדרת בו סיסמה (`{ active: boolean }`).
+הקריאה אינה מציגה דיאלוג ואינה חושפת את הסיסמה — היא מאפשרת לתוסף להציג חיווי
+(למשל אייקון מנעול) או להסתיר פריטים בממשק שלו בהתאם למצב סייפר.
+אם אי אפשר לקבל את ההגדרות מהחלון, הקריאה מחזירה `error.unavailable`.
+
+```javascript
+const { success, data } = await Otzaria.call('ui.isSaferModeActive');
+if (success && data.active) {
+  settingsButton.classList.add('locked');
+}
+```
+
+### `ui.verifySaferMode`
+**הרשאה:** (אין)
+
+מגינה על פעולה או מסך בתוסף מאחורי סיסמת מצב סייפר של אוצריא.
+אם מצב סייפר כבוי (או שלא הוגדרה סיסמה) — הפעולה מאושרת מיד ללא דיאלוג
+(`{ verified: true, active: false }`). אם מצב סייפר פעיל — אוצריא מציגה את
+דיאלוג הסיסמה המובנה ומחזירה `{ verified: true, active: true }` רק לאחר הזנת
+הסיסמה הנכונה. ביטול, החלפת הדף וסגירת החלון מחזירים
+`{ verified: false, active: true }`.
+
+כשהמצב פעיל, קראו למתודה ישירות מתוך מטפל לחיצה במופע תוסף שמוצג למשתמש.
+בקשה ממופע רקע נדחית ב-`error.forbidden`. אם המנוע מזהה פעולות משתמש,
+זהו גם קוד השגיאה של בקשה שלא הגיעה מפעולת משתמש.
+דיאלוג אישור נוסף של אותו מופע נדחה ב-`error.conflict`. כשאין גישה
+להגדרות מצב סייפר, הקריאה מחזירה `error.unavailable`.
+התשובה חלה על הבקשה הזאת בלבד, והסיסמה אינה מועברת לתוסף.
+
+- `title` (אופציונלי, מחרוזת, עד 120 תווים, שורה אחת): כותרת מותאמת לדיאלוג.
+  ברירת המחדל: "אמת סיסמה".
+- `hint` (אופציונלי, מחרוזת, עד 400 תווים): הודעת הסבר מתחת לכותרת.
+  ברירת המחדל: הודעת מצב הסייפר הרגילה של אוצריא.
+
+```javascript
+async function openPluginSettings() {
+  const { success, data } = await Otzaria.call('ui.verifySaferMode', {
+    title: 'הגדרות התוסף',
+    hint: 'הנך במצב סייפר.\nהזן את הסיסמה כדי לפתוח את הגדרות התוסף.',
+  });
+  if (!success || !data.verified) return;
+  showSettingsScreen();
+}
+```
 
 ---
 
@@ -3902,8 +4427,8 @@ async function save() {
 > פעולות הקבצים מותרות אך ורק בתוך תיקייה שהמשתמש בחר דרך
 > [`ui.pickFolder`](#uipickfolder) בריצה הזו, או בתוך תיקייה עם גישה קבועה
 > ([`fs.pickUserFolder`](#fspickuserfolder)). נתיב מחוץ לתיקייה מאושרת מוחזר עם
-> `error.forbidden`. אין צורך בהרשאת manifest ייעודית — הסכמת המשתמש
-> בבחירת התיקייה היא גבול האבטחה.
+> `error.forbidden`. בנוסף לאישור התיקייה יש לקיים את ההרשאה המצוינת לכל
+> שיטה; `fs.extractZstd` דורשת `fs.folder_access`.
 
 ### `fs.extractZip`
 **הרשאה:** (אין — מגודר ע"י `ui.pickFolder`)
@@ -3919,6 +4444,57 @@ await Otzaria.call('fs.extractZip', {
 });
 // true
 ```
+
+### `fs.extractZstd` (מ-0.9.99)
+**הרשאה:** `fs.folder_access`, וגם אישור תיקייה לשני הנתיבים.
+
+פריסת מסגרות zstd רגילות לקובץ בודד, בזרם ובתהליך רקע. אין צורך לטעון
+את קובץ המקור או הפלט בשלמותם לזיכרון. חלון פענוח של עד 128 MiB נתמך;
+ארכיון שדורש חלון גדול יותר מחזיר `error.invalid_archive`. אין תמיכה במילון
+מותאם או בפריסת רשומות מתוך tar. **נתמך ב-Windows, macOS ו-Linux בלבד**; ב-Android וב-iOS
+מוחזרת `error.unsupported` לפני גישה לקבצים, עד שיש מסלול פרסום אטומי נתמך.
+
+| פרמטר | חובה | משמעות |
+|---|---|---|
+| `srcPath` | כן | נתיב קובץ המקור בתוך תיקייה מאושרת. |
+| `destPath` | כן | נתיב קובץ הפלט בתוך תיקייה מאושרת. תיקיית האב צריכה להיות קיימת; המקור והיעד חייבים להיות שונים. |
+| `expectedSha256` | לא | 64 תווי hex של **הפלט הפרוס**. מחושב בזמן הכתיבה ומאומת לפני פרסום; אותיות גדולות מותרות. |
+| `maxOutputBytes` | לא | מספר שלם בין 1 ל-2,147,483,648. ברירת המחדל והתקרה הן 2 GiB; חריגה מפסיקה את החילוץ. |
+| `overwrite` | לא | `false` כברירת מחדל. `true` מאשר החלפת קובץ רגיל קיים רק לאחר חילוץ ואימות מוצלחים. תיקייה או קישור סמלי אינם יעד לדריסה. |
+| `deleteSource` | לא | `false` כברירת מחדל. בקשה למחוק את המקור אחרי פרסום מוצלח בלבד. |
+
+הפלט נכתב לקובץ זמני באותה תיקייה ומפורסם אטומית. עד אז יעד קיים נשאר
+זמין בשלמותו. גם יעד שנוצר במהלך החילוץ אינו נדרס בלי `overwrite: true`.
+כשל בפענוח, ב-hash, בגודל או בהרשאה מנקה את הקובץ הזמני. סגירה או reload
+של דף התוסף ושלילת גישה מבטלים גם חילוץ פעיל או בקשה שממתינה בתור.
+הפעולה אינה כפופה ל-timeout הגנרי של RPC; תקרת הפלט ובדיקות הביטול נאכפות
+במחלץ. קובצי הרצה וחבילות יישום חסומים כמו בשאר פעולות התוסף.
+
+```javascript
+const result = await Otzaria.call('fs.extractZstd', {
+  srcPath: folder + '/books.db.zst',
+  destPath: folder + '/books.db',
+  expectedSha256: manifest.uncompressedSha256,
+  maxOutputBytes: 1500000000,
+  deleteSource: true
+});
+// result.data: { path, size, sha256, sourceDeleted }
+```
+
+`size` הוא מספר הבייטים שנכתבו ו-`sha256` הוא hash הפלט באותיות קטנות.
+`sourceDeleted` הוא `true` רק אם המקור נמחק בפועל. כאשר לא התבקשה מחיקה,
+כאשר המקור השתנה במהלך החילוץ, או כאשר המחיקה נכשלה, ערכו `false`;
+קובץ הפלט שהושלם נשמר. שלילת גישה לאחר פרסום עדיין מחזירה
+`error.unavailable` ואינה מוחקת פלט שכבר הושלם.
+אם `srcPath` הוא קישור סמלי בתוך תיקייה מאושרת, המחיקה מסירה את הקישור
+ומשאירה את הארכיון. קישור שנמצא מחוץ לתיקייה מאושרת או שהחליף יעד במהלך
+החילוץ נשמר.
+
+שגיאות ייעודיות: `error.invalid_params` (פרמטר לא תקין או יעד אסור),
+`error.forbidden` (נתיב לא מאושר או קובץ הרצה), `error.too_large`,
+`error.hash_mismatch`, `error.invalid_archive`, `error.unavailable`
+ו-`error.unsupported`. כשל של מערכת הקבצים יכול להחזיר `error.internal`.
+אין כאן צירוף אוטומטי של מסד לאוצריא או שינוי בהרשאות רשת.
 
 ### `fs.deleteFile`
 **הרשאה:** (אין — מגודר ע"י `ui.pickFolder`)
@@ -4160,7 +4736,7 @@ const { data } = await Otzaria.call('fs.beginBinaryWrite', {
   purpose: 'user-file',      // הערך הנתמך היחיד כרגע
   expectedSize: blob.size    // אופציונלי; נדחה מעל maxBytes
 });
-// data = { writeToken, uploadUrl, expiresAt, maxBytes }
+// data = { writeToken, uploadUrl, expiresAt, maxBytes, saveAsMode }
 
 await fetch(data.uploadUrl, {
   method: 'PUT',
@@ -4168,6 +4744,10 @@ await fetch(data.uploadUrl, {
   body: blob
 });
 ```
+
+`saveAsMode` מתאר את מסלול „שמור בשם”: `file` לנתיב מקומי,
+ו־`document-copy` ליצירת מסמך דרך בורר Android. במארח ישן השדה חסר;
+תוסף ב־Android צריך לוודא `document-copy` לפני הייצוא, ולבקש עדכון כשאינו נתמך.
 
 מגבלות: 100MB להעלאה, שתי העלאות פעילות לכל תוסף, וה-`writeToken` פג תוך שתי
 דקות. העלאה שנמצאת ב-commit — כלומר דיאלוג „שמור בשם” פתוח — ממשיכה לתפוס
@@ -4214,7 +4794,17 @@ await Otzaria.call('fs.commitUserFileWrite', {
 });
 ```
 
-הכתיבה נעשית ל-staging באותה תיקייה כמו היעד, ואז מחליפה אותו ב-rename.
+ב־Android, „שמור בשם” פותח את בורר התיקיות של המערכת (`ACTION_OPEN_DOCUMENT_TREE`).
+המארח יוצר מסמך חדש בתיקייה הנבחרת באמצעות `DocumentsContract.createDocument`,
+ללא הרשאת אחסון גורפת. שם הקובץ המוצע נשלח לספק המסמכים. התוצאה
+`{ cancelled: false, name, size }` מוחזרת **ללא token** וכוללת את השם שקבע הספק.
+מ־Android 11 בורר התיקיות מגביל בחירה בשורשי אחסון מסוימים, ובהם תיקיית ההורדות.
+היעדים הזמינים תלויים בספק המסמכים.
+ביטול מחזיר `{ cancelled: true }`, וכשל ספק מחזיר שגיאה. סגירת התוסף או שלילת
+גישתו מבקשות ביטול; ההעלאה משתחררת לאחר סיום הכתיבה וניקוי המסמך החדש.
+אם הספק אינו מאפשר למחוק קובץ חלקי, המארח מציג אזהרה ומחזיר שגיאה.
+
+בנתיב מקומי, הכתיבה נעשית ל-staging באותה תיקייה כמו היעד, ואז מחליפה אותו ב-rename.
 **מה שמובטח: כשל אינו הורס את הקובץ הקיים.** אין מסלול שכותב ישירות על היעד —
 rename שנכשל מחזיר שגיאה, ולא מתדרדר להעתקה. אטומיות ההחלפה עצמה תלויה במערכת
 הקבצים ואינה מובטחת על ידי Dart; היא מתקיימת ב-POSIX באותו volume וב-Windows
@@ -4222,7 +4812,7 @@ rename שנכשל מחזיר שגיאה, ולא מתדרדר להעתקה. אט�
 מוחק את ההעלאה ואינו משנה שום הרשאה. ההעלאה נשארת בבעלות המערכת עד שה-commit
 מסתיים — כולל כל הזמן שהדיאלוג פתוח — ולכן היא אינה פגה תחת ידיו של המשתמש
 ואינה נשארת יתומה אם התוסף נסגר באמצע. ה-token שחוזר הוא token לכתיבה, כך
-שהשמירה הבאה יכולה להשתמש בו כ-`targetToken`.
+שהשמירה הבאה יכולה להשתמש בו כ-`targetToken` (במסלול הנתיב המקומי בלבד).
 
 `extension` חייב להיות סיומת ממש (אותיות/ספרות, עד 10 תווים); כל דבר אחר
 מתעלמים ממנו, כדי שלא ייקבע דרכו נתיב או שם מלא בדיאלוג.
@@ -4437,7 +5027,7 @@ const { data } = await Otzaria.call('feedback.report', {
 - `reportType` (אופציונלי) - `bug` / `crash` / `content` / `other`; ערך לא מוכר מתורגם ל-`other`, וברירת המחדל היא `other`
 - `reporterEmail` (אופציונלי) - כתובת המשתמש לחזרה. **הכתובת השמורה בהגדרות דיווח השגיאות גוברת תמיד**: הפרמטר משמש רק כשאין כתובת שמורה (ואם שניהם ריקים — לא נשלחת כתובת כלל). בדקו מראש עם `feedback.hasReporterEmail` אם בכלל צריך לבקש כתובת מהמשתמש
 
-**דיאלוג אישור:** לפני השליחה מוצג למשתמש דיאלוג עם שם התוסף, יעד הדיווח ותצוגה מקדימה של הטקסט. אין דרך לעקוף אותו.
+**דיאלוג אישור:** לפני השליחה מוצג למשתמש דיאלוג עם שם התוסף, יעד הדיווח, תצוגה מקדימה של הטקסט וכתובת החזרה השמורה. המשתמש יכול לערוך את הכתובת בדיאלוג, והכתובת שנקבעה בו היא זו שנשלחת. אין דרך לעקוף אותו.
 
 **החזרה:** `'sent'` — הדיווח נשלח לשרת; `'queued'` — הדיווח נשמר בתור מקומי ויישלח אוטומטית כשיהיה חיבור; `'cancelled'` — המשתמש ביטל בדיאלוג.
 
@@ -4479,7 +5069,25 @@ const result = await Otzaria.call('feedback.submitBookCorrection', {
   - `status` — מה קרה למשלוח: `sent` נמסר לשרת עכשיו; `queued` נשמר בתור המקומי של אוצריא וישלח בהמשך, והבעלות עליו עוברת לאוצריא.
   - `reportKind` — `'text_correction'` או `'free_text'`: סוג הדיווח שנבנה ונשלח או נשמר בתור. זו קביעה מקומית של אוצריא ואינה אישור שהשרת קיבל אותו.
   - `correctionSupported` — עבור `sent` בלבד: true כשנשלח `text_correction` והשרת לא דיווח שאינו תומך בו; false עבור `free_text` או כשהשרת דחה את סוג התיקון. ב־`queued` הערך null, כי עדיין אין תשובת שרת.
+- **אישור כתובת השולח:** בקריאה הראשונה בכל מופע של התוסף אוצריא מציגה למשתמש חלון עם שם התוסף וכתובת החזרה השמורה, וניתן לערוך בו את הכתובת. האישור תקף כל עוד התוסף פתוח וכתובת החזרה נשארת אותה כתובת, כך שתיקון שמפוצל לחלקים אינו מקפיץ חלון לכל חלק. ביטול מחזיר `error.report_email_required` ושום דיווח אינו נשלח.
 - `error.report_id_conflict` מציין התנגשות בתור המקומי או HTTP 409: יש ליצור `reportId` חדש לפני ניסיון נוסף. כשל זמני משתמש באותו מזהה ובאותו תוכן.
+
+### `feedback.getBookCorrectionStatus`
+**הרשאה:** `feedback.send_email` (כמו `feedback.submitBookCorrection`). קריאה בלבד.
+
+דיווח שהוחזר עבורו `status: 'queued'` נשלח בהמשך על ידי התור של אוצריא, בלי שהתוסף מקבל על כך הודעה. כדי לעדכן את המצב שמציג התוסף:
+
+```js
+const response = await Otzaria.call('feedback.getBookCorrectionStatus', { reportId });
+if (response.success && response.data) {
+  const { status } = response.data;
+}
+```
+
+- פרמטר: `reportId` — אותו מזהה שהועבר ל־`feedback.submitBookCorrection` (אותם תווים ואותה מגבלת אורך). תוסף יכול לשאול רק על דיווחים שהוא עצמו שלח, ושום תוכן אינו נחשף.
+- `response.data`: `{status: 'queued'|'sent'|'rejected'|'unknown', reportId, nativeReportId}`. `queued` — עדיין בתור המקומי; `sent` — רשום כנשלח, גם אם ניסיון חוזר עדיין בתור; `rejected` — נדחה סופית על ידי השרת.
+- `unknown` אינו סופי: הדיווח לא נמצא (נמחק, נחתך מהיסטוריית הנשלחים — נשמרים 100 אחרונים — שוחזר מגיבוי, הוחלף מזהה אחרי התנגשות, או שנתפס ברגע ההעברה מהתור להיסטוריה). יש להשאיר את המצב הקודם ולנסות שוב מאוחר יותר.
+- שגיאה `error.invalid_params` על `reportId` לא תקין.
 
 ### `feedback.hasReporterEmail`
 **הרשאה:** אינה נדרשת — מוחזר ביט קיום בלבד, בלי הכתובת עצמה.
@@ -4652,7 +5260,8 @@ const { data } = await Otzaria.call('tools.dictionary', { term: 'רמב״ם' });
 **הרשאה:** `tools.read` · **מגרסה:** 0.9.98
 
 קריאה במאגר הביוגרפיות המצורף לתוכנה ("תולדות גדולי ישראל") - אותם ערכים
-שבמסך "ביוגרפיות", באותו סדר התאמה. החיפוש הוא על השם ועל הכינויים.
+שבמסך "ביוגרפיות", באותו סדר התאמה. החיפוש הוא על השם ועל הכינויים, ואחריהם
+על שמות החיבורים (`works`, מגרסה 0.9.99): ערך שנמצא רק לפי חיבור מופיע אחרי כל ההתאמות בשם.
 
 | פרמטר | תיאור |
 |--------|-------|
@@ -4730,9 +5339,9 @@ const { data } = await Otzaria.call('notifications.showInApp', {
 ```
 
 **סוגי התראות:**
-- `info` - הודעה רגילה (כחול)
-- `success` - הודעת הצלחה (ירוק)
-- `error` - הודעת שגיאה (אדום)
+- `info` - הודעה רגילה (רקע `surfaceContainerHighest`, בלי צבע מיוחד; 6 שניות)
+- `success` - הודעת הצלחה (זהה ל-`info` בצבע, עם אייקון סימון; 3 שניות. אין גוון ירוק)
+- `error` - הודעת שגיאה (רקע `errorContainer`; 3 שניות). אין סוג `warning`: ערך אחר נופל ל-`info`
 
 **התראה לחיצה (מגרסה 0.9.97):** נתמכים אותם `tapEvent`/`tapPayload`/`tapOpenPlugin`
 כמו ב-`ui.showMessage` — שימושי במיוחד להתראה ממופע רקע שמזמינה את המשתמש
@@ -5622,13 +6231,17 @@ Otzaria.on('reader.selection_changed', (data) => {
 
 ### אירועים זמינים:
 
-**הרשאה נדרשת:** כל אירוע מצריך הרשאה מתאימה מסוג `events.subscribe:<event_name>`
+- `network.downloadProgress` — התקדמות וסיום של הורדה עם `downloadId`, רק למופע הקורא, ללא הרשאת `events.subscribe` נוספת (מגרסה 0.9.99; ראו [`network.download`](#networkdownload)).
+
+**הרשאה נדרשת:** אירוע מצריך הרשאה מתאימה מסוג `events.subscribe:<event_name>`,
+אלא אם צוין במפורש שהוא נמסר ללא הרשאה נוספת, כמו `network.downloadProgress`.
 
 - `plugin.boot` - נורה פעם אחת בטעינת הדף (ללא הרשאה). כשהדף של כרטיסייה שכבר הייתה פתוחה נטען מחדש (פינוי, נפילה, עדכון), ה-payload כולל `restore: { reason, state }`, גם כש-`state` הוא `null`; בכרטיסייה ששוחזרה מסשן או משולחן עבודה — רק אם נשמר לה מצב. ראה [`plugin.setRestoreState`](#pluginsetrestorestate). ה-payload כולל `app.runMode: 'foreground' | 'background'` — ראה §ריצת רקע — וכן `connectivity` (מצב האינטרנט; ראה [`app.getConnectivity`](#appgetconnectivity)). שדה ה-`app` כולל גם `language` (קוד השפה, זהה ל-[`app.getLocale`](#appgetlocale)) ו-`devMode` (`true` רק כשהתוסף נטען כתוסף פיתוח). שים לב: `buildNumber` אינו נשלח ב-`plugin.boot` — לקבלתו יש לקרוא ל-[`app.getInfo`](#appgetinfo).
 - `plugin.ready` - נורה אחרי boot (ללא הרשאה)
 - `plugin.suspended` - התוסף הושהה (יציאה מלשונית התוסף, מזעור החלון, או מעבר של האפליקציה לרקע במובייל). ללא הרשאה — ראה §השהיה ברקע ב-README
 - `plugin.resumed` - התוסף חזר מהשהיה (ללא הרשאה)
-- `theme.changed` - שינוי בערכת הצבעים (הרשאה: `events.subscribe:theme.changed`)
+- `theme.changed` - שינוי בערכת הנושא: הערכה, בהיר/כהה (גם כשהמערכת מחליפה ו"עקוב אחר המערכת" פעיל: מ-0.9.99, קודם לא נשלח), גופן קריאה או "צפיפות ממשק" (מ-0.9.99). ה-payload מלא. הרשאת בסיס (מ-0.9.97): אין צורך להצהיר עליה. [פירוט](DESIGN_GUIDE.md#מתי-נשלח-themechanged)
+- `ui.fullscreenChanged` - מצב המסך המלא של החלון שבו התוסף מוצג השתנה; payload: `{ fullscreen: boolean }`. הרשאת בסיס (מ-0.9.99): אין צורך להצהיר עליה. ראו [`ui.fullscreenChanged`](#event-uifullscreenchanged)
 - `navigation.changed` - מעבר בין מסכים ראשיים בלבד (library ↔ reading ↔ more ↔ settings) (הרשאה: `events.subscribe:navigation.changed`)
 - `reader.current_book_changed` - שינוי הספר/טאב הפעיל בלבד (הרשאה: `events.subscribe:reader.current_book_changed`)
 - `reader.current_ref_changed` - שינוי מיקום הקריאה הנוכחי (דף, פרק, סעיף) - **זה האירוע למעקב אחרי מיקום!** (הרשאה: `events.subscribe:reader.current_ref_changed`)
@@ -5639,6 +6252,32 @@ Otzaria.on('reader.selection_changed', (data) => {
 - `plugin.permissions_changed` - שינוי הרשאות (מחזיר `{ permissions: string[] }` - רשימת כל ההרשאות המאושרות) (הרשאה: `events.subscribe:plugin.permissions_changed`)
 - `search.completed` - חיפוש טקסט מלא בטאב חיפוש של אוצריא הסתיים בהצלחה, עם המונה הסופי (הרשאה: `events.subscribe:search.completed`, מגרסה 0.9.99; ראו [`search.completed`](#event-searchcompleted))
 - `search.fieldAction.invoked` / `search.fieldAction.stopRequested` / `search.fieldAction.ended` - סשן של כפתור התוסף בשדה חיפוש. נשלחים רק לתוסף הבעלים, ללא הרשאת subscribe (מגרסה 0.9.98.1; ראו [כפתורים בשדות החיפוש](#כפתורים-בשדות-החיפוש-searchfieldactions))
+
+### Event: `ui.fullscreenChanged`
+
+מגרסה 0.9.99. אירוע שידור לקריאה בלבד: מצב המסך המלא של החלון שבו התוסף מוצג
+השתנה. הוא נשלח בכל שינוי, לא רק כשהתוסף ביקש אותו: כפתור המסך המלא, F11,
+Escape, "חזור" באנדרואיד, או יציאה אוטומטית כשהמשתמש עובר למסך אחר. ערך זהה
+למצב הנוכחי אינו נשלח שוב.
+
+- **payload:** `{ fullscreen: boolean }`, המצב החדש.
+- **הרשאה:** הרשאת בסיס (`events.subscribe:ui.fullscreenChanged`): אין צורך
+  להצהיר עליה ואין מה לאשר.
+- **חלון:** האירוע מגיע רק לתוסף שמוצג בחלון ששינה מצב, ולא לתוסף בחלון אחר.
+- **אירוע מצב:** תוסף מושהה (יצא מהלשונית) מקבל אחרי `plugin.resumed` רק את המצב
+  האחרון, כמו `theme.changed`.
+- **אין שליחה בטעינה:** האירוע מדווח על שינוי. תוסף שנפתח או נטען מחדש כשהחלון
+  כבר במסך מלא לא יקבל אירוע עד השינוי הבא, ולכן התווית ההתחלתית היא "מסך מלא"
+  והיא מתעדכנת לפי האירוע.
+- **מארח ישן** (לפני 0.9.99): האירוע אינו נשלח. הרישום אליו אינו שגיאה, ולכן
+  תוסף שתומך גם בו משאיר את התווית הרגילה.
+
+```javascript
+Otzaria.on('ui.fullscreenChanged', ({ fullscreen }) => {
+  fullscreenButton.textContent = fullscreen ? 'יציאה ממסך מלא' : 'מסך מלא';
+  document.body.classList.toggle('is-fullscreen', fullscreen);
+});
+```
 
 ### Event: `search.completed`
 
@@ -5762,7 +6401,7 @@ Otzaria.on('plugin.boot', async (payload) => {
 
 // האזנה לשינוי ערכת צבעים
 Otzaria.on('theme.changed', (theme) => {
-  document.body.style.background = theme.colorScheme.surface;
+  applyTheme(theme); // הפונקציה המלאה: DESIGN_GUIDE.md § פונקציית applyTheme
 });
 
 // האזנה לשינוי ספר
@@ -6207,6 +6846,7 @@ async function scheduleReminder(title, body, dateTime) {
 | `resultsProvider` | לא | שם ספק תוצאות חיצוני (אותיות קטנות, עד 64 תווים). כשהשורה מסומנת, טאב החיפוש מציג מדור תוצאות מהתוסף דרך `search.external.requested` (ראו `reader.registerExternalSearchProvider`). סותר את `openPluginOnSubmit`. |
 | `resultsTitle` | לא | כותרת מדור התוצאות בטאב החיפוש (עד 120 תווים); דורש `resultsProvider`. ברירת המחדל: `title`. |
 | `resultsAction` | לא | מגרסה 0.9.98.3: כיתוב כפתור (עד 120 תווים) בטאב החיפוש. הכפתור מוצג כשהחיפוש הסתיים, גם בלי תוצאות, ולחיצה פותחת את דף התוסף עם `search.requested` על אותו חיפוש. דורש `openPluginOnSubmit`. |
+| `resultsActionIcon` | לא | מגרסה 0.9.99: שם אייקון לכפתור `resultsAction` (עד 128 תווים), באותו פורמט של שאר אייקוני התוספים ([ICONS.md](ICONS.md): שם בלי תחילית, או `otzaria:` / `fluent:`). בלעדיו, או עם שם שאינו מוכר, הכפתור מציג את אייקון "פתח" (ובהתקנה מתקבלת אזהרה על שם לא מוכר). דורש `resultsAction`, וגם `minAppVersion: "0.9.99"`: מארח ישן יותר דוחה את המניפסט על מפתח לא מוכר, ולא מתעלם ממנו. |
 | `visibleInModes` | לא | מערך לא-ריק מתוך `"exact"`, `"advanced"`, `"fuzzy"`; ברירת המחדל היא כל המצבים. |
 | `disabledSearchOptions` | לא | אובייקט `מצב → מזהי אפשרויות מילה` להשבתה כשה-checkbox מסומן. |
 
@@ -6585,6 +7225,8 @@ API — מפונה. הפינוי שקוף באותו אופן ככיבוי אח�
   עם `error.invalid_params`.
 - עובד גם ברישום דינמי דרך `reader.addContextMenuItem`, וב-`reader.updateContextMenuItem`.
 - פריט `separator` שהתוסף הוסיף בעצמו בתחילת הקבוצה אינו מכפיל את הקו.
+- מ-`0.9.99`, כשיותר מתוסף אחד מוסיף פריטים לאותו תפריט, כל הפריטים מוצגים
+  בתת-תפריט אחד "תוספים", באותו סדר ועם אותם קווים. תוסף יחיד נשאר בשורה.
 
 ### action — פעולת host על פריט תפריט הקשר
 
@@ -6846,6 +7488,7 @@ Otzaria.on('plugin.boot', async (payload) => {
     "library.books.provide",
     "search.fulltext.read",
     "search.field_actions",
+    "search.semantic.read",
     "reader.open",
     "navigation.write",
     "notes.read",
@@ -7027,7 +7670,7 @@ await Otzaria.call('reader.addContextMenuItem', {
   הטקסט המסומן ולפעול עליו בדף שלו.
 - `type` יכול להיות `item`,‏ `submenu`,‏ `color-row` או `separator`
 - תת־תפריט מקבל `children`; שורת צבעים מקבלת `colors` עם `id`,‏ `color`,‏ `label`,‏ `selected` ו־`icon` אופציונלי. כאשר `icon` קיים הוא מוצג במקום גוש הצבע ומתאים לפעולות קומפקטיות כמו מחק
-- `contexts` הוא מערך ויכול להכיל את `reader-selection`, את `reader-page-shape-selection`, או את שניהם באותו פריט. מ-`0.9.97` נתמך גם `reader-highlight` (ראו למטה), ומ־`0.9.98.1` נתמכים גם `reader-book` (ללא סימון) וארבעת הקשרי המפרשים וה־PDF (ראו למטה). ערכי `contexts` חייבים להיות חוקיים וייחודיים. פריט שלא מגדיר `contexts` מופיע בשני הקשרי הבחירה (כהתנהגות הרישום המקורית).
+- `contexts` הוא מערך ויכול להכיל את `reader-selection`, את `reader-page-shape-selection`, או את שניהם באותו פריט. מ-`0.9.97` נתמך גם `reader-highlight` (ראו למטה), מ־`0.9.98.1` נתמכים גם `reader-book` (ללא סימון) וארבעת הקשרי המפרשים וה־PDF, ומ־`0.9.99` גם `library-book` (ספר בעץ הספרייה; ראו למטה). ערכי `contexts` חייבים להיות חוקיים וייחודיים. פריט שלא מגדיר `contexts` מופיע בשני הקשרי הבחירה (כהתנהגות הרישום המקורית).
 - מ־`0.9.99`, `bookTypes` ו־`bookSources` (אופציונליים, על פריט עליון בלבד) מגבילים את הפריט לספרים מסוימים, בדיוק כמו בפקדי הסרגל (ראו `reader.addToolbarItem`): הם נבדקים מול `type` ו־`source` שב־payload של הלחיצה, כלומר הספר שעליו לחצו. במפרש זה ספר המפרש ולא `mainBook`. קיצור מקלדת שמפעיל את הפריט (`contextMenuItemId`) כפוף לאותו מסנן. אוצריא ישנה מתעלמת מהשדות, ולכן הצהרה במניפסט מחייבת `minAppVersion: 0.9.99`.
 - ילד שלא מגדיר `contexts` יורש את המערך של אביו. ילד שמגדיר `contexts` במפורש מוצג רק בהקשרים שלו, ללא איחוד אוטומטי עם הקשר האב; ההקשרים המפורשים חייבים להיות תת־קבוצה של הקשרי האב.
 - אפשר להגדיר `onClickEvent` או `onColorClickEvent` כאירוע מותאם אישית
@@ -7142,6 +7785,40 @@ try {
 } catch (error) {
   if (!String(error?.code ?? error).includes('unsupported_context')) throw error;
   await Otzaria.call('reader.addContextMenuItem', { ...item, contexts: legacy });
+}
+```
+
+**ספר בעץ הספרייה — `library-book` (מ־`0.9.99`):**
+פריט עם `contexts: ['library-book']` מופיע בסוף תפריט ההקשר של ספר בספרייה:
+לחיצה ימנית (או לחיצה ארוכה במגע) על שורה בעץ, על כרטיס ברשת או על תוצאת
+איתור. הוא נוסף אחרי הפריטים המובנים ("הוסף לבחירה", ובמסכת בבלי גם בחירת
+פורמט הפתיחה) ואינו מחליף אותם. ההקשר אינו נכלל בברירת המחדל, ואינו מוצג
+בספרים מספקים חיצוניים (`type: 'external'`). ההרשאה היא `reader.context_menu`,
+כמו בשאר ההקשרים, ו־`bookTypes`/`bookSources` מסננים לפי הספר שנלחץ.
+עבור רישום במניפסט יש להגדיר `minAppVersion: "0.9.99"`. בגרסאות קודמות
+רישום פריט שמכיל את ההקשר נדחה ב־`error.unsupported_context`.
+
+אין ספר פתוח ואין מיקום: ב־`selection` יש את זהות הספר (`id`, `bookId`,
+`bookUid`, `type`, `source`, ו־`external` כשיש), את `bookTitle` ואת
+`categoryPath` בצורה של [`library.getTree`](#librarygettree) (`/הלכה/משנה
+תורה`). `text` ו־`selectedText` ריקים, ו־`currentRef`/`currentIndex` הם `null`.
+
+```json
+{
+  "minAppVersion": "0.9.99",
+  "permissions": ["app.startup_contributions", "reader.context_menu"],
+  "contributes": {
+    "startup": {
+      "contextMenuItems": [
+        {
+          "id": "add-to-plan",
+          "title": "הוסף לתוכנית הלימוד",
+          "contexts": ["library-book"],
+          "openPlugin": true
+        }
+      ]
+    }
+  }
 }
 ```
 
@@ -7531,6 +8208,8 @@ await Otzaria.call('reader.setHighlight', {
 ```
 
 הצבעים חייבים להיות `#RRGGBB` או `#RRGGBBAA`. ההדגשה ממופה מחדש אל הטקסט המוצג לאחר שינויי ניקוד, טעמים והחלפות תצוגה. ההדגשות אינן נשמרות בדיסק: התוסף אחראי להתמדה ולהקמה מחדש לאחר `plugin.boot`.
+
+**צבע האותיות בהדגשה.** כשההדגשה צובעת רקע (`markerMode: "text-background"`, ברירת המחדל) ואין `foregroundColor`, אוצריא בוחרת לאותיות כהה (`#1F1F1F`) או לבן לפי בהירות `backgroundColor`, כך שהן קריאות בכל ערכה, כולל כהה. רקע שקוף מאוד (`opacity` נמוך) נשאר בצבע הערכה, כי הקריאות תלויה ברקע הקריאה. מומלץ בכל זאת לקבוע `foregroundColor` כשהצבע חשוב לכם; הוא תמיד גובר על החישוב. הדגשה במצב `box`, `underline` ו-`line-marker` לא נוגעת בצבע האותיות (חוץ מהדגשה חשופה, שמצוירת ברקע אטום בכל מצב).
 
 ---
 

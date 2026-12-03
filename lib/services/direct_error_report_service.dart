@@ -7,6 +7,8 @@ import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:http/http.dart' as http;
 import 'package:otzaria/core/messages/report_messages.dart';
 import 'package:otzaria/core/user_state/pending_report_store.dart';
+import 'package:otzaria/reports/report_queue_flush.dart';
+import 'package:otzaria/reports/repository/sent_report_history.dart';
 import 'package:otzaria/services/offline_report_script_builder.dart';
 import 'package:otzaria/services/sent_reports_counter.dart';
 import 'package:otzaria/settings/engine/settings_repository.dart';
@@ -78,6 +80,11 @@ class DirectReportDeliveryResult {
   bool get isQueued => status == DirectReportDeliveryStatus.queued;
 }
 
+typedef DirectReportQueueSnapshot = ({
+  List<DirectErrorReport> reports,
+  int unreadableCount,
+});
+
 class DirectErrorReportService {
   static const String _endpoint = 'https://otzaria.org/api/reportingerrors';
   static const String queueBoxName = 'error_reports_queue';
@@ -85,30 +92,34 @@ class DirectErrorReportService {
   static const String sentReportsKey = 'sent_reports';
   static const int maxSentReportsToKeep = 100;
   static const Duration _timeout = Duration(seconds: 10);
-  static const Duration _flushInterval = Duration(minutes: 5);
   static const int _maxQueuedFlushPerRun = 20;
   static const String _otzariaDirectReportTarget = 'אוצריא';
   static const String _sefariaDirectReportTarget = 'ספריא';
 
-  static Timer? _flushTimer;
-  static bool _isFlushing = false;
-  static Completer<void>? _flushInFlight;
+  static final _flush = ReportQueueFlush();
+  static final _linkDeliveries = Expando<Map<String, _LinkDelivery>>();
 
   /// עוצר את השליחה האוטומטית וממתין לשליחה שבאמצע, כדי שכתיבה חיצונית לתור
   /// (שחזור מגיבוי) לא תדרוס אותה. `startAutomaticFlush` מפעיל מחדש בעלייה.
-  static Future<void> suspendAutomaticFlush() async {
-    _flushTimer?.cancel();
-    _flushTimer = null;
-    await _flushInFlight?.future;
-  }
+  static Future<void> suspendAutomaticFlush() => _flush.suspend();
 
   /// סוגי התור במסד המשותף — זהים למפתחות שהמיגרציה מ-Hive יצרה.
   static const String pendingKind = '$queueBoxName/$pendingReportsKey';
+  static const String linkTargetsPendingKind = kLinkTargetsPendingKind;
+
+  /// Unknown structured kinds must not be restored into an older collector's
+  /// free-text path. This also protects a payload with a missing kind.
+  static String pendingKindForPayload(Map<String, dynamic> payload) {
+    return needsProtectedDirectReportQueue(payload)
+        ? linkTargetsPendingKind
+        : pendingKind;
+  }
+
   static const String sentKind = '$queueBoxName/$sentReportsKey';
 
   final http.Client _client;
   final PendingReportStore _reports;
-  final SentReportsCounter _sentCounter;
+  final SentReportHistory<DirectErrorReport> _sentHistory;
 
   DirectErrorReportService({
     http.Client? client,
@@ -116,12 +127,16 @@ class DirectErrorReportService {
     SentReportsCounter? sentCounter,
   }) : _client = client ?? http.Client(),
        _reports = reportStore ?? PendingReportStore.instance,
-       _sentCounter =
-           sentCounter ??
-           SentReportsCounter(
-             boxName: queueBoxName,
-             database: reportStore?.database,
-           );
+       _sentHistory = SentReportHistory(
+         store: reportStore,
+         counter: sentCounter,
+         boxName: queueBoxName,
+         kind: sentKind,
+         idField: 'id',
+         limit: maxSentReportsToKeep,
+         fromJson: DirectErrorReport.fromJson,
+         rejectionField: 'rejectionReason',
+       );
 
   /// לקריאה לפני onWindowClose במופע הארוך-טווח (של `startAutomaticFlush`):
   /// ב-Windows admin install ניקוי socket handles ביציאה תוקע לכמה שניות.
@@ -163,32 +178,75 @@ class DirectErrorReportService {
     );
   }
 
-  Future<int> getPendingReportsCount() => _reports.countByKind(pendingKind);
-
-  Future<List<DirectErrorReport>> getPendingReports() async {
-    return (await _reports.listByKind(pendingKind)).map(_decode).toList();
+  /// מצב הדיווח: `queued`, `sent`, `rejected` או `unknown`, שאינו סופי:
+  /// במעבר מהתור להיסטוריה הדיווח עשוי להיעדר רגע משתי הרשימות.
+  Future<String> lookupReportStatus(String reportId) async {
+    final sent = await _rowOf(sentKind, reportId);
+    // ניסיון נוסף עשוי להישאר בתור אחרי שכבר נרשמה מסירה.
+    if (sent != null && sent.payload['rejectionReason'] == null) return 'sent';
+    if (await _rowOf(pendingKind, reportId) != null) return 'queued';
+    return sent == null ? 'unknown' : 'rejected';
   }
 
-  /// היסטוריית הנשלחים מוצגת מהחדש לישן, ולכן הפוכה לסדר ההוספה.
-  Future<List<DirectErrorReport>> getSentReports() async {
-    return (await _reports.listByKind(sentKind)).reversed.map(_decode).toList();
+  Future<int> getPendingReportsCount() => _reports.countByKind(
+    pendingKind,
+    additionalKind: linkTargetsPendingKind,
+  );
+
+  Future<List<DirectErrorReport>> getPendingReports() async =>
+      (await getPendingReportsSnapshot()).reports;
+
+  Future<DirectReportQueueSnapshot> getPendingReportsSnapshot() async =>
+      _decodeReports(
+        await _reports.listByKind(
+          pendingKind,
+          additionalKind: linkTargetsPendingKind,
+        ),
+      );
+
+  static DirectReportQueueSnapshot _decodeReports(
+    Iterable<PendingReport> rows,
+  ) {
+    final reports = <DirectErrorReport>[];
+    var unreadableCount = 0;
+    for (final row in rows) {
+      final report = _tryDecode(row);
+      if (report == null) {
+        unreadableCount++;
+      } else {
+        reports.add(report);
+      }
+    }
+    return (reports: reports, unreadableCount: unreadableCount);
   }
 
-  Future<void> deleteSentReport(String reportId) async {
-    await _reports.deleteIds(await _rowIdsOf(sentKind, reportId));
+  static DirectErrorReport? _tryDecode(PendingReport row) {
+    try {
+      return _decode(row);
+    } on ArgumentError {
+      return null;
+    } on FormatException {
+      return null;
+    } on TypeError {
+      return null;
+    }
   }
+
+  /// Unknown records stay on disk; a future client may understand them.
+  /// The snapshot exposes their count instead of hiding the entire history.
+  Future<DirectReportQueueSnapshot> getSentReportsSnapshot() async =>
+      _decodeReports((await _reports.listByKind(sentKind)).reversed);
+
+  Future<List<DirectErrorReport>> getSentReports() async =>
+      (await getSentReportsSnapshot()).reports;
+
+  Future<void> deleteSentReport(String reportId) =>
+      _sentHistory.delete(reportId);
 
   /// כל הדיווחים שנשלחו אי-פעם — לא רק אלה שנשארו בהיסטוריה.
-  Future<int> getSentReportsTotal() async {
-    final total = await _sentCounter.read();
-    final kept = _sentReportsCount(await _reports.listByKind(sentKind));
-    return total > kept ? total : kept;
-  }
+  Future<int> getSentReportsTotal() => _sentHistory.total();
 
-  Future<void> clearSentReports() async {
-    await _reports.deleteAllOfKind(sentKind);
-    await _sentCounter.reset();
-  }
+  Future<void> clearSentReports() => _sentHistory.clear();
 
   /// מעדכן דיווח בתור. תוכן ששונה מקבל `report_id` חדש: ייתכן שהגרסה הקודמת
   /// כבר נקלטה בשרת, ואותו מזהה עם תוכן אחר נדחה שם ב-409.
@@ -198,13 +256,20 @@ class DirectErrorReportService {
       return;
     }
 
-    final previousDigest = _digestOrNull(_decode(row));
+    final previous = _tryDecode(row);
+    if (previous == null) return;
+    final previousDigest = _digestOrNull(previous);
     final contentChanged =
         previousDigest == null || previousDigest != _digestOrNull(report);
     final updated = contentChanged
         ? report.withId(DirectErrorReport.generateId(report.id))
         : report;
-    await _reports.updatePayload(row.id, updated.toJson());
+    await _reports.updatePayload(
+      row.id,
+      updated.toJson(),
+      kind: pendingKindForPayload(updated.toJson()),
+      expectedPayloadId: report.id,
+    );
   }
 
   /// 409 = התוכן הזה לא נקלט; שליחתו מחדש היא הגשה חדשה, ולכן במזהה חדש (§2.3).
@@ -224,22 +289,39 @@ class DirectErrorReportService {
   }
 
   Future<void> deletePendingReport(String reportId) async {
-    await _reports.deleteIds(await _rowIdsOf(pendingKind, reportId));
+    await _reports.deleteIds(
+      await _reports.idsWhere(
+        pendingKind,
+        'id',
+        reportId,
+        additionalKind: linkTargetsPendingKind,
+      ),
+      expectedPayloadId: reportId,
+    );
   }
 
   static DirectErrorReport _decode(PendingReport row) =>
       DirectErrorReport.fromJson(row.payload);
 
-  Future<List<int>> _rowIdsOf(String kind, String reportId) =>
-      _reports.idsWhere(kind, 'id', reportId);
-
   Future<PendingReport?> _rowOf(String kind, String reportId) =>
-      _reports.findByPayloadId(kind, reportId);
+      _reports.findByPayloadId(
+        kind,
+        reportId,
+        additionalKind: kind == pendingKind ? linkTargetsPendingKind : null,
+      );
 
   /// מסמן דיווח מהתור כנשלח ידנית: מעביר אותו להיסטוריית הנשלחים
   /// ומסיר אותו מהתור, מבלי לפנות לשרת.
   Future<void> markPendingReportAsSent(DirectErrorReport report) async {
-    await _saveSentReport(report);
+    if (report.isLinkTarget) {
+      await _linkDeliveries[_reports.database]?[report.id]?.result;
+      final stored = await _rowOf(sentKind, report.id);
+      if (stored?.payload['serverAcceptedLinkTarget'] == true) {
+        await deletePendingReport(report.id);
+        return;
+      }
+    }
+    await _saveSentReport(report.copyWith(serverAcceptedLinkTarget: false));
     await deletePendingReport(report.id);
   }
 
@@ -252,7 +334,10 @@ class DirectErrorReportService {
   }
 
   Future<void> clearPendingReports() async {
-    await _reports.deleteAllOfKind(pendingKind);
+    await _reports.deleteAllOfKind(
+      pendingKind,
+      additionalKind: linkTargetsPendingKind,
+    );
   }
 
   Future<DirectReportDeliveryResult> submitPendingReport(
@@ -263,10 +348,16 @@ class DirectErrorReportService {
       await deletePendingReport(report.id);
     } else if (result.isIdConflict) {
       final row = await _rowOf(pendingKind, report.id);
-      if (row != null) {
+      final queued = row == null ? null : _tryDecode(row);
+      if (row != null &&
+          queued != null &&
+          queued.contentDigest == report.contentDigest) {
+        final retry = _withNewIdAfterConflict(queued).toJson();
         await _reports.updatePayload(
           row.id,
-          _withNewIdAfterConflict(_decode(row)).toJson(),
+          retry,
+          kind: pendingKindForPayload(retry),
+          expectedPayloadId: report.id,
         );
       }
       return DirectReportDeliveryResult.failed(
@@ -301,8 +392,9 @@ class DirectErrorReportService {
   }) async {
     final directReportTargetLabel = _resolveDirectReportTargetLabel(report);
     final existing = await _rowOf(pendingKind, report.id);
+    final queued = existing == null ? null : _tryDecode(existing);
     if (existing != null &&
-        _digestOrNull(_decode(existing)) != _digestOrNull(report)) {
+        (queued == null || _digestOrNull(queued) != _digestOrNull(report))) {
       return DirectReportDeliveryResult.failed(
         ReportMessages.reportIdConflict,
         isIdConflict: true,
@@ -326,11 +418,15 @@ class DirectErrorReportService {
       );
     }
 
-    final attemptResult = await _trySend(report);
+    final attemptResult = await _deliver(report);
     if (attemptResult.isSuccess) {
       final sentRecord = _sentRecord(report, attemptResult);
-      await _saveSentReport(sentRecord);
-      unawaited(flushPendingReports(onlyAutomaticRetry: true));
+      if (!report.isLinkTarget ||
+          (existing == null && !attemptResult.isDuplicate)) {
+        _flush.runInBackground(
+          () => flushPendingReports(onlyAutomaticRetry: true),
+        );
+      }
       if (sentRecord.serverAcceptedCorrection == false) {
         return DirectReportDeliveryResult.sent(
           ReportMessages.correctionNotSupportedByServer(
@@ -354,6 +450,13 @@ class DirectErrorReportService {
     }
 
     if (attemptResult.isPermanentFailure) {
+      if (report.isLinkTarget && !attemptResult.isIdConflict) {
+        await _preserveRejectedLinkReport(
+          report,
+          attemptResult.message,
+          row: existing,
+        );
+      }
       return DirectReportDeliveryResult.failed(
         attemptResult.message,
         isIdConflict: attemptResult.isIdConflict,
@@ -375,7 +478,8 @@ class DirectErrorReportService {
 
   bool _isSefariaReport(DirectErrorReport report) {
     // הכלה ולא התאמה מדויקת: זהה לניתוב המייל בשרת (getEmailRecipients).
-    return report.sourceFolder.trim().toLowerCase().contains('sefaria');
+    return !report.isLinkTarget &&
+        report.sourceFolder.trim().toLowerCase().contains('sefaria');
   }
 
   String _resolveDirectReportTargetLabel(DirectErrorReport report) {
@@ -387,71 +491,69 @@ class DirectErrorReportService {
   Future<int> flushPendingReports({
     bool onlyAutomaticRetry = false,
   }) async {
-    if (_isOfflineMode || _isFlushing) {
-      return 0;
-    }
+    if (_isOfflineMode) return 0;
 
-    _isFlushing = true;
-    final inFlight = _flushInFlight = Completer<void>();
-    try {
-      final rowsToAttempt = await _reports.listByKind(
+    return _flush.run(() async {
+      final cursorKey =
+          '$pendingKind/${onlyAutomaticRetry ? 'automatic' : 'all'}';
+      final cursor = await _reports.readFlushCursor(cursorKey);
+      Future<List<PendingReport>> page(int afterId) => _reports.listByKind(
         pendingKind,
+        additionalKind: linkTargetsPendingKind,
         whereField: onlyAutomaticRetry ? 'queueType' : null,
         equals: DirectErrorReportQueueType.automaticRetry.name,
+        afterId: afterId,
         limit: _maxQueuedFlushPerRun,
       );
-
+      var rowsToAttempt = await page(cursor);
+      if (rowsToAttempt.isEmpty && cursor > 0) rowsToAttempt = await page(0);
       var sentCount = 0;
-
       for (final row in rowsToAttempt) {
-        final report = _decode(row);
-        final attemptResult = await _trySend(report);
-
-        if (attemptResult.isSuccess) {
-          await _reports.deleteIds([row.id]);
-          await _saveSentReport(_sentRecord(report, attemptResult));
-          sentCount++;
+        final report = _tryDecode(row);
+        if (report == null) {
+          // Advance without changing unknown data. A full page of future kinds
+          // must not starve the valid report on the next page indefinitely.
+          await _reports.writeFlushCursor(cursorKey, row.id);
           continue;
         }
-
-        if (attemptResult.isIdConflict) {
+        final attemptResult = await _deliver(report);
+        if (attemptResult.isSuccess) {
+          await _reports.deleteIds([row.id], expectedPayloadId: report.id);
+          sentCount++;
+        } else if (attemptResult.isIdConflict) {
           await _reports.updatePayload(
             row.id,
             _withNewIdAfterConflict(report).toJson(),
+            kind: pendingKindForPayload(report.toJson()),
+            expectedPayloadId: report.id,
           );
-          continue;
+        } else if (attemptResult.isPermanentFailure) {
+          if (report.isLinkTarget) {
+            await _preserveRejectedLinkReport(
+              report,
+              attemptResult.message,
+              row: row,
+            );
+          } else {
+            await _saveSentReport(
+              report.copyWith(rejectionReason: attemptResult.message),
+              countAsSent: false,
+            );
+            await _reports.deleteIds([row.id], expectedPayloadId: report.id);
+          }
+        } else {
+          // A transient failure retains this position for the next attempt.
+          break;
         }
-
-        if (attemptResult.isPermanentFailure) {
-          // לא חוזר לתור (§2.4), אבל נשמר בהיסטוריה כנדחה — אחרת ההצעה אובדת בשקט.
-          await _reports.deleteIds([row.id]);
-          await _saveSentReport(
-            report.copyWith(rejectionReason: attemptResult.message),
-            countAsSent: false,
-          );
-          continue;
-        }
-
-        break;
+        await _reports.writeFlushCursor(cursorKey, row.id);
       }
 
       return sentCount;
-    } finally {
-      _isFlushing = false;
-      _flushInFlight = null;
-      inFlight.complete();
-    }
+    });
   }
 
   Future<void> startAutomaticFlush() async {
-    if (_flushTimer != null) {
-      return;
-    }
-
-    unawaited(flushPendingReports(onlyAutomaticRetry: true));
-    _flushTimer = Timer.periodic(_flushInterval, (_) {
-      unawaited(flushPendingReports(onlyAutomaticRetry: true));
-    });
+    _flush.start(() => flushPendingReports(onlyAutomaticRetry: true));
   }
 
   /// הכתובת נשמרת בהגדרה המשותפת גם לדיווח על התוכנה, ולכן נבדקת באותו כלל.
@@ -461,10 +563,13 @@ class DirectErrorReportService {
     DirectErrorReport report, {
     required DirectErrorReportQueueType queueType,
   }) async {
-    final stored = await _reports.addIfAbsent(
-      pendingKind,
-      report.copyWith(queueType: queueType).toJson(),
-    );
+    final existing = await _rowOf(pendingKind, report.id);
+    final stored =
+        existing?.payload ??
+        await _reports.addIfAbsent(
+          pendingKindForPayload(report.toJson()),
+          report.copyWith(queueType: queueType).toJson(),
+        );
     if (_digestOrNull(DirectErrorReport.fromJson(stored)) !=
         _digestOrNull(report)) {
       return DirectReportDeliveryResult.failed(
@@ -475,32 +580,92 @@ class DirectErrorReportService {
     return null;
   }
 
-  Future<void> _saveSentReport(
-    DirectErrorReport report, {
-    bool countAsSent = true,
+  /// A link proposal remains editable after a server upgrade is required.
+  /// Only an explicit retry may send it again; automatic flushes skip manual.
+  Future<void> _preserveRejectedLinkReport(
+    DirectErrorReport report,
+    String reason, {
+    PendingReport? row,
   }) async {
-    final sentRows = await _reports.listByKind(sentKind);
-    final kept = _sentReportsCount(sentRows);
-    final existing = sentRows.where((row) => row.payload['id'] == report.id);
-    await _reports.deleteIds(existing.map((row) => row.id));
-    await _reports.add(sentKind, report.toJson());
-    await _reports.trimKind(sentKind, maxSentReportsToKeep);
-    if (countAsSent && existing.isEmpty) {
-      await _sentCounter.increment(floor: kept);
+    final preserved = report.copyWith(
+      queueType: DirectErrorReportQueueType.manual,
+      rejectionReason: reason,
+    );
+    if (row == null) {
+      await _reports.addIfAbsent(linkTargetsPendingKind, preserved.toJson());
+    } else {
+      await _reports.updatePayload(
+        row.id,
+        preserved.toJson(),
+        kind: linkTargetsPendingKind,
+        expectedPayloadId: report.id,
+      );
     }
   }
 
-  static int _sentReportsCount(List<PendingReport> rows) =>
-      rows.where((row) => row.payload['rejectionReason'] == null).length;
+  Future<_SendAttemptResult> _deliver(DirectErrorReport report) {
+    if (!report.isLinkTarget) return _sendAndRecord(report);
+    final digest = _digestOrNull(report);
+    if (digest == null) return _trySend(report);
+    final active = _linkDeliveries[_reports.database] ??= {};
+    final current = active[report.id];
+    if (current != null) {
+      return current.digest == digest
+          ? current.result.then(
+              (attempt) => attempt.isSuccess
+                  ? const _SendAttemptResult.success(isDuplicate: true)
+                  : attempt,
+            )
+          : Future.value(
+              _SendAttemptResult.permanentFailure(
+                ReportMessages.reportIdConflict,
+                isIdConflict: true,
+              ),
+            );
+    }
+    final result = _sendAndRecord(report).whenComplete(
+      () => active.remove(report.id),
+    );
+    active[report.id] = (digest: digest, result: result);
+    return result;
+  }
+
+  Future<_SendAttemptResult> _sendAndRecord(DirectErrorReport report) async {
+    if (report.isLinkTarget) {
+      final row = await _rowOf(sentKind, report.id);
+      final sent = row == null ? null : _tryDecode(row);
+      if (sent?.serverAcceptedLinkTarget == true &&
+          _digestOrNull(sent!) == _digestOrNull(report)) {
+        return _SendAttemptResult.success(isDuplicate: true);
+      }
+    }
+    final attempt = await _trySend(report);
+    if (attempt.isSuccess) await _saveSentReport(_sentRecord(report, attempt));
+    return attempt;
+  }
+
+  Future<void> _saveSentReport(
+    DirectErrorReport report, {
+    bool countAsSent = true,
+  }) => _sentHistory.save(report.id, report.toJson(), countAsSent: countAsSent);
 
   /// הרשומה להיסטוריית הנשלחים: הצעת תיקון מסומנת אם השרת תמך בה.
   DirectErrorReport _sentRecord(
     DirectErrorReport report,
     _SendAttemptResult attemptResult,
   ) {
-    if (!report.isTextCorrection) return report;
+    if (report.isLinkTarget) {
+      return report.copyWith(
+        serverAcceptedLinkTarget: true,
+        clearRejectionReason: true,
+      );
+    }
+    if (!report.isTextCorrection) {
+      return report.copyWith(clearRejectionReason: true);
+    }
     return report.copyWith(
       serverAcceptedCorrection: attemptResult.correctionSupported,
+      clearRejectionReason: true,
     );
   }
 
@@ -540,6 +705,11 @@ class DirectErrorReportService {
         // חוזה §2.4: רק 200 הוא קליטה.
         case ReportResponseKind.accepted
             when response.statusCode == HttpStatus.ok:
+          if (report.isLinkTarget && !reply.linkTargetSupported) {
+            return _SendAttemptResult.permanentFailure(
+              ReportMessages.linkTargetNotSupported,
+            );
+          }
           return _SendAttemptResult.success(
             isDuplicate: reply.duplicate,
             // היעדר correction_supported = אתר ישן שאינו מכיר הצעת תיקון.
@@ -551,8 +721,18 @@ class DirectErrorReportService {
             isIdConflict: true,
           );
         case ReportResponseKind.rejected:
+          if (report.isLinkTarget &&
+              (reply.rejectedField == 'report_kind' ||
+                  reply.body?['error'] == 'invalid_report_kind' ||
+                  reply.body?['error'] == 'invalid_kind')) {
+            return _SendAttemptResult.permanentFailure(
+              ReportMessages.linkTargetNotSupported,
+            );
+          }
           return _SendAttemptResult.permanentFailure(
-            ReportMessages.serverPermanentFailure(response.statusCode),
+            report.isLinkTarget
+                ? ReportMessages.reportRejectedPreserved
+                : ReportMessages.serverPermanentFailure(response.statusCode),
           );
         default:
           break;
@@ -577,6 +757,11 @@ class DirectErrorReportService {
     }
   }
 }
+
+typedef _LinkDelivery = ({
+  String digest,
+  Future<_SendAttemptResult> result,
+});
 
 class _SendAttemptResult {
   final bool isSuccess;

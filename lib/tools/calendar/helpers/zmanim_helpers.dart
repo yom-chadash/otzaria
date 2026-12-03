@@ -1,7 +1,10 @@
 import 'package:kosher_dart/kosher_dart.dart';
 import 'package:otzaria/tools/calendar/models/calendar_location.dart';
 import 'package:otzaria/tools/calendar/models/zman_definition.dart';
+import 'package:otzaria/tools/calendar/helpers/zmanim_time_format.dart';
 import 'package:timezone/timezone.dart' as tz;
+
+export 'package:otzaria/tools/calendar/helpers/zmanim_time_format.dart';
 
 class ZmanimCalendarContext {
   final ComplexZmanimCalendar zmanimCalendar;
@@ -71,10 +74,18 @@ Map<String, String> calculateDailyTimes(
   DateTime date,
   String city, {
   Set<String>? only,
+}) => _timeLabels(calculateDailyZmanim(date, city, only: only));
+
+/// אותו חישוב של [calculateDailyTimes], עם הרגע המלא להתראות. חצות הלילה
+/// נשאר בלילה שאחרי [date], גם כשבתצוגת השעון הוא כבר ביום האזרחי הבא.
+Map<String, CalculatedZman> calculateDailyZmanim(
+  DateTime date,
+  String city, {
+  Set<String>? only,
 }) {
   final context = buildZmanimCalendarContext(date, city);
   if (context == null) return {};
-  return _computeDailyTimes(
+  return _computeDailyZmanim(
     context: context,
     date: date,
     city: city,
@@ -85,8 +96,7 @@ Map<String, String> calculateDailyTimes(
 
 /// זמני היום לקואורדינטות שרירותיות — מקום שאינו ברשימת הערים.
 /// זמנים תלויי-עיר מחושבים עם ברירות מחדל: קידוש לבנה מושמט (אין נתוני
-/// עיר), הדלקת נרות לפי ברירת המחדל (30 דק'), וחצות הלילה בקירוב
-/// (חצות היום + 12 שעות).
+/// עיר) והדלקת נרות לפי ברירת המחדל (30 דק').
 Map<String, String> calculateDailyTimesForCoordinates(
   DateTime date, {
   required double latitude,
@@ -102,15 +112,21 @@ Map<String, String> calculateDailyTimesForCoordinates(
     elevation: elevation,
     timeZoneId: timeZoneId,
   );
-  return _computeDailyTimes(
-    context: context,
-    date: date,
-    city: '',
-    inIsrael: inIsrael,
+  return _timeLabels(
+    _computeDailyZmanim(
+      context: context,
+      date: date,
+      city: '',
+      inIsrael: inIsrael,
+    ),
   );
 }
 
-Map<String, String> _computeDailyTimes({
+Map<String, String> _timeLabels(Map<String, CalculatedZman> times) => {
+  for (final entry in times.entries) entry.key: entry.value.label,
+};
+
+Map<String, CalculatedZman> _computeDailyZmanim({
   required ZmanimCalendarContext context,
   required DateTime date,
   required String city,
@@ -130,7 +146,7 @@ Map<String, String> _computeDailyTimes({
     date: date,
   );
 
-  final Map<String, String> times = {};
+  final times = <String, CalculatedZman>{};
   for (final def in kZmanimRegistry) {
     if (only != null && !only.contains(def.id)) continue;
     if (def.isRelevant != null && !def.isRelevant!(jewishCalendar)) continue;
@@ -147,9 +163,14 @@ Map<String, String> _computeDailyTimes({
           city,
           pushToTzais: def.moladPushToTzais,
         );
-        if (label != null) times[def.id] = label;
+        if (label != null) {
+          times[def.id] = CalculatedZman(label: label);
+        }
       } else {
-        times[def.id] = formatZmanTime(dt, tzLocation);
+        times[def.id] = CalculatedZman(
+          label: formatZmanTime(dt, tzLocation),
+          instant: dt,
+        );
       }
     }
   }
@@ -159,78 +180,15 @@ Map<String, String> _computeDailyTimes({
       jewishCalendar.getDayOfOmer() != -1) {
     final omer = zmanimCalendar.getTzais();
     if (omer != null) {
-      times['omerCounting'] = formatZmanTime(omer, tzLocation);
+      times['omerCounting'] = CalculatedZman(
+        label: formatZmanTime(omer, tzLocation),
+        instant: omer,
+      );
     }
   }
 
   return times;
 }
-
-/// מחזיר את סימן השניות בשיטת "לוח עיתים לבינה": נקודה (`.`) כשהשניות
-/// 0–29, נקודותיים (`:`) כשהן 30–59. הסימן מציין לקורא אם הזמן האמיתי
-/// נופל במחצית הראשונה או השנייה של הדקה (הזמן עצמו אינו מעוגל).
-String secondsMarker(DateTime dt) => dt.second < 30 ? '.' : ':';
-
-/// תווי בידי לעטיפת השעה כיחידת LTR: LEFT-TO-RIGHT ISOLATE ו-POP.
-/// בלעדיהם סימן השניות (תו ניטרלי) נדחף משמאל למספרים בהקשר RTL, כי
-/// ספרות נחשבות לכיוון ימני בפתרון תווים ניטרליים. העטיפה מקבעת את סדר
-/// המקטע כ-LTR ומשאירה את הסימן צמוד מימין למספרים.
-const String _ltrIsolateStart = '\u2066';
-const String _ltrIsolateEnd = '\u2069';
-
-/// מעצב שעה לפורמט HH:MM עם תמיכה ב-timezone, ובסופו סימן שניות
-/// ([secondsMarker]) בשיטת לוח עיתים לבינה. הזמן נחתך לדקה ואינו מעוגל,
-/// והמקטע עטוף ב-LTR isolate לתצוגה תקינה ב-RTL.
-String formatZmanTime(DateTime dt, tz.Location tzLocation) {
-  final tzDateTime = tz.TZDateTime.from(dt, tzLocation);
-  final hh = tzDateTime.hour.toString().padLeft(2, '0');
-  final mm = tzDateTime.minute.toString().padLeft(2, '0');
-  return '$_ltrIsolateStart$hh:$mm${secondsMarker(tzDateTime)}$_ltrIsolateEnd';
-}
-
-final RegExp _isolatedClockTimePattern = RegExp(
-  '$_ltrIsolateStart(\\d{1,2}):(\\d{2})([.:]?)$_ltrIsolateEnd',
-);
-
-// LRM ורווח קשיח: כרטיסים זוגיים מפצלים כותרת מערך ברווח האחרון, וגוף
-// ההתראה מוצג בלי ה-isolate, ובלי ה-LRM ה-AM היה מתהפך לפני השעה.
-const String _periodSeparator = '‎ ';
-
-/// מחזיר את [text] לתצוגה, ובשעון 12 שעות ממיר כל שעה שעיצבה
-/// [formatZmanTime] ל-h:mm עם AM/PM. הנתונים עצמם נשארים ב-24 שעות למיון ולהתראות.
-String zmanTimeForDisplay(String text, {required bool twelveHourClock}) {
-  if (!twelveHourClock) return text;
-  return text.replaceAllMapped(_isolatedClockTimePattern, (match) {
-    final hour = int.parse(match[1]!);
-    final hour12 = hour % 12 == 0 ? 12 : hour % 12;
-    final period = hour < 12 ? 'AM' : 'PM';
-    return '$_ltrIsolateStart$hour12:${match[2]}${match[3]}'
-        '$_periodSeparator$period$_ltrIsolateEnd';
-  });
-}
-
-// תומך בעטיפת ה-LTR isolate ובסימן השניות האופציונלי (`.`/`:`).
-final RegExp _clockTimePattern = RegExp(
-  '^$_ltrIsolateStart?'
-  r'\d{1,2}:\d{2}[.:]?'
-  '$_ltrIsolateEnd?\$',
-);
-
-/// בודק אם מחרוזת זמן היא שעת-שעון (HH:MM) — שעבורה מיון לקסיקוגרפי שקול
-/// למיון כרונולוגי. זמני קידוש לבנה מוצגים כתאריך עברי ("ליל ... HH:MM")
-/// ואינם ברי-מיון כרונולוגי לפי מחרוזת התצוגה.
-bool isClockTime(String time) => _clockTimePattern.hasMatch(time);
-
-const List<String> _hebrewNightNames = [
-  '',
-  'ליל ראשון',
-  'ליל שני',
-  'ליל שלישי',
-  'ליל רביעי',
-  'ליל חמישי',
-  'ליל שישי',
-  'ליל שבת',
-];
 
 /// מעצב זמן קידוש לבנה כתאריך עברי לילי בזמן המקומי של העיר, למשל
 /// "ליל שני ט"ו לחודש 20:02".
@@ -293,30 +251,7 @@ String? formatKidushLevanaNight(
 
   // הרגע שייך ליום העברי הבא רק אם הוא חל אחרי שקיעת אותו יום אזרחי.
   final isNight = sunsetLocal != null && chosen.isAfter(sunsetLocal);
-  return _formatHebrewNightLabel(chosen, advanceToNextDay: isNight);
-}
-
-/// מעצב תאריך עברי לילי לתצוגה: "ליל <שבוע> <יום-חודש> לחודש HH:MM".
-/// [advanceToNextDay] מקדם את היום העברי (כשהרגע חל אחרי השקיעה).
-String _formatHebrewNightLabel(
-  DateTime moment, {
-  required bool advanceToNextDay,
-}) {
-  final time =
-      '$_ltrIsolateStart${moment.hour.toString().padLeft(2, '0')}:${moment.minute.toString().padLeft(2, '0')}${secondsMarker(moment)}$_ltrIsolateEnd';
-  final jewishDate = JewishDate.fromDateTime(
-    DateTime(moment.year, moment.month, moment.day),
-  );
-  if (advanceToNextDay) jewishDate.forward();
-  final formatter = HebrewDateFormatter()..hebrewFormat = true;
-  final dayOfMonth = formatter.formatHebrewNumber(
-    jewishDate.getJewishDayOfMonth(),
-  );
-  final dayOfWeek = jewishDate.getDayOfWeek();
-  final nightName = (dayOfWeek >= 1 && dayOfWeek <= 7)
-      ? _hebrewNightNames[dayOfWeek]
-      : '';
-  return '$nightName $dayOfMonth לחודש $time';
+  return formatHebrewNightLabel(chosen, advanceToNextDay: isNight);
 }
 
 // ===========================================================================
@@ -507,8 +442,7 @@ final List<ZmanDefinition> kZmanimRegistry = [
     title: 'נץ אסטרונומי',
     subtitle: 'בתיקון גובה',
     category: 'זריחה',
-    explanation:
-        '''זריחת החמה בתיקון גובה מלא — הזמן שבו השמש הייתה נראית מגובה המקום אילו האופק היה חשוף עד קו הים, ללא הרים מסתירים.
+    explanation: '''זריחת החמה בתיקון גובה מלא — הזמן שבו השמש הייתה נראית מגובה המקום אילו האופק היה חשוף עד קו הים, ללא הרים מסתירים.
 בערים גבוהות (כגון ירושלים) הוא מוקדם בכמה דקות מהנץ המקובל, ואין נוהגים על פיו למעשה.''',
     compute: (c) => c.cal.getSunrise(),
   ),
@@ -674,8 +608,7 @@ final List<ZmanDefinition> kZmanimRegistry = [
     id: 'chatzos',
     title: 'חצות היום',
     category: 'חצות',
-    explanation:
-        '''אמצע הזמן שבין הנץ לשקיעה המישוריים. וזה הזמן שהחמה באמצע השמים ובשיא גובהה.
+    explanation: '''אמצע הזמן שבין הנץ לשקיעה המישוריים. וזה הזמן שהחמה באמצע השמים ובשיא גובהה.
 חצות היום ולילה - אמצע הזמן שבין הנץ לשקיעה המישוריים הוא חצות היום, וי"ב שעות אחריו הוא חצות הלילה. וזה הזמן שהחמה באמצע השמים ובשיא גובהה.''',
     defaultEnabled: true,
     compute: (c) => c.cal.getChatzos(),
@@ -694,6 +627,7 @@ final List<ZmanDefinition> kZmanimRegistry = [
     category: 'חצות',
     explanation: '''חצות לילה אסטרונומי — אמצע בין שקיעת היום לזריחת המחרת.''',
     defaultEnabled: true,
+    displayAfterDayTimes: true,
     compute: (c) => c.cal.getSolarMidnight(),
   ),
 
@@ -703,8 +637,7 @@ final List<ZmanDefinition> kZmanimRegistry = [
     title: 'מנחה גדולה',
     subtitle: 'המאוחר',
     category: 'מנחה',
-    explanation:
-        '''המאוחר מבין חצי שעה זמנית אחרי חצות לבין 30 דקות קבועות אחרי חצות.''',
+    explanation: '''המאוחר מבין חצי שעה זמנית אחרי חצות לבין 30 דקות קבועות אחרי חצות.''',
     defaultEnabled: true,
     compute: (c) => c.cal.getMinchaGedolaGreaterThan30(),
   ),
@@ -802,8 +735,7 @@ final List<ZmanDefinition> kZmanimRegistry = [
     title: 'פלג המנחה',
     subtitle: '120 דק׳ (שוות)',
     category: 'פלג המנחה',
-    explanation:
-        '''פלג המנחה כשהיום מ-120 דקות קבועות לפני הזריחה עד 120 אחרי השקיעה.''',
+    explanation: '''פלג המנחה כשהיום מ-120 דקות קבועות לפני הזריחה עד 120 אחרי השקיעה.''',
     compute: (c) => c.cal.getPlagHamincha120Minutes(),
   ),
   ZmanDefinition(
@@ -829,8 +761,7 @@ final List<ZmanDefinition> kZmanimRegistry = [
     title: 'פלג המנחה',
     subtitle: '120 דק׳ (זמניות)',
     category: 'פלג המנחה',
-    explanation:
-        '''פלג המנחה כשהיום מ-120 דקות זמניות לפני הזריחה עד 120 אחרי השקיעה.''',
+    explanation: '''פלג המנחה כשהיום מ-120 דקות זמניות לפני הזריחה עד 120 אחרי השקיעה.''',
     compute: (c) => c.cal.getPlagHamincha120MinutesZmanis(),
   ),
   ZmanDefinition(
@@ -981,11 +912,11 @@ final List<ZmanDefinition> kZmanimRegistry = [
         c.cal.getSunset()?.add(const Duration(minutes: 13, seconds: 30)),
   ),
   ZmanDefinition(
-    id: 'tzeitItimLeVina',
+    id: 'tzeit18Minutes',
     title: 'צאת הכוכבים',
-    subtitle: 'עיתים לבינה',
+    subtitle: '18 דקות',
     category: 'צאת הכוכבים',
-    explanation: '''צאת הכוכבים לפי לוח עיתים לבינה — 18 דקות אחרי השקיעה.''',
+    explanation: '''צאת הכוכבים — 18 דקות אחרי השקיעה.''',
     defaultEnabled: true,
     compute: (c) => c.cal.getSunset()?.add(const Duration(minutes: 18)),
   ),
@@ -1018,8 +949,7 @@ final List<ZmanDefinition> kZmanimRegistry = [
     title: 'צאת הכוכבים',
     subtitle: 'חזו"א (9.3°)',
     category: 'צאת הכוכבים',
-    explanation:
-        '''צאת הכוכבים לפי חזון איש — 9.3° מתחת לאופק (כך מחשב לוח עיתים לבינה, 9.28°).''',
+    explanation: '''צאת הכוכבים לפי חזון איש — 9.3° מתחת לאופק.''',
     compute: (c) => c.cal.getTzaisGeonim9Point3Degrees(),
   ),
 
@@ -1103,11 +1033,48 @@ final List<ZmanDefinition> kZmanimRegistry = [
 
   // ── הדלקת נרות ומוצאי שבת/חג ─────────────────────────────────────────────
   ZmanDefinition(
+    id: 'fridayRegularMeal',
+    title: 'הימנעות מסעודה רגילה',
+    subtitle: 'תחילת שעה עשירית',
+    category: 'שבת וחג',
+    explanation: '''ביום שישי מצווה להימנע מסעודה רגילה מתחילת השעה העשירית, כדי להיכנס לשבת בתיאבון (שו״ע או״ח רמ״ט, ב; משנה ברורה ס״ק י״ז). הזמן מחושב בתשע שעות זמניות מהנץ לשקיעה לפי הגר״א. זהו זמן מומלץ להימנעות מסעודה רגילה, ולא איסור כללי על אכילה.''',
+    isRelevant: (jc) => jc.getDayOfWeek() == 6 && !jc.isTaanis(),
+    compute: (c) => c.cal.getShaahZmanisBasedZman(
+      c.cal.getElevationAdjustedSunrise(),
+      c.cal.getElevationAdjustedSunset(),
+      9,
+    ),
+  ),
+  ZmanDefinition(
+    id: 'melaveMalka',
+    title: 'מלווה מלכה לכתחילה',
+    subtitle: 'סוף שעה רביעית',
+    category: 'שבת וחג',
+    explanation: '''סוף שעה רביעית בליל מוצאי שבת הוא אחד הזמנים המובאים לכתחילה לסעודת מלווה מלכה. אוצריא מחשבת שליש מהלילה שבין שקיעת שבת לזריחת יום ראשון ומוסיפה אותו לשקיעה. ראוי להקדים את הסעודה סמוך לצאת השבת. להרחבה על הדעה: https://itimlabina.co.il/times/43''',
+    isRelevant: (jc) {
+      if (!_isMotzeiShabbos(jc)) return false;
+      final tomorrow = jc.clone()..forward();
+      return tomorrow.getYomTovIndex() != JewishCalendar.TISHA_BEAV;
+    },
+    displayAfterDayTimes: true,
+    compute: (c) {
+      final date = c.cal.getCalendar();
+      final tomorrow = ZmanimCalendar.intGeolocation(c.cal.getGeoLocation())
+        // רק התאריך משמש לחישוב; יום לוח הבא נשמר גם במעבר שעון.
+        ..setCalendar(DateTime.utc(date.year, date.month, date.day + 1))
+        ..setUseElevation(c.cal.isUseElevation());
+      return c.cal.getShaahZmanisBasedZman(
+        c.cal.getElevationAdjustedSunset(),
+        tomorrow.getElevationAdjustedSunrise(),
+        4,
+      );
+    },
+  ),
+  ZmanDefinition(
     id: 'candleLighting',
     title: 'הדלקת נרות',
     category: 'שבת וחג',
-    explanation:
-        '''זמן הדלקת נרות — מספר הדקות לפני השקיעה משתנה לפי מנהג העיר; ברירת המחדל היא 30 דקות.''',
+    explanation: '''זמן הדלקת נרות — מספר הדקות לפני השקיעה משתנה לפי מנהג העיר; ברירת המחדל היא 30 דקות.''',
     isRelevant: _isErevShabbosOrYomTov,
     isHolidaySpecial: true,
     defaultEnabled: true,
@@ -1247,11 +1214,11 @@ final List<ZmanDefinition> kZmanimRegistry = [
         c.cal.getSunset()?.add(const Duration(minutes: 13, seconds: 30)),
   ),
   ZmanDefinition(
-    id: 'fastEndItimLenient',
+    id: 'fastEnd18Minutes',
     title: 'יציאת הצום',
-    subtitle: 'לקולא — עיתים לבינה',
+    subtitle: 'לקולא — 18 דקות',
     category: 'תעניות',
-    explanation: '''סיום הצום לקולא — 18 דקות אחרי השקיעה (עיתים לבינה).''',
+    explanation: '''סיום הצום לקולא — 18 דקות אחרי השקיעה.''',
     isRelevant: _isTaanisNotYomKippur,
     defaultEnabled: true,
     compute: (c) => c.cal.getSunset()?.add(const Duration(minutes: 18)),
@@ -1267,11 +1234,11 @@ final List<ZmanDefinition> kZmanimRegistry = [
     compute: (c) => c.cal.getSunset()?.add(const Duration(minutes: 18)),
   ),
   ZmanDefinition(
-    id: 'fastEndItimStringent',
+    id: 'fastEnd22Minutes',
     title: 'יציאת הצום',
-    subtitle: 'לחומרא — עיתים לבינה',
+    subtitle: 'לחומרא — 22 דקות',
     category: 'תעניות',
-    explanation: '''סיום הצום לחומרא — 22 דקות אחרי השקיעה (עיתים לבינה).''',
+    explanation: '''סיום הצום לחומרא — 22 דקות אחרי השקיעה.''',
     isRelevant: _isTaanisNotYomKippur,
     defaultEnabled: true,
     compute: (c) => c.cal.getSunset()?.add(const Duration(minutes: 22)),

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:otzaria_context_menu/otzaria_context_menu.dart' as menu;
 import 'package:otzaria/core/windowing/app_window_keys.dart';
@@ -16,6 +17,32 @@ export 'package:otzaria_context_menu/otzaria_context_menu.dart'
 VoidCallback _registerMenuEscape(OnKeyEventCallback handler) {
   EscapeLayers.add(handler);
   return () => EscapeLayers.remove(handler);
+}
+
+/// לחיצה ארוכה בתוך האזור שייכת לאב (למשל גרירה), ולא פותחת תפריט הקשר.
+/// האב פותח את התפריט בעצמו דרך [openContextMenuWithin].
+class ContextMenuLongPressOwner extends InheritedWidget {
+  const ContextMenuLongPressOwner({super.key, required super.child});
+
+  @override
+  bool updateShouldNotify(ContextMenuLongPressOwner oldWidget) => false;
+}
+
+/// פותח את תפריט ההקשר הראשון שבתת-העץ של [context].
+void openContextMenuWithin(BuildContext context, Offset globalPosition) {
+  AppContextMenuRegionState? region;
+  void visit(Element element) {
+    if (region != null) return;
+    if (element is StatefulElement &&
+        element.state is AppContextMenuRegionState) {
+      region = element.state as AppContextMenuRegionState;
+      return;
+    }
+    element.visitChildren(visit);
+  }
+
+  context.visitChildElements(visit);
+  region?.openMenuAt(globalPosition);
 }
 
 /// תפריט הקשר עם עיצוב האפליקציה ותצוגה מקדימה של ספרים.
@@ -68,8 +95,11 @@ class AppContextMenuRegionState extends State<AppContextMenuRegion> {
 
   Future<void> showMenu() async => _menuKey.currentState?.showMenu();
 
-  Future<void> openMenuAt(Offset globalPosition) async =>
-      _menuKey.currentState?.openMenuAt(globalPosition);
+  /// [kind] הוא סוג המצביע שגרם לפתיחה; במגע התפריט נפתח לצד האצבע.
+  Future<void> openMenuAt(
+    Offset globalPosition, {
+    PointerDeviceKind? kind,
+  }) async => _menuKey.currentState?.openMenuAt(globalPosition, kind: kind);
 
   @override
   void dispose() {
@@ -85,11 +115,15 @@ class AppContextMenuRegionState extends State<AppContextMenuRegion> {
       presentation: presentation,
       // ESC מחלון אחר (אותו FocusManager) לא סוגר תפריט בחלון הזה.
       registerEscape: _registerWindowEscape,
+      isActiveWindow: AppWindowKeys.isActiveWindow,
       menuBuilder: widget.menuBuilder,
       menuItemKeysByLabel: widget.menuItemKeysByLabel,
       onSecondaryTapDown: widget.onSecondaryTapDown,
       onHoverEnter: widget.onHoverEnter,
-      openOnLongPress: widget.openOnLongPress,
+      openOnLongPress:
+          widget.openOnLongPress &&
+          context.getInheritedWidgetOfExactType<ContextMenuLongPressOwner>() ==
+              null,
       shouldPreserveSelectionOnSecondaryTap:
           widget.shouldPreserveSelectionOnSecondaryTap,
       onMenuOpening: (context, position) {

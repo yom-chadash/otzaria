@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:bloc_test/bloc_test.dart';
 import 'package:flutter/foundation.dart';
@@ -26,16 +27,23 @@ import 'package:otzaria/navigation/bloc/navigation_bloc.dart';
 import 'package:otzaria/navigation/bloc/navigation_event.dart';
 import 'package:otzaria/navigation/bloc/navigation_state.dart';
 import 'package:otzaria/navigation/view/tab_search_menu.dart';
+import 'package:otzaria/personal_notes/models/personal_note.dart';
 import 'package:otzaria/personal_notes/widgets/personal_note_editor_dialog.dart';
+import 'package:otzaria/personal_notes/widgets/personal_note_view_dialog.dart';
+import 'package:otzaria/plugins/services/plugin_host_shortcuts.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/search/view/search_dialog.dart';
 import 'package:otzaria/settings/engine/settings_bloc.dart';
 import 'package:otzaria/settings/engine/settings_event.dart';
 import 'package:otzaria/settings/engine/settings_state.dart';
+import 'package:otzaria/settings/view/settings_screen.dart'
+    show SettingsScreenController, SettingsTab;
 import 'package:otzaria/shortcuts/dynamic/dynamic_shortcut.dart';
 import 'package:otzaria/shortcuts/dynamic/dynamic_shortcut_registry.dart';
 import 'package:otzaria/shortcuts/keyboard_shortcuts.dart';
 import 'package:otzaria/shortcuts/shortcut_helper.dart';
+import 'package:otzaria/shortcuts/shortcut_validator.dart';
+import 'package:otzaria/tools/tools_launcher_controller.dart';
 import 'package:otzaria/tabs/bloc/tabs_bloc.dart';
 import 'package:otzaria/tabs/bloc/tabs_event.dart';
 import 'package:otzaria/tabs/bloc/tabs_state.dart';
@@ -54,6 +62,7 @@ import 'package:otzaria/widgets/dialogs/app_dialog_frame.dart';
 import 'package:otzaria/widgets/widgets_exports.dart' show ActionButton;
 import 'package:otzaria_report_contract/otzaria_report_contract.dart';
 import 'package:provider/provider.dart';
+
 import '../app_report/app_report_test_fakes.dart';
 import '../helpers/memory_settings_cache.dart';
 
@@ -452,6 +461,50 @@ void main() {
 
       expect(tab.toggleCommentatorsPaneNotifier.value, 0);
     });
+
+    testWidgets('Ctrl+M בתוכן הערה לקריאה אינו סוגר את ההערה', (tester) async {
+      final note = PersonalNote(
+        id: 'read-only-note',
+        bookId: 'Test',
+        lineNumber: 1,
+        displayTitle: 'כותרת',
+        lastKnownLineNumber: null,
+        status: PersonalNoteStatus.located,
+        content: jsonEncode([
+          {'insert': 'תוכן ההערה\n'},
+        ]),
+        contentPlain: 'תוכן ההערה',
+        contentFormat: PersonalNoteContentFormat.quillDelta,
+        createdAt: DateTime(2025),
+        updatedAt: DateTime(2025),
+      );
+      await pumpEditor(
+        tester,
+        child: Builder(
+          builder: (context) => ActionButton.neutral(
+            text: 'פתיחת הערה',
+            onPressed: () => showPersonalNoteViewDialog(context, note),
+          ),
+        ),
+      );
+      await tester.tap(find.text('פתיחת הערה'));
+      await tester.pumpAndSettle();
+      final editor = tester.widget<quill.QuillEditor>(
+        find.byType(quill.QuillEditor),
+      );
+      editor.focusNode.requestFocus();
+      await tester.pump();
+      expect(editor.focusNode.hasFocus, isTrue);
+
+      final previousOpens = ToolsLauncherController.instance.openCount;
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyM);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(PersonalNoteViewDialog), findsOneWidget);
+      expect(ToolsLauncherController.instance.openCount, previousOpens);
+    });
   });
 
   group('KeyboardShortcuts - חיפוש מתקדם אופציונלי', () {
@@ -477,6 +530,7 @@ void main() {
         initialState: SettingsState.initial().copyWith(
           shortcuts: const {
             'key-shortcut-open-advanced-search': 'ctrl+shift+g',
+            'key-shortcut-open-app-report': 'ctrl+shift+j',
           },
         ),
       );
@@ -544,6 +598,52 @@ void main() {
 
       final dialog = tester.widget<SearchDialog>(find.byType(SearchDialog));
       expect(dialog.initialSearchMode, SearchMode.advanced);
+    });
+
+    testWidgets('פותח את טופס הדיווח על תקלה בתוכנה', (tester) async {
+      final tabsBloc = _StubTabsBloc(
+        const TabsState(tabs: [], currentTabIndex: 0),
+      );
+      final historyBloc = _StubHistoryBloc();
+      final navigationBloc = _StubNavigationBloc();
+      addTearDown(() async {
+        await tabsBloc.close();
+        await historyBloc.close();
+        await navigationBloc.close();
+      });
+
+      await tester.pumpWidget(
+        MultiBlocProvider(
+          providers: [
+            BlocProvider<SettingsBloc>.value(value: settingsBlocLocal),
+            BlocProvider<TabsBloc>.value(value: tabsBloc),
+            BlocProvider<HistoryBloc>.value(value: historyBloc),
+            BlocProvider<NavigationBloc>.value(value: navigationBloc),
+            BlocProvider<IndexingBloc>.value(value: indexingBloc),
+            BlocProvider<LibraryBloc>.value(value: libraryBloc),
+            Provider<FocusRepository>.value(value: FocusRepository()),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: KeyboardShortcuts(
+                onFindRefRequested: () {},
+                child: const SizedBox(width: 100, height: 100),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyJ);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyJ);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+
+      expect(find.byType(AppReportDialog), findsOneWidget);
     });
   });
 
@@ -667,6 +767,140 @@ void main() {
         contains(const NavigateToScreen(Screen.library)),
       );
       expect(homeCalls, 0);
+    });
+  });
+
+  group('KeyboardShortcuts - רשימת קיצורי המקשים (issue #4452)', () {
+    late MockSettingsBloc settingsBlocLocal;
+    late StreamController<SettingsState> settingsControllerLocal;
+    late _StubNavigationBloc navigationBloc;
+    late _StubTabsBloc tabsBloc;
+    late _StubHistoryBloc historyBloc;
+    late SettingsScreenController settingsController;
+
+    setUpAll(() async {
+      await Settings.init(cacheProvider: MemorySettingsCache());
+    });
+
+    setUp(() {
+      FocusRepository().resetForTesting();
+      settingsBlocLocal = MockSettingsBloc();
+      settingsControllerLocal = StreamController<SettingsState>.broadcast();
+      navigationBloc = _StubNavigationBloc();
+      tabsBloc = _StubTabsBloc(const TabsState(tabs: [], currentTabIndex: 0));
+      historyBloc = _StubHistoryBloc();
+      settingsController = SettingsScreenController();
+    });
+
+    tearDown(() async {
+      await settingsControllerLocal.close();
+      await tabsBloc.close();
+      await historyBloc.close();
+      await navigationBloc.close();
+      settingsController.dispose();
+      FocusRepository().resetForTesting();
+    });
+
+    Future<void> pumpWith(
+      WidgetTester tester,
+      Map<String, String> shortcuts,
+    ) async {
+      whenListen(
+        settingsBlocLocal,
+        settingsControllerLocal.stream,
+        initialState: SettingsState.initial().copyWith(shortcuts: shortcuts),
+      );
+      await tester.pumpWidget(
+        MultiBlocProvider(
+          providers: [
+            BlocProvider<SettingsBloc>.value(value: settingsBlocLocal),
+            BlocProvider<TabsBloc>.value(value: tabsBloc),
+            BlocProvider<HistoryBloc>.value(value: historyBloc),
+            BlocProvider<NavigationBloc>.value(value: navigationBloc),
+            Provider<FocusRepository>.value(value: FocusRepository()),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: KeyboardShortcuts(
+                onFindRefRequested: () {},
+                settingsController: settingsController,
+                child: const SizedBox(width: 100, height: 100),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    Future<void> sendCtrl(WidgetTester tester, LogicalKeyboardKey key) async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(key);
+      await tester.sendKeyUpEvent(key);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+    }
+
+    test('קיצור הרשימה רשום בין הקיצורים ללא ברירת מחדל', () {
+      const key = ShortcutValidator.openShortcutsListKey;
+      expect(ShortcutValidator.shortcutKeys, contains(key));
+      expect(ShortcutValidator.defaultShortcuts[key], isEmpty);
+      expect(ShortcutValidator.shortcutNames[key], 'רשימת קיצורי המקשים');
+      // מוצג כסימן, כמו `CTRL + ,`, ולא כשם המקש.
+      expect(
+        ShortcutHelper.formatShortcutForDisplay('ctrl+slash'),
+        startsWith('CTRL + /'),
+      );
+      expect(
+        ShortcutHelper.formatShortcutForDisplay('ctrl+backslash'),
+        startsWith('CTRL + BACKSLASH'),
+      );
+    });
+
+    testWidgets('Ctrl+/ פותח את הרשימה כשהוא מוקצה לפעולה', (tester) async {
+      await pumpWith(tester, const {
+        ShortcutValidator.openShortcutsListKey: 'ctrl+slash',
+      });
+
+      await sendCtrl(tester, LogicalKeyboardKey.slash);
+
+      expect(
+        navigationBloc.events,
+        contains(const NavigateToScreen(Screen.settings)),
+      );
+      expect(settingsController.requestedTab, SettingsTab.shortcuts);
+    });
+
+    testWidgets('קיצור ההגדרות הרגיל אינו בוחר לשונית', (tester) async {
+      await pumpWith(tester, const {});
+
+      await sendCtrl(tester, LogicalKeyboardKey.comma);
+
+      expect(
+        navigationBloc.events,
+        contains(const NavigateToScreen(Screen.settings)),
+      );
+      expect(settingsController.requestedTab, isNull);
+    });
+
+    testWidgets('Ctrl+/ פנוי כשלא הוגדר קיצור לרשימה', (tester) async {
+      await pumpWith(tester, const {});
+
+      await sendCtrl(tester, LogicalKeyboardKey.slash);
+
+      expect(navigationBloc.events, isEmpty);
+      expect(settingsController.requestedTab, isNull);
+    });
+
+    testWidgets('מיפוי קודם של Ctrl+/ לכלים נשמר', (tester) async {
+      await pumpWith(tester, const {'key-shortcut-open-more': 'ctrl+slash'});
+      final previousOpens = ToolsLauncherController.instance.openCount;
+
+      await sendCtrl(tester, LogicalKeyboardKey.slash);
+
+      expect(ToolsLauncherController.instance.openCount, previousOpens + 1);
+      expect(navigationBloc.events, isEmpty);
+      expect(settingsController.requestedTab, isNull);
     });
   });
 
@@ -952,7 +1186,394 @@ void main() {
     });
   });
 
-  group('KeyboardShortcuts - Ctrl+1..9 מעבר לטאב', () {
+  group('KeyboardShortcuts - ניווט כרטיסיות', () {
+    late MockSettingsBloc settingsBlocLocal;
+    late StreamController<SettingsState> settingsControllerLocal;
+
+    setUpAll(() async {
+      await Settings.init(cacheProvider: MemorySettingsCache());
+    });
+
+    setUp(() {
+      FocusRepository().resetForTesting();
+      settingsBlocLocal = MockSettingsBloc();
+      settingsControllerLocal = StreamController<SettingsState>.broadcast();
+      whenListen(
+        settingsBlocLocal,
+        settingsControllerLocal.stream,
+        initialState: SettingsState.initial(),
+      );
+    });
+
+    tearDown(() async {
+      await settingsControllerLocal.close();
+      FocusRepository().resetForTesting();
+    });
+
+    Future<TabsBloc> pumpWithTabs(
+      WidgetTester tester,
+      int tabCount, {
+      VoidCallback? onFindRefRequested,
+      Screen screen = Screen.reading,
+    }) async {
+      final tabsBloc = TabsBloc(repository: _FakeTabsRepository());
+      final historyBloc = _StubHistoryBloc();
+      final navigationBloc = _StubNavigationBloc(screen);
+      addTearDown(() async {
+        await tabsBloc.close();
+        await historyBloc.close();
+        await navigationBloc.close();
+      });
+
+      for (var i = 1; i <= tabCount; i++) {
+        tabsBloc.add(AddTab(SearchingTab('חיפוש $i', '$i')));
+        await tester.pump();
+      }
+
+      await tester.pumpWidget(
+        MultiBlocProvider(
+          providers: [
+            BlocProvider<SettingsBloc>.value(value: settingsBlocLocal),
+            BlocProvider<TabsBloc>.value(value: tabsBloc),
+            BlocProvider<HistoryBloc>.value(value: historyBloc),
+            BlocProvider<NavigationBloc>.value(value: navigationBloc),
+            Provider<FocusRepository>.value(value: FocusRepository()),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: KeyboardShortcuts(
+                onFindRefRequested: onFindRefRequested ?? () {},
+                child: const SizedBox(width: 100, height: 100),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      return tabsBloc;
+    }
+
+    Future<void> sendCtrl(WidgetTester tester, LogicalKeyboardKey key) async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(key);
+      await tester.sendKeyUpEvent(key);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+    }
+
+    testWidgets('קיצור חזרה לכרטיסייה האחרונה עובר הלוך ושוב', (
+      tester,
+    ) async {
+      whenListen(
+        settingsBlocLocal,
+        settingsControllerLocal.stream,
+        initialState: SettingsState.initial().copyWith(
+          shortcuts: const {'key-shortcut-last-viewed-tab': 'ctrl+j'},
+        ),
+      );
+      final tabsBloc = await pumpWithTabs(tester, 3);
+      tabsBloc.add(const SetCurrentTab(0));
+      await tester.pump();
+      tabsBloc.add(const SetCurrentTab(2));
+      await tester.pump();
+
+      await sendCtrl(tester, LogicalKeyboardKey.keyJ);
+      expect(tabsBloc.state.currentTabIndex, 0);
+      await sendCtrl(tester, LogicalKeyboardKey.keyJ);
+      expect(tabsBloc.state.currentTabIndex, 2);
+
+      // Ctrl+Tab ממשיך לעבור לפי סדר הכרטיסיות.
+      await sendCtrl(tester, LogicalKeyboardKey.tab);
+      await sendCtrl(tester, LogicalKeyboardKey.tab);
+      expect(tabsBloc.state.currentTabIndex, 1);
+    });
+
+    testWidgets('קיצור חזרה ריק אינו מופעל', (tester) async {
+      whenListen(
+        settingsBlocLocal,
+        settingsControllerLocal.stream,
+        initialState: SettingsState.initial().copyWith(
+          shortcuts: const {'key-shortcut-last-viewed-tab': ''},
+        ),
+      );
+      final tabsBloc = await pumpWithTabs(tester, 3);
+
+      await sendCtrl(tester, LogicalKeyboardKey.keyJ);
+
+      expect(tabsBloc.state.currentTabIndex, 2);
+    });
+
+    testWidgets('קיצור חזרה לכרטיסייה מושבת מחוץ למסך העיון', (
+      tester,
+    ) async {
+      whenListen(
+        settingsBlocLocal,
+        settingsControllerLocal.stream,
+        initialState: SettingsState.initial().copyWith(
+          shortcuts: const {'key-shortcut-last-viewed-tab': 'ctrl+j'},
+        ),
+      );
+      final tabsBloc = await pumpWithTabs(tester, 3, screen: Screen.library);
+
+      await sendCtrl(tester, LogicalKeyboardKey.keyJ);
+
+      expect(tabsBloc.state.currentTabIndex, 2);
+    });
+
+    testWidgets('קיצור חזרה לכרטיסייה מושבת כשדיאלוג פתוח', (
+      tester,
+    ) async {
+      whenListen(
+        settingsBlocLocal,
+        settingsControllerLocal.stream,
+        initialState: SettingsState.initial().copyWith(
+          shortcuts: const {'key-shortcut-last-viewed-tab': 'ctrl+j'},
+        ),
+      );
+      final tabsBloc = await pumpWithTabs(tester, 3);
+      unawaited(
+        showDialog<void>(
+          context: tester.element(find.byType(Scaffold)),
+          builder: (_) => const Dialog(child: Text('דיאלוג פתוח')),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await sendCtrl(tester, LogicalKeyboardKey.keyJ);
+
+      expect(tabsBloc.state.currentTabIndex, 2);
+      expect(find.text('דיאלוג פתוח'), findsOneWidget);
+    });
+
+    for (final (key, shortcut) in [
+      (LogicalKeyboardKey.tab, 'ctrl+tab'),
+      (LogicalKeyboardKey.digit3, 'ctrl+3'),
+    ]) {
+      testWidgets('קיצור מותאם $shortcut קודם למעבר בין כרטיסיות', (
+        tester,
+      ) async {
+        whenListen(
+          settingsBlocLocal,
+          settingsControllerLocal.stream,
+          initialState: SettingsState.initial().copyWith(
+            shortcuts: {'key-shortcut-open-find-ref': shortcut},
+          ),
+        );
+        var findRefRequests = 0;
+        final tabsBloc = await pumpWithTabs(
+          tester,
+          5,
+          onFindRefRequested: () => findRefRequests++,
+        );
+        tabsBloc.add(const SetCurrentTab(0));
+        await tester.pump();
+
+        await sendCtrl(tester, key);
+
+        expect(findRefRequests, 1);
+        expect(tabsBloc.state.currentTabIndex, 0);
+      });
+    }
+
+    testWidgets('Ctrl+3 עובר לטאב השלישי', (tester) async {
+      final tabsBloc = await pumpWithTabs(tester, 5);
+
+      await sendCtrl(tester, LogicalKeyboardKey.digit3);
+      expect(tabsBloc.state.currentTabIndex, 2);
+    });
+
+    testWidgets('Ctrl+9 עובר תמיד לטאב האחרון', (tester) async {
+      final tabsBloc = await pumpWithTabs(tester, 5);
+
+      await sendCtrl(tester, LogicalKeyboardKey.digit9);
+      expect(tabsBloc.state.currentTabIndex, 4);
+    });
+
+    Future<void> releaseHeldKeys(WidgetTester tester) async {
+      for (final physical
+          in HardwareKeyboard.instance.physicalKeysPressed.toList().reversed) {
+        final logical = HardwareKeyboard.instance.lookUpLayout(physical);
+        if (logical != null) {
+          await tester.sendKeyUpEvent(logical, physicalKey: physical);
+        }
+      }
+    }
+
+    for (final (logical, physical) in [
+      (LogicalKeyboardKey.altLeft, PhysicalKeyboardKey.altLeft),
+      (LogicalKeyboardKey.altRight, PhysicalKeyboardKey.altRight),
+      (LogicalKeyboardKey.metaLeft, PhysicalKeyboardKey.metaLeft),
+      (LogicalKeyboardKey.metaRight, PhysicalKeyboardKey.metaRight),
+      (LogicalKeyboardKey.shiftLeft, PhysicalKeyboardKey.shiftLeft),
+      (LogicalKeyboardKey.shiftRight, PhysicalKeyboardKey.shiftRight),
+    ]) {
+      for (final (id, expectedIndex) in [
+        ('fixed:ctrl+tab', 2),
+        ('fixed:ctrl+shift+tab', 0),
+        ('fixed:ctrl+3', 2),
+      ]) {
+        testWidgets(
+          'גשר תוסף משחזר $id אחרי ${logical.debugName} (issue #3500)',
+          (tester) async {
+            final tabsBloc = await pumpWithTabs(tester, 5);
+            tabsBloc.add(const SetCurrentTab(1));
+            await tester.pump();
+            final shortcut = PluginHostShortcuts.build(const {})
+                .singleWhere((shortcut) => shortcut.id == id);
+
+            try {
+              // Control עדיין מוחזק באמת. המקש האחר נלחץ ב-Flutter, אבל
+              // שוחרר ב-WebView אם אינו כלול בצירוף שהדפדפן העביר.
+              await tester.sendKeyDownEvent(
+                LogicalKeyboardKey.controlRight,
+                physicalKey: PhysicalKeyboardKey.controlRight,
+              );
+              await tester.sendKeyDownEvent(logical, physicalKey: physical);
+
+              expect(PluginHostShortcuts.dispatch(shortcut), isTrue);
+              await tester.pump();
+              expect(tabsBloc.state.currentTabIndex, expectedIndex);
+              expect(
+                HardwareKeyboard.instance.physicalKeysPressed,
+                contains(PhysicalKeyboardKey.controlRight),
+              );
+
+              // מקש שהדפדפן עדיין מדווח כלחוץ חייב לקבל Repeat/Up רגילים.
+              await tester.sendKeyRepeatEvent(
+                LogicalKeyboardKey.controlRight,
+                physicalKey: PhysicalKeyboardKey.controlRight,
+              );
+              final stillHeld =
+                  shortcut.shift &&
+                  (physical == PhysicalKeyboardKey.shiftLeft ||
+                      physical == PhysicalKeyboardKey.shiftRight);
+              expect(
+                HardwareKeyboard.instance.physicalKeysPressed.contains(
+                  physical,
+                ),
+                stillHeld,
+              );
+              if (!stillHeld) {
+                // לאחר שחרור בתוך WebView, הלחיצה הבאה מתחילה רצף חדש.
+                await tester.sendKeyDownEvent(logical, physicalKey: physical);
+              }
+              await tester.sendKeyRepeatEvent(logical, physicalKey: physical);
+              await tester.sendKeyUpEvent(logical, physicalKey: physical);
+              await tester.sendKeyUpEvent(
+                LogicalKeyboardKey.controlRight,
+                physicalKey: PhysicalKeyboardKey.controlRight,
+              );
+              expect(HardwareKeyboard.instance.physicalKeysPressed, isEmpty);
+            } finally {
+              await releaseHeldKeys(tester);
+            }
+          },
+        );
+      }
+    }
+
+    for (final (logical, physical) in [
+      (LogicalKeyboardKey.controlLeft, PhysicalKeyboardKey.controlLeft),
+      (LogicalKeyboardKey.controlRight, PhysicalKeyboardKey.controlRight),
+    ]) {
+      testWidgets(
+        'גשר תוסף מנקה ${logical.debugName} מיושן ושומר Meta ומקש רגיל (issue #3500)',
+        (tester) async {
+          const shortcuts = {'key-shortcut-open-find-ref': 'meta+q'};
+          whenListen(
+            settingsBlocLocal,
+            settingsControllerLocal.stream,
+            initialState: SettingsState.initial().copyWith(
+              shortcuts: shortcuts,
+            ),
+          );
+          var findRefRequests = 0;
+          await pumpWithTabs(
+            tester,
+            5,
+            onFindRefRequested: () => findRefRequests++,
+          );
+          final shortcut = PluginHostShortcuts.build(shortcuts).singleWhere(
+            (shortcut) => shortcut.id == 'key-shortcut-open-find-ref',
+          );
+          try {
+            await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
+            await tester.sendKeyDownEvent(logical, physicalKey: physical);
+            await tester.sendKeyDownEvent(
+              LogicalKeyboardKey.metaRight,
+              physicalKey: PhysicalKeyboardKey.metaRight,
+            );
+            expect(PluginHostShortcuts.dispatch(shortcut), isTrue);
+            await tester.pump();
+            expect(findRefRequests, 1);
+            expect(HardwareKeyboard.instance.physicalKeysPressed, {
+              PhysicalKeyboardKey.keyA,
+              PhysicalKeyboardKey.metaRight,
+            });
+            await tester.sendKeyRepeatEvent(
+              LogicalKeyboardKey.metaRight,
+              physicalKey: PhysicalKeyboardKey.metaRight,
+            );
+            await tester.sendKeyUpEvent(
+              LogicalKeyboardKey.metaRight,
+              physicalKey: PhysicalKeyboardKey.metaRight,
+            );
+            await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+            await tester.sendKeyDownEvent(logical, physicalKey: physical);
+            await tester.sendKeyRepeatEvent(logical, physicalKey: physical);
+            await tester.sendKeyUpEvent(logical, physicalKey: physical);
+            expect(HardwareKeyboard.instance.physicalKeysPressed, isEmpty);
+          } finally {
+            await releaseHeldKeys(tester);
+          }
+        },
+      );
+    }
+
+    testWidgets('גשר תוסף מתקן modifiers בלי לעקוף דיאלוג חסום (issue #3500)', (
+      tester,
+    ) async {
+      final tabsBloc = await pumpWithTabs(tester, 5);
+      tabsBloc.add(const SetCurrentTab(1));
+      await tester.pump();
+      unawaited(
+        showDialog<void>(
+          context: tester.element(find.byType(KeyboardShortcuts)),
+          builder: (_) => const PopScope(
+            canPop: false,
+            child: AlertDialog(title: Text('פעולה פעילה')),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      try {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+        final shortcut = PluginHostShortcuts.build(const {})
+            .singleWhere((shortcut) => shortcut.id == 'fixed:ctrl+3');
+        expect(PluginHostShortcuts.dispatch(shortcut), isTrue);
+        await tester.pump();
+        expect(tabsBloc.state.currentTabIndex, 1);
+        expect(find.text('פעולה פעילה'), findsOneWidget);
+        expect(HardwareKeyboard.instance.physicalKeysPressed, isEmpty);
+      } finally {
+        await releaseHeldKeys(tester);
+      }
+    });
+
+    testWidgets('Ctrl+ספרה מעבר למספר הטאבים אינו משנה את הטאב הפעיל', (
+      tester,
+    ) async {
+      final tabsBloc = await pumpWithTabs(tester, 3);
+      tabsBloc.add(const SetCurrentTab(1));
+      await tester.pump();
+
+      // Ctrl+8 ואין טאב 8 — נשאר על הטאב הנוכחי.
+      await sendCtrl(tester, LogicalKeyboardKey.digit8);
+      expect(tabsBloc.state.currentTabIndex, 1);
+    });
+  });
+
+  group('KeyboardShortcuts - Cmd+1..9 מעבר לטאב ב-Mac', () {
     late MockSettingsBloc settingsBlocLocal;
     late StreamController<SettingsState> settingsControllerLocal;
 
@@ -1014,38 +1635,73 @@ void main() {
       return tabsBloc;
     }
 
-    Future<void> sendCtrl(WidgetTester tester, LogicalKeyboardKey key) async {
-      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    Future<void> sendWith(
+      WidgetTester tester,
+      List<LogicalKeyboardKey> modifiers,
+      LogicalKeyboardKey key,
+    ) async {
+      for (final m in modifiers) {
+        await tester.sendKeyDownEvent(m);
+      }
       await tester.sendKeyDownEvent(key);
       await tester.sendKeyUpEvent(key);
-      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      for (final m in modifiers.reversed) {
+        await tester.sendKeyUpEvent(m);
+      }
       await tester.pump();
     }
 
-    testWidgets('Ctrl+3 עובר לטאב השלישי', (tester) async {
-      final tabsBloc = await pumpWithTabs(tester, 5);
+    group('ב-Mac', () {
+      setUp(() => ShortcutHelper.isMacForTesting = true);
 
-      await sendCtrl(tester, LogicalKeyboardKey.digit3);
-      expect(tabsBloc.state.currentTabIndex, 2);
+      testWidgets('Cmd+3 עובר לטאב השלישי', (tester) async {
+        final tabsBloc = await pumpWithTabs(tester, 5);
+        await sendWith(tester, [
+          LogicalKeyboardKey.metaLeft,
+        ], LogicalKeyboardKey.digit3);
+        expect(tabsBloc.state.currentTabIndex, 2);
+      });
+
+      testWidgets('Cmd+9 עובר לטאב האחרון', (tester) async {
+        final tabsBloc = await pumpWithTabs(tester, 5);
+        tabsBloc.add(const SetCurrentTab(0));
+        await tester.pump();
+        await sendWith(tester, [
+          LogicalKeyboardKey.metaLeft,
+        ], LogicalKeyboardKey.digit9);
+        expect(tabsBloc.state.currentTabIndex, 4);
+      });
+
+      testWidgets('Ctrl+3 ממשיך לעבוד', (tester) async {
+        final tabsBloc = await pumpWithTabs(tester, 5);
+        await sendWith(tester, [
+          LogicalKeyboardKey.controlLeft,
+        ], LogicalKeyboardKey.digit3);
+        expect(tabsBloc.state.currentTabIndex, 2);
+      });
+
+      testWidgets('Cmd+Shift+3 אינו מחליף טאב', (tester) async {
+        final tabsBloc = await pumpWithTabs(tester, 5);
+        final before = tabsBloc.state.currentTabIndex;
+        await sendWith(tester, [
+          LogicalKeyboardKey.metaLeft,
+          LogicalKeyboardKey.shiftLeft,
+        ], LogicalKeyboardKey.digit3);
+        expect(tabsBloc.state.currentTabIndex, before);
+      });
     });
 
-    testWidgets('Ctrl+9 עובר תמיד לטאב האחרון', (tester) async {
-      final tabsBloc = await pumpWithTabs(tester, 5);
+    group('שלא ב-Mac', () {
+      setUp(() => ShortcutHelper.isMacForTesting = false);
 
-      await sendCtrl(tester, LogicalKeyboardKey.digit9);
-      expect(tabsBloc.state.currentTabIndex, 4);
-    });
-
-    testWidgets('Ctrl+ספרה מעבר למספר הטאבים אינו משנה את הטאב הפעיל', (
-      tester,
-    ) async {
-      final tabsBloc = await pumpWithTabs(tester, 3);
-      tabsBloc.add(const SetCurrentTab(1));
-      await tester.pump();
-
-      // Ctrl+8 ואין טאב 8 — נשאר על הטאב הנוכחי.
-      await sendCtrl(tester, LogicalKeyboardKey.digit8);
-      expect(tabsBloc.state.currentTabIndex, 1);
+      testWidgets('Win+3 אינו מחליף טאב', (tester) async {
+        final tabsBloc = await pumpWithTabs(tester, 5);
+        final before = tabsBloc.state.currentTabIndex;
+        await sendWith(tester, [
+          LogicalKeyboardKey.metaLeft,
+        ], LogicalKeyboardKey.digit3);
+        expect(tabsBloc.state.currentTabIndex, before);
+      });
     });
   });
 
@@ -1885,7 +2541,9 @@ void main() {
           isTrue,
         );
         await tester.pumpAndSettle();
-        expect(find.byType(AppReportDialog), findsOneWidget);
+        // Escape הוא יציאה מהטופס (DD-07): דרך _leave, עם שמירת טיוטה, ולא
+        // קיצור של המסך שמתחת.
+        expect(find.byType(AppReportDialog), findsNothing);
         expect(navigationBloc.events, isEmpty);
       } finally {
         debugDefaultTargetPlatformOverride = null;

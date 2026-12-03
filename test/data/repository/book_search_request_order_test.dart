@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/data/repository/book_search_worker.dart';
+import 'package:otzaria/data/repository/book_title_search_diagnostics.dart';
 import 'package:otzaria/data/repository/data_repository.dart';
 import 'package:otzaria/library/models/library.dart';
 import 'package:otzaria/models/books.dart';
@@ -51,9 +52,18 @@ class _SearchCategory extends Category {
       );
 
   void Function()? onCategories;
+  int bookCollections = 0;
+  int categoryCollections = 0;
+
+  @override
+  List<Book> getAllBooks() {
+    bookCollections++;
+    return super.getAllBooks();
+  }
 
   @override
   List<Category> getAllCategories() {
+    categoryCollections++;
     final callback = onCategories;
     onCategories = null;
     callback?.call();
@@ -72,6 +82,82 @@ void main() {
     category = _SearchCategory();
   });
   tearDown(() => repository.bookSearchWorkerForTesting.dispose());
+
+  test('חיפוש בשורש הספרייה הריק מתועד בלי טקסט השאילתה', () async {
+    const query = 'תוכן פרטי לחיפוש';
+    final logs = <String>[];
+    final previous = BookTitleSearchDiagnostics.instance;
+    final searches = BookTitleSearchDiagnostics.instance =
+        BookTitleSearchDiagnostics(
+          stallThreshold: null,
+          writeLog: ({required title, required error, details = const {}}) =>
+              logs.add('$title $error $details'),
+        );
+    addTearDown(() => BookTitleSearchDiagnostics.instance = previous);
+
+    final result = await repository.findBooksAndCategories(
+      query,
+      Library(categories: []),
+      includeLocalHebrewBooks: false,
+    );
+
+    expect(result.books, isEmpty);
+    expect(logs.single, startsWith('Library title search: empty catalog'));
+    expect(logs.single, isNot(contains(query)));
+    expect(searches.collect()['last'], containsPair('wholeLibrary', true));
+    expect(searches.collect().toString(), isNot(contains(query)));
+  });
+
+  for (final reuseCatalog in [false, true]) {
+    test(
+      'successive queries (reuse published catalog: $reuseCatalog)',
+      () async {
+        const queryCount = 12;
+        final books = List.generate(1024, _CountedCatalogBook.new);
+        repository.catalog.complete(books);
+
+        for (var i = 0; i < queryCount; i++) {
+          final query = i.isEven ? 'חיצוני' : 'ספר חיצוני';
+          final results = await repository.findBooksAndCategories(
+            query,
+            category,
+            includeOtzar: true,
+            includeLocalHebrewBooks: false,
+            sortByRatio: false,
+            reuseCatalog: reuseCatalog,
+          );
+          expect(results.books, orderedEquals(books));
+          expect(results.categories, isEmpty);
+        }
+
+        final expectedCollections = reuseCatalog ? 1 : queryCount;
+        expect(
+          books.map((book) => book.titleReads),
+          everyElement(expectedCollections),
+        );
+        expect(category.bookCollections, expectedCollections);
+        expect(category.categoryCollections, expectedCollections);
+        expect(repository.bookSearchWorkerForTesting.indexUploads, 1);
+      },
+    );
+  }
+
+  test(
+    'direct searches still observe mutations of caller-owned inputs',
+    () async {
+      final folder = _SearchCategory();
+      Future<List<Book>> search() async =>
+          (await repository.findBooksAndCategories(
+            'קונטרס',
+            folder,
+            includeLocalHebrewBooks: false,
+          )).books;
+      expect(await search(), isEmpty);
+      final book = TextBook(title: 'קונטרס');
+      folder.books.add(book);
+      expect(await search(), [same(book)]);
+    },
+  );
 
   for (final finishLatestFirst in [false, true]) {
     test(
@@ -217,7 +303,7 @@ void main() {
     'supersession while collecting categories keeps the latest token',
     () async {
       final key = Object();
-      late Future<({List<Book> books, List<Category> categories})> newer;
+      late Future<BooksAndCategoriesSearch> newer;
       category.onCategories = () {
         newer = repository.findBooksAndCategories(
           'בית',

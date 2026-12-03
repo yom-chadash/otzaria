@@ -1,5 +1,6 @@
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:otzaria/core/messages/notes_messages.dart';
 import 'package:otzaria/personal_notes/models/personal_note.dart';
 import 'package:otzaria/personal_notes/storage/personal_notes_database.dart';
@@ -65,6 +66,7 @@ class PersonalNotesService {
     required String content,
     required String contentPlain,
     required PersonalNoteContentFormat contentFormat,
+    List<String> tags = const [],
     String? selectedText,
     int? selectionColumn,
     String? sourceSelectedText,
@@ -82,6 +84,7 @@ class PersonalNotesService {
       content: content,
       contentPlain: contentPlain,
       contentFormat: contentFormat,
+      tags: tags,
       selectedText: selectedText,
       selectionColumn: selectionColumn,
       sourceSelectedText: sourceSelectedText,
@@ -109,6 +112,7 @@ class PersonalNotesService {
     required String content,
     required String contentPlain,
     required PersonalNoteContentFormat contentFormat,
+    List<String> tags = const [],
     String? selectedText,
     int? selectionColumn,
     String? sourceSelectedText,
@@ -126,7 +130,11 @@ class PersonalNotesService {
         content: content,
         contentPlain: contentPlain,
         contentFormat: contentFormat,
+        tags: tags,
       );
+    }
+    if (bookId == PersonalNote.generalBookId) {
+      throw ArgumentError.value(lineNumber, 'lineNumber', 'general note');
     }
     final lines = splitBookContentIntoLines(bookContent);
     // ספר ללא תוכן טקסטואלי (PDF): lineNumber הוא מספר עמוד ונשמר כפי שהוא,
@@ -195,6 +203,7 @@ class PersonalNotesService {
       content: content,
       contentPlain: contentPlain,
       contentFormat: contentFormat,
+      tags: tags,
     );
   }
 
@@ -209,6 +218,7 @@ class PersonalNotesService {
     required String content,
     required String contentPlain,
     required PersonalNoteContentFormat contentFormat,
+    required List<String> tags,
   }) async {
     final now = DateTime.now();
     final newNote = PersonalNote(
@@ -228,6 +238,7 @@ class PersonalNotesService {
       content: content.trimRight(),
       contentPlain: contentPlain.trimRight(),
       contentFormat: contentFormat,
+      tags: normalizePersonalNoteTags(tags),
       createdAt: now,
       updatedAt: now,
     );
@@ -261,6 +272,7 @@ class PersonalNotesService {
     String? content,
     String? contentPlain,
     PersonalNoteContentFormat? contentFormat,
+    List<String>? tags,
   }) async {
     await persistNote(
       bookId: bookId,
@@ -269,6 +281,7 @@ class PersonalNotesService {
       content: content,
       contentPlain: contentPlain,
       contentFormat: contentFormat,
+      tags: tags,
     );
     return loadNotes(bookId: bookId, bookContent: bookContent);
   }
@@ -281,6 +294,7 @@ class PersonalNotesService {
     String? content,
     String? contentPlain,
     PersonalNoteContentFormat? contentFormat,
+    List<String>? tags,
   }) async {
     final note = await _database.getNote(noteId);
     if (note == null) {
@@ -290,20 +304,37 @@ class PersonalNotesService {
       throw StateError(NotesMessages.noteMovedToDifferentBook);
     }
 
+    final nextTags = tags == null ? note.tags : normalizePersonalNoteTags(tags);
+    final tagsChanged = !listEquals(nextTags, note.tags);
+    if (tags != null &&
+        (content ?? note.content) == note.content &&
+        (contentPlain ?? note.contentPlain) == note.contentPlain &&
+        (contentFormat ?? note.contentFormat) == note.contentFormat) {
+      if (!tagsChanged) return note;
+      final updatedNote = note.copyWith(
+        tags: nextTags,
+        updatedAt: DateTime.now(),
+      );
+      await _database.updateNote(updatedNote);
+      return updatedNote;
+    }
+
     final nextContent = content?.trimRight() ?? note.content;
     final nextContentPlain = contentPlain?.trimRight() ?? note.contentPlain;
     final nextContentFormat = contentFormat ?? note.contentFormat;
-    final hasContentChanges =
+    final hasChanges =
         nextContent != note.content ||
         nextContentPlain != note.contentPlain ||
-        nextContentFormat != note.contentFormat;
+        nextContentFormat != note.contentFormat ||
+        tagsChanged;
     final updatedNote = _reconcileLocation(
       note.copyWith(
         content: nextContent,
         contentPlain: nextContentPlain,
         contentFormat: nextContentFormat,
+        tags: nextTags,
         // פתיחה ושמירה ללא שינוי אינן עריכה ואינן משנות את מועד העדכון.
-        updatedAt: hasContentChanges ? DateTime.now() : note.updatedAt,
+        updatedAt: hasChanges ? DateTime.now() : note.updatedAt,
       ),
       splitBookContentIntoLines(bookContent),
       bookId,
@@ -497,8 +528,9 @@ class PersonalNotesService {
       occurrenceIndex: occurrenceIndex,
     );
     if (computed == null) return null;
+    final normalized = normalizeAnchorText(selectedText);
     return (
-      text: normalizeAnchorText(selectedText),
+      text: normalized.isEmpty ? selectedText.trim() : normalized,
       prefix: computed.prefix,
       suffix: computed.suffix,
       start: computed.start,
@@ -605,10 +637,24 @@ class PersonalNotesService {
   bool _hasAnchor(PersonalNote note) =>
       note.anchorText != null && note.anchorText!.isNotEmpty;
 
-  bool _noteMatchesLine(PersonalNote note, String lineContent) {
+  bool _noteMatchesLine(
+    PersonalNote note,
+    String lineContent, {
+    bool positionChanged = false,
+  }) {
     if (_hasAnchor(note)) {
-      final anchor = normalizeAnchorText(note.anchorText!);
-      return anchor.isNotEmpty && lineContainsAnchorText(lineContent, anchor);
+      final text = note.anchorText!;
+      final anchor = normalizeAnchorText(text);
+      if (anchor.isNotEmpty) return lineContainsAnchorText(lineContent, anchor);
+      return locateAnchor(
+            rawLine: lineContent,
+            anchorText: text,
+            prefix: note.anchorPrefix,
+            suffix: note.anchorSuffix,
+            hintStart: positionChanged ? null : note.anchorStart,
+            requirePunctuationContext: true,
+          ) !=
+          null;
     }
     return _displayTitleExistsInLine(note.displayTitle, lineContent);
   }
@@ -632,15 +678,23 @@ class PersonalNotesService {
   ) {
     final referenceTitle = note.displayTitle;
     if (_hasAnchor(note)) {
+      final punctuationOnly = isPunctuationOnlyAnchor(note.anchorText!);
+      _LineMatch? match;
       for (int offset = -5; offset <= 5; offset++) {
         if (offset == 0) continue;
         final candidateLine = centerLine + offset;
         if (candidateLine < 1 || candidateLine > lines.length) continue;
-        if (_noteMatchesLine(note, lines[candidateLine - 1])) {
-          return _LineMatch(line: candidateLine);
+        if (_noteMatchesLine(
+          note,
+          lines[candidateLine - 1],
+          positionChanged: true,
+        )) {
+          if (match != null) return null;
+          match = _LineMatch(line: candidateLine);
+          if (!punctuationOnly) return match;
         }
       }
-      return null;
+      return match;
     }
     if (referenceTitle == null || referenceTitle.isEmpty) {
       return null;

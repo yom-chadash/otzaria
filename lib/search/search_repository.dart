@@ -135,6 +135,29 @@ class SearchRepository {
     return results;
   }
 
+  /// תבנית לקורא PDF, אם הספר נכתב כמסמכי עמוד.
+  Future<HighlightPattern?> preparePdfWordHighlightPattern(
+    SearchEngineRequest request, {
+    required String indexedFilePath,
+  }) async {
+    if (indexedFilePath.isEmpty ||
+        (_engineProvider == null &&
+            !TantivyDataProvider.instance.isInitialized.value)) {
+      return null;
+    }
+    final engine = await _engine();
+    return engine is RustSearchEngineOperations
+        ? engine.preparePdfWordHighlightPattern(
+            request,
+            indexedFilePath: indexedFilePath,
+          )
+        : null;
+  }
+
+  /// מאמת שמקורות החיפוש והאינדקס עדיין תואמים לעמוד שכבר נשלף.
+  Future<void> verifySearchSnapshot(String expected) async =>
+      _verifySnapshot(await _engine(), expected);
+
   Future<void> _verifySnapshot(
     SearchEngineOperations engine,
     String expected,

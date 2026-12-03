@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:ui' show Offset, Rect;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -10,13 +11,14 @@ import 'package:otzaria/models/books.dart';
 import 'package:otzaria/pdf_book/bloc/pdf_book_event.dart';
 import 'package:otzaria/pdf_book/bloc/pdf_book_state.dart';
 import 'package:otzaria/pdf_book/models/pdf_reading_location.dart';
+import 'package:otzaria/pdf_book/utils/pdf_scroll_physics_provider.dart';
 import 'package:otzaria/pdf_book/utils/pdf_viewer_activity.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/settings/engine/settings_repository.dart';
+import 'package:otzaria/theme/layout_tokens.dart';
 import 'package:otzaria/settings/services/per_book_settings_service.dart';
 import 'package:otzaria/tabs/models/pdf_tab.dart';
 import 'package:otzaria/utils/file/file_book_path_resolver.dart';
-import 'package:otzaria/utils/ui/reading_left_pane_policy.dart';
 import 'package:pdfrx/pdfrx.dart';
 
 /// סוג לפונקציית אתחול pdfrx — ניתן להחלפה בטסטים.
@@ -48,6 +50,9 @@ class PdfBookBloc extends Bloc<PdfBookEvent, PdfBookState> {
   final PdfViewerController pdfController;
   final PdfrxInitializer _pdfrxInit;
 
+  /// מנפיש את הזום מהכפתורים; בלעדיו הזום מוחל מיד.
+  final StoppablePdfScrollPhysicsProvider? zoomAnimator;
+
   /// זמן המתנה עד ל-retry אוטומטי שקט (ברירת מחדל: 3 שניות).
   final Duration _autoRetryDelay;
 
@@ -73,6 +78,7 @@ class PdfBookBloc extends Bloc<PdfBookEvent, PdfBookState> {
     required PdfBookInitial initialState,
     Duration? loadTimeout,
     PdfrxInitializer? pdfrxInit,
+    this.zoomAnimator,
   }) : pdfController = tab.pdfViewerController,
        _autoRetryDelay = loadTimeout ?? const Duration(seconds: 3),
        _showButtonDelay = loadTimeout ?? const Duration(seconds: 6),
@@ -113,7 +119,6 @@ class PdfBookBloc extends Bloc<PdfBookEvent, PdfBookState> {
 
     // Left pane events
     on<ToggleLeftPane>(_onToggleLeftPane);
-    on<TogglePinLeftPane>(_onTogglePinLeftPane);
     on<UpdateSidebarWidth>(_onUpdateSidebarWidth);
 
     // Right pane events
@@ -202,17 +207,20 @@ class PdfBookBloc extends Bloc<PdfBookEvent, PdfBookState> {
     LoadPdfDocument event,
     Emitter<PdfBookState> emit,
   ) async {
-    final initial = state;
-    if (initial is! PdfBookInitial) return;
+    final current = state;
+    if (current is! PdfBookInitial) return;
     // ל-PDF יש watchdog משלו, שמסיים בשגיאה טעינה שנתקעה.
     _openAttempt = RecentBookOpens.instance.start(
-      initial.book,
+      current.book,
       BookOpenKind.pdf,
       detectStall: false,
     );
 
-    final book = _resolvePdfBookPath(initial.book);
-    if (!await File(book.path).exists()) {
+    final book = await _resolvePdfBookPath(current.book);
+    final exists = await File(book.path).exists();
+    final initial = state;
+    if (emit.isDone || initial is! PdfBookInitial) return;
+    if (!exists) {
       emit(PdfBookError(book: book, message: 'הספר איננו קיים'));
       return;
     }
@@ -242,8 +250,8 @@ class PdfBookBloc extends Bloc<PdfBookEvent, PdfBookState> {
     _startLoadWatchdog();
   }
 
-  PdfBook _resolvePdfBookPath(PdfBook book) {
-    final resolvedPath = resolveMovedFileBookPath(book.path);
+  Future<PdfBook> _resolvePdfBookPath(PdfBook book) async {
+    final resolvedPath = await resolveMovedFileBookPathAsync(book.path);
     if (resolvedPath == book.path) return book;
 
     return PdfBook(
@@ -333,16 +341,15 @@ class PdfBookBloc extends Bloc<PdfBookEvent, PdfBookState> {
       return;
     }
 
-    final showLeftPane = resolveInitialReadingLeftPaneVisibility(
-      explicitOpen: tab.showLeftPane.value,
-      screenWidth: event.screenWidth,
-    );
-    // בלי סנכרון ה-notifier, כפתור הסגירה בסרגל מחשב כיוון הפוך ונתקע (issue #869)
-    tab.showLeftPane.value = showLeftPane;
-    final pinLeftPane = Settings.getValue<bool>('key-pin-sidebar') ?? false;
+    final showLeftPane = tab.showLeftPane.value;
     final sidebarWidth = Settings.getValue<double>(
       'key-sidebar-width',
       defaultValue: 300,
+    )!;
+    // הרוחב השמור של חלונית המפרשים: נכתב בגרירה, וקודם לא נטען בפתיחה.
+    final rightPaneWidth = Settings.getValue<double>(
+      SettingsRepository.keyCommentaryPaneWidth,
+      defaultValue: LayoutConstraints.commentaryPaneDefaultWidth,
     )!;
 
     emit(
@@ -353,8 +360,8 @@ class PdfBookBloc extends Bloc<PdfBookEvent, PdfBookState> {
         currentPageNumber: tab.pageNumber,
         totalPages: event.totalPages,
         showLeftPane: showLeftPane,
-        pinLeftPane: pinLeftPane,
         sidebarWidth: sidebarWidth,
+        rightPaneWidth: rightPaneWidth,
         searchText: searchText,
         searchOptions: searchOptions,
         alternativeWords: alternativeWords,
@@ -378,8 +385,11 @@ class PdfBookBloc extends Bloc<PdfBookEvent, PdfBookState> {
     final current = state;
     if (current is! PdfBookError) return;
 
-    final book = _resolvePdfBookPath(current.book);
-    if (!await File(book.path).exists()) {
+    final book = await _resolvePdfBookPath(current.book);
+    final exists = await File(book.path).exists();
+    // הצפיין עשוי להשלים את הפתיחה בזמן בדיקת הנתיב של הניסיון החוזר.
+    if (emit.isDone || !identical(state, current)) return;
+    if (!exists) {
       emit(PdfBookError(book: book, message: 'הספר איננו קיים'));
       return;
     }
@@ -506,34 +516,43 @@ class PdfBookBloc extends Bloc<PdfBookEvent, PdfBookState> {
   void _onZoomOut(ZoomOut event, Emitter<PdfBookState> emit) =>
       _applyZoom(emit, (zoom) => zoom / 1.1);
 
-  void _onFitZoom(FitZoom event, Emitter<PdfBookState> emit) =>
-      _applyZoom(emit, (_) => event.zoom, center: event.center);
+  void _onFitZoom(FitZoom event, Emitter<PdfBookState> emit) => _applyZoom(
+    emit,
+    (_) => event.zoom,
+    center: event.center,
+    animate: event.animate,
+  );
 
   void _onResetZoom(ResetZoom event, Emitter<PdfBookState> emit) =>
       _applyZoom(emit, (_) => 1.0);
 
-  /// זום מכפתורי הסרגל ומהקיצורים: מוחל מיד (בלי אנימציה) סביב [center]
-  /// או מרכז התצוגה, נשמר בטאב ובהגדרות הספר, וסרגל הזום מוצג.
+  /// זום מכפתורי הסרגל ומהקיצורים סביב [center] או מרכז התצוגה, נשמר
+  /// בטאב ובהגדרות הספר, וסרגל הזום מוצג.
   void _applyZoom(
     Emitter<PdfBookState> emit,
     double Function(double zoom) zoomFrom, {
     Offset? center,
+    bool animate = true,
   }) {
     if (!pdfController.isReady) return;
     final current = state;
     if (current is! PdfBookLoaded) return;
 
-    final zoom = zoomFrom(current.zoom);
-    pdfController.setZoom(
-      center ?? pdfController.centerPosition,
-      zoom,
-      duration: Duration.zero,
-    );
+    final animator = zoomAnimator;
+    final requestedZoom = zoomFrom(animator?.zoomTarget ?? current.zoom);
+    final zoom = animate && animator != null && center == null
+        ? requestedZoom.clamp(pdfController.minScale, pdfController.maxScale)
+        : requestedZoom;
+    final zoomCenter = center ?? pdfController.centerPosition;
+    if (!animate || animator?.zoomTo(zoom, zoomCenter) != true) {
+      animator?.stop();
+      pdfController.setZoom(zoomCenter, zoom, duration: Duration.zero);
+    }
     tab.savedZoom = zoom;
 
     emit(current.copyWith(zoom: zoom, showZoomBar: true));
     _startZoomBarTimer(emit);
-    add(const SavePerBookSettings());
+    add(SavePerBookSettings(zoom: zoom));
   }
 
   Future<void> _onSetLayoutMode(
@@ -627,19 +646,6 @@ class PdfBookBloc extends Bloc<PdfBookEvent, PdfBookState> {
     tab.showLeftPane.value = newShow;
 
     emit(current.copyWith(showLeftPane: newShow));
-  }
-
-  void _onTogglePinLeftPane(
-    TogglePinLeftPane event,
-    Emitter<PdfBookState> emit,
-  ) {
-    final current = state;
-    if (current is! PdfBookLoaded) return;
-
-    final newPin = event.pin ?? !current.pinLeftPane;
-    tab.pinLeftPane.value = newPin;
-
-    emit(current.copyWith(pinLeftPane: newPin));
   }
 
   void _onUpdateSidebarWidth(
@@ -826,7 +832,7 @@ class PdfBookBloc extends Bloc<PdfBookEvent, PdfBookState> {
 
     double? zoom;
     try {
-      zoom = pdfController.value.zoom;
+      zoom = event.zoom ?? zoomAnimator?.zoomTarget ?? pdfController.value.zoom;
     } catch (e) {
       debugPrint('Warning: Could not get zoom from controller: $e');
     }

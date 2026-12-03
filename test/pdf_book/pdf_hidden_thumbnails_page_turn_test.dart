@@ -21,6 +21,7 @@ import 'package:otzaria/pdf_book/view/pdf_thumbnails_screen.dart';
 import 'package:otzaria/settings/engine/settings_bloc.dart';
 import 'package:otzaria/settings/services/per_book_settings_service.dart'
     show PdfLayoutMode;
+import 'package:otzaria/shortcuts/shortcut_helper.dart';
 import 'package:otzaria/tabs/bloc/tabs_bloc.dart';
 import 'package:otzaria/tabs/bloc/tabs_state.dart';
 import 'package:otzaria/tabs/models/pdf_tab.dart';
@@ -30,6 +31,7 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:pdfrx/pdfrx.dart';
 
 import '../helpers/memory_settings_cache.dart';
+import '../helpers/pdf_viewer_mounted.dart';
 import '../test_helpers/pdf_document_dispose.dart';
 import '../test_helpers/stub_settings_bloc.dart';
 
@@ -123,7 +125,7 @@ void main() {
         ),
       ),
     );
-    final bloc = tester.element(find.byType(PdfViewer)).read<PdfBookBloc>();
+    final bloc = await pumpUntilPdfViewer(tester);
     for (var i = 0; i < 100 && bloc.state is! PdfBookLoaded; i++) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 20)),
@@ -158,9 +160,12 @@ void main() {
           .element(find.byType(PdfBookScreen))
           .read<TabsBloc>();
       await tester.tapAt(tester.getCenter(find.byType(PdfViewer)));
-      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      final searchModifier = ShortcutHelper.usesMacModifiers
+          ? LogicalKeyboardKey.metaLeft
+          : LogicalKeyboardKey.controlLeft;
+      await tester.sendKeyDownEvent(searchModifier);
       await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
-      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyUpEvent(searchModifier);
       await settle(tester);
       expect(
         find.byType(PdfBookSearchView, skipOffstage: false),

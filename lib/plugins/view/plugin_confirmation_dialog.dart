@@ -13,13 +13,49 @@ class PluginConfirmationDialog {
     required BuildContext context,
     required String title,
     required String content,
+    Widget? footer,
+    bool Function()? onConfirm,
+  }) async {
+    if (_disposed) return false;
+    final direction = Directionality.of(context);
+    return showCustom(
+      context: context,
+      builder: (_) => Directionality(
+        textDirection: direction,
+        child: footer == null
+            ? AppDialog.twoActions(title: title, content: content)
+            : AppDialog.twoActions(
+                title: title,
+                size: AppDialogSize.medium,
+                onConfirm: onConfirm,
+                customContent: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(content),
+                      const SizedBox(height: 16),
+                      footer,
+                    ],
+                  ),
+                ),
+              ),
+      ),
+    );
+  }
+
+  /// מציג דיאלוג מותאם יחיד שקשור למחזור החיים של מופע התוסף (למשל אימות
+  /// מצב סייפר). קריאה מקבילה נדחית ב-`error.conflict`, וסגירת ה-host מסירה אותו.
+  Future<bool> showCustom({
+    required BuildContext context,
+    required WidgetBuilder builder,
   }) async {
     if (_disposed) return false;
     if (_route != null) {
       throw Exception('error.conflict: כבר פתוח דיאלוג אישור של מופע התוסף.');
     }
-    final navigator = Navigator.of(context, rootNavigator: true);
-    final direction = Directionality.of(context);
+    final navigator = Navigator.maybeOf(context, rootNavigator: true);
+    if (navigator == null) return false;
     final route = DialogRoute<bool>(
       context: context,
       barrierColor:
@@ -27,11 +63,7 @@ class PluginConfirmationDialog {
           Theme.of(context).dialogTheme.barrierColor ??
           AppSurfaces.scrim(Theme.of(context).colorScheme),
       traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
-      themes: InheritedTheme.capture(from: context, to: navigator.context),
-      builder: (_) => Directionality(
-        textDirection: direction,
-        child: AppDialog.twoActions(title: title, content: content),
-      ),
+      builder: builder,
     );
     _route = route;
     try {
@@ -48,8 +80,14 @@ class PluginConfirmationDialog {
 
   void dispose() {
     _disposed = true;
+    dismiss();
+  }
+
+  /// מסיים את האישור של הדף היוצא ומאפשר לדף הבא להציג אישור משלו.
+  void dismiss() {
     final route = _route;
     if (route == null) return;
+    _route = null;
     // הסרת route בזמן dispose של ה-host תיגע ב-Navigator כשהעץ נעול.
     scheduleMicrotask(() {
       final navigator = route.navigator;

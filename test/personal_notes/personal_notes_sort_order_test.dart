@@ -19,6 +19,7 @@ import 'package:otzaria/settings/engine/settings_repository.dart';
 import 'package:otzaria/widgets/text/otzaria_search_field.dart';
 
 import '../test_helpers/memory_cache_provider.dart';
+import '../test_helpers/memory_personal_notes_search.dart';
 
 class _LibraryBloc extends MockBloc<LibraryEvent, LibraryState>
     implements LibraryBloc {}
@@ -54,6 +55,10 @@ class _Repository extends PersonalNotesRepository {
   _Repository(this.notes);
 
   final List<PersonalNote> notes;
+
+  @override
+  MemoryPersonalNotesSearch createSearch() =>
+      MemoryPersonalNotesSearch(() => notes);
 
   @override
   Future<List<BookNotesInfo>> listBooksWithNotes() async => [
@@ -364,6 +369,13 @@ void main() {
     tester.view.physicalSize = const Size(390, 844);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+    // בטלפון הרענון ופעולות הקבצים בתפריט "עוד", ושדה החיפוש נשאר רחב.
+    expect(find.byTooltip('ייבוא הערות'), findsNothing);
+    expect(find.byTooltip('עוד פעולות'), findsOneWidget);
+    expect(
+      tester.getSize(find.byType(OtzariaSearchField)).width,
+      greaterThan(120),
+    );
     await _selectOrder(tester, 'החדשות ביותר תחילה');
     expect(tester.takeException(), isNull);
     expect(_visibleIds(tester), ['a-new', 'b-middle', 'a-old']);

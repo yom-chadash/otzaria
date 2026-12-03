@@ -1,15 +1,21 @@
+import 'package:otzaria/core/windowing/app_window_keys.dart';
+
 import 'dart:async';
 
 import 'package:otzaria/theme/app_fonts.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
+import 'package:otzaria/theme/app_tokens.dart';
+import 'package:otzaria/widgets/feedback/app_info_banner.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:otzaria/core/messages/library_messages.dart';
 import 'package:otzaria/core/messages/semantic_search_messages.dart';
 import 'package:otzaria/core/ui_snack.dart';
-import 'package:otzaria/library/bloc/library_bloc.dart';
 import 'package:otzaria/indexing/bloc/indexing_bloc.dart';
+import 'package:otzaria/library/bloc/library_bloc.dart';
+import 'package:otzaria/library/models/library.dart';
 import 'package:otzaria/library/view/book_preview_panel.dart';
 import 'package:otzaria/models/books.dart';
 import 'package:otzaria/navigation/bloc/navigation_bloc.dart';
@@ -28,6 +34,7 @@ import 'package:otzaria/semantic_search/bloc/semantic_results_bloc.dart';
 import 'package:otzaria/semantic_search/models/semantic_engine_models.dart';
 import 'package:otzaria/semantic_search/models/semantic_mode_gate.dart';
 import 'package:otzaria/semantic_search/repository/semantic_platform_support.dart';
+import 'package:otzaria/semantic_search/repository/semantic_search_repository.dart';
 import 'package:otzaria/semantic_search/models/semantic_result_item.dart';
 import 'package:otzaria/semantic_search/services/semantic_dwell_binding.dart';
 import 'package:otzaria/semantic_search/view/semantic_mode_panel.dart';
@@ -46,9 +53,11 @@ import 'package:otzaria/utils/text/text_manipulation.dart' as utils;
 import 'package:otzaria/widgets/controls/action_buttons.dart';
 import 'package:otzaria/widgets/feedback/otzaria_empty_state.dart';
 import 'package:otzaria/widgets/layout/adaptive_side_pane.dart';
+import 'package:otzaria/widgets/layout/side_pane_specs.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:otzaria_search_engine/otzaria_search_engine.dart'
     show MergedSibling, SemanticLexicalMode, TextStatus;
+import 'package:otzaria/widgets/dialogs/dialog_teardown.dart';
 
 /// האם לבנות מחדש את מסגרת המסך (סרגל, מסננים, תצוגה מקדימה). סימון קטע
 /// והצבעה משנים רק כרטיסים, והרשימה הפנימית מאזינה ל-bloc בעצמה.
@@ -69,10 +78,14 @@ class SemanticSearchResultsScreen extends StatefulWidget {
     super.key,
     required this.tab,
     this.platformSupported,
+    this.semanticRepository,
   });
 
   final SemanticSearchTab tab;
   final bool? platformSupported;
+
+  /// ברירת המחדל: [SemanticSearchRepository.instance] (לבדיקות).
+  final SemanticSearchRepository? semanticRepository;
 
   @override
   State<SemanticSearchResultsScreen> createState() =>
@@ -91,9 +104,13 @@ class _SemanticSearchResultsScreenState
 
   Map<String, int> _facetCountsCache = const {};
   List<SemanticResultItem>? _facetCountsItems;
+  Library? _facetCountsLibrary;
   Future<void> _freshnessChecks = Future.value();
   int _freshnessResultCount = 0;
   int _previewRequestId = 0;
+
+  /// צמצום שממתין לספרים המכוסים מוחלף בצמצום שאחריו.
+  int _narrowRequestId = 0;
 
   /// התוצאה שבתצוגה המקדימה; קובע אם להדגיש מילים בספר.
   SemanticResultItem? _previewItem;
@@ -143,12 +160,14 @@ class _SemanticSearchResultsScreenState
       UiSnack.show(LibraryMessages.emptySearchQuery);
       return;
     }
+    _narrowRequestId++;
     _clearPreview();
     _bloc.add(SemanticSearchSubmitted(options));
   }
 
   void _openEditDialog() {
-    showDialog(
+    _narrowRequestId++;
+    showDialogUntilTornDown(
       context: context,
       builder: (_) => SearchDialog(editTab: widget.tab),
     );
@@ -157,57 +176,90 @@ class _SemanticSearchResultsScreenState
   List<String> get _currentFacets =>
       _bloc.state.options?.facets ?? widget.tab.options.facets;
 
-  void _narrow(List<String> categories, List<String> dimensions) {
-    final scope = FacetHelper.categoryFacetsOf(widget.tab.options.facets);
+  Future<void> _narrow(List<String> categories, List<String> dimensions) async {
+    final tab = widget.tab;
+    final original = tab.options;
+    final bookFacet = tab.lockedBookFacet;
+    final scope = FacetHelper.categoryFacetsOf(original.facets);
     final selection = [
-      ...(categories.isEmpty ? scope : categories),
+      if (bookFacet != null)
+        bookFacet
+      else
+        ...(categories.isEmpty ? scope : categories),
       ...dimensions,
     ];
-    final isOfficialCategory = officialCategoryFilter(
-      context.read<LibraryBloc>().state.library,
-    );
-    if (!selection.every(
-      (facet) => isSemanticScopeFacetSupported(
-        facet,
-        includeLexical: widget.tab.options.includeLexical,
-        isOfficialCategory: isOfficialCategory,
-      ),
-    )) {
-      UiSnack.showError(SemanticSearchMessages.unsupportedScope);
-      return;
+    final request = ++_narrowRequestId;
+    if (bookFacet == null &&
+        !original.includeLexical &&
+        needsSemanticScopeCoverage(selection)) {
+      final repository =
+          widget.semanticRepository ?? SemanticSearchRepository.instance;
+      final covered = await repository.loadCoveredBookFilePaths();
+      if (!mounted ||
+          request != _narrowRequestId ||
+          !identical(widget.tab, tab) ||
+          !identical(tab.options, original)) {
+        return;
+      }
+      final library = context.read<LibraryBloc>().state.library;
+      final isOfficialCategory = officialCategoryFilter(library);
+      final isCoveredFacet = coveredFacetFilter(library, covered);
+      if (!selection.every(
+        (facet) => isSemanticScopeFacetSupported(
+          facet,
+          isOfficialCategory: isOfficialCategory,
+          isCoveredFacet: isCoveredFacet,
+        ),
+      )) {
+        UiSnack.showError(SemanticSearchMessages.unsupportedScope);
+        return;
+      }
     }
+    final facets = semanticScopeFacets(selection);
+    if (listEquals(_currentFacets, facets)) return;
     _clearPreview();
-    widget.tab.narrow(semanticScopeFacets(selection));
+    tab.narrow(facets);
   }
 
   void _setFacet(String facet) {
     final dimensions = FacetHelper.dimensionFacetsOf(_currentFacets);
-    _narrow(facet == '/' ? const [] : [facet], dimensions);
+    unawaited(_narrow(facet == '/' ? const [] : [facet], dimensions));
   }
 
   void _toggleFacet(String facet) {
     final categories = FacetHelper.categoryFacetsOf(_currentFacets)
       ..remove('/');
     if (!categories.remove(facet)) categories.add(facet);
-    _narrow(categories, FacetHelper.dimensionFacetsOf(_currentFacets));
+    unawaited(
+      _narrow(categories, FacetHelper.dimensionFacetsOf(_currentFacets)),
+    );
   }
 
   void _toggleDimension(String facet) {
     final dimensions = FacetHelper.dimensionFacetsOf(_currentFacets);
     if (!dimensions.remove(facet)) dimensions.add(facet);
-    _narrow(FacetHelper.categoryFacetsOf(_currentFacets), dimensions..sort());
+    unawaited(
+      _narrow(FacetHelper.categoryFacetsOf(_currentFacets), dimensions..sort()),
+    );
   }
 
   /// ספירה לפי קטגוריה של התוצאות שמוצגות כעת.
-  Map<String, int> _facetCounts(SemanticResultsState state) {
-    if (identical(state.items, _facetCountsItems)) return _facetCountsCache;
-    final library = context.read<LibraryBloc>().state.library;
-    if (library == null) return const {};
-    _facetCountsItems = state.items;
-    return _facetCountsCache = FacetHelper.buildFacetCountsFromResults(
-      state.items,
-      widget.tab.searchBloc.booksByIndexedFilePath(library),
-    );
+  Map<String, int> _facetCounts(
+    List<SemanticResultItem> items,
+    Library? library,
+  ) {
+    if (identical(items, _facetCountsItems) &&
+        identical(library, _facetCountsLibrary)) {
+      return _facetCountsCache;
+    }
+    _facetCountsItems = items;
+    _facetCountsLibrary = library;
+    return _facetCountsCache = library == null || items.isEmpty
+        ? const {}
+        : FacetHelper.buildFacetCountsFromResultPaths(
+            items.map((item) => item.filePath),
+            widget.tab.searchBloc.booksByIndexedFilePath(library),
+          );
   }
 
   /// מאמת רק תוצאות חדשות, בתור סדרתי שאינו מעכב את הצגתן.
@@ -236,6 +288,7 @@ class _SemanticSearchResultsScreenState
               await IndexFreshnessWarner.instance.warnIfContentDrifted(
                 book,
                 indexingBloc: context.read<IndexingBloc?>(),
+                window: AppWindowKeys.of(context),
               );
             }
           }
@@ -499,6 +552,9 @@ class _SemanticSearchResultsScreenState
           },
           buildWhen: semanticLayoutNeedsRebuild,
           builder: (context, state) {
+            final library = context.select<LibraryBloc, Library?>(
+              (bloc) => bloc.state.library,
+            );
             final loading = state.status == SemanticResultsStatus.loading;
             return SearchResultsLayout(
               tab: widget.tab,
@@ -525,14 +581,14 @@ class _SemanticSearchResultsScreenState
                 },
               ),
               facetPane: SemanticFacetFiltering(
-                facetCounts: _facetCounts(state),
+                facetCounts: _facetCounts(state.items, library),
                 selectedFacets: _currentFacets,
                 scopeFacets: widget.tab.options.facets,
                 isLoading: loading,
                 hasResults: state.items.isNotEmpty,
                 onSetFacet: _setFacet,
                 onToggleFacet: _toggleFacet,
-                onClearAll: () => _narrow(const [], const []),
+                onClearAll: () => unawaited(_narrow(const [], const [])),
                 onToggleDimension: _toggleDimension,
               ),
             );
@@ -859,16 +915,25 @@ class _SemanticSearchResultsScreenState
           builder: (context, target, _) {
             final inBook = _inBookParameters;
             final available = constraints.maxWidth;
-            final minWidth = available < 280 ? available : 280.0;
-            final maxWidth = (available - 320).clamp(minWidth, available);
-            final paneWidth = (_previewPaneWidthOverride ?? available * 0.4)
-                .clamp(minWidth, maxWidth);
+            const spec = SidePaneSpecs.searchPreview;
+            final minWidth = available < spec.minPaneWidth
+                ? available
+                : spec.minPaneWidth;
+            final maxWidth = (available - spec.dragLeavesForMain!).clamp(
+              minWidth,
+              available,
+            );
+            final paneWidth =
+                (_previewPaneWidthOverride ??
+                        available * spec.defaultPaneFraction!)
+                    .clamp(minWidth, maxWidth);
             return AdaptiveSidePane(
               isOpen: settings.searchShowPreview && target != null,
               alignment: AlignmentDirectional.centerStart,
               mainContent: mainContent,
               paneContent: BookPreviewPanel(
                 book: target?.book,
+                onClose: _clearPreview,
                 initialTextIndex: target != null && !target.isPdf
                     ? target.segment
                     : null,
@@ -898,7 +963,8 @@ class _SemanticSearchResultsScreenState
               paneWidth: paneWidth,
               minPaneWidth: minWidth,
               maxPaneWidth: maxWidth,
-              minMainContentWidth: 300,
+              minMainContentWidth:
+                  SidePaneSpecs.searchPreview.minMainContentWidth,
               isResizable: true,
               autoHandleResponsiveVisibility: false,
               onPaneWidthChanged: (w) => _previewPaneWidthOverride = w,
@@ -916,25 +982,12 @@ class _NarrowScopeBanner extends StatelessWidget {
   const _NarrowScopeBanner();
 
   @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      color: cs.primaryContainer.withValues(alpha: 0.4),
-      child: Row(
-        children: [
-          Icon(FluentIcons.info_24_regular, size: 16, color: cs.primary),
-          const SizedBox(width: 8),
-          Expanded(
-            child: SemanticNarrowScopeHint(
-              style: TextStyle(fontSize: 13, color: cs.primary),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  Widget build(BuildContext context) => _SemanticResultsBanner(
+    key: const ValueKey('semantic-narrow-scope-banner'),
+    message: context.settingsText(
+      'החיפוש מדויק יותר כשמצמצמים אותו לספרים או לקטגוריות מסוימות.',
+    ),
+  );
 }
 
 /// החלק הסמנטי נכשל, והתוצאות הן התאמות מילוליות בלבד.
@@ -942,29 +995,32 @@ class _OnlyLexicalBanner extends StatelessWidget {
   const _OnlyLexicalBanner();
 
   @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Container(
-      key: const ValueKey('semantic-only-lexical-banner'),
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      color: cs.errorContainer,
-      child: Row(
-        children: [
-          Icon(
-            FluentIcons.warning_24_regular,
-            size: 16,
-            color: cs.onErrorContainer,
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              context.settingsText(SemanticSearchMessages.onlyLexicalShown),
-              style: TextStyle(fontSize: 13, color: cs.onErrorContainer),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  Widget build(BuildContext context) => _SemanticResultsBanner(
+    key: const ValueKey('semantic-only-lexical-banner'),
+    tone: AppInfoBannerTone.error,
+    message: context.settingsText(SemanticSearchMessages.onlyLexicalShown),
+  );
+}
+
+/// באנר מעל התוצאות, עם מרווח מהקצוות כמו כרטיסי התוצאות.
+class _SemanticResultsBanner extends StatelessWidget {
+  const _SemanticResultsBanner({
+    super.key,
+    required this.message,
+    this.tone = AppInfoBannerTone.info,
+  });
+
+  final String message;
+  final AppInfoBannerTone tone;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(
+      AppTokens.spaceSM,
+      AppTokens.spaceSM,
+      AppTokens.spaceSM,
+      0,
+    ),
+    child: AppInfoBanner(tone: tone, message: message),
+  );
 }

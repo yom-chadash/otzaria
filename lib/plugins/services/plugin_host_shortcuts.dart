@@ -1,4 +1,3 @@
-import 'dart:io' show Platform;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -34,6 +33,7 @@ class PluginHostShortcut {
   Map<String, Object> toJson() => {
     'id': id,
     'codes': codes,
+    if (mainKey == 'slash') 'key': '/',
     'ctrl': ctrl,
     'shift': shift,
     'alt': alt,
@@ -51,7 +51,8 @@ class PluginHostShortcut {
 ///
 /// מועברים רק קיצורים שנצרכים גם כשתוסף פתוח (מעבר מסך, לשוניות, כלים).
 /// לתוסף עדיפות אם טיפל בקיצור (#1336). בשדה עריכה מועברים רק הקיצורים
-/// הקבועים וחיפוש חדש; שאר הקיצורים נשארים בתוסף (#2203).
+/// הקבועים, חיפוש חדש (#2203) ואיתור (#6001), וקיצורי הלשוניות רק אחרי
+/// שהדף לא טיפל בהם (#3942); שאר הקיצורים נשארים בתוסף.
 class PluginHostShortcuts {
   const PluginHostShortcuts._();
 
@@ -67,8 +68,10 @@ class PluginHostShortcuts {
     'key-shortcut-open-reading-screen',
     'key-shortcut-open-new-search',
     ShortcutValidator.openAdvancedSearchKey,
+    ShortcutValidator.openAppReportKey,
     ShortcutValidator.openNewWindowKey,
     'key-shortcut-open-settings',
+    ShortcutValidator.openShortcutsListKey,
     'key-shortcut-open-more',
     'key-shortcut-open-bookmarks',
     'key-shortcut-open-history',
@@ -104,11 +107,14 @@ class PluginHostShortcuts {
   static bool? isMacForTesting;
 
   static bool get _treatCtrlAsMeta =>
-      isMacForTesting ?? (!kIsWeb && Platform.isMacOS);
+      isMacForTesting ?? ShortcutHelper.usesMacModifiers;
 
   /// בונה את הרשימה שתוזרק לתוסף מהגדרות המשתמש [shortcutSettings];
   /// ערך חסר נופל לברירת המחדל, וערך ריק או לא-מוכר מושמט.
-  static List<PluginHostShortcut> build(Map<String, String> shortcutSettings) {
+  static List<PluginHostShortcut> build(
+    Map<String, String> shortcutSettings, {
+    bool includeFullscreenToolbarShortcut = false,
+  }) {
     final result = <PluginHostShortcut>[];
     for (final key in forwardedSettingKeys) {
       final value =
@@ -118,7 +124,13 @@ class PluginHostShortcuts {
       final parsed = _parse(key, value, ctrlIsMeta: _treatCtrlAsMeta);
       if (parsed != null) result.add(parsed);
     }
-    for (final shortcut in fixedShortcuts) {
+    for (final shortcut in [
+      ...fixedShortcuts,
+      if (includeFullscreenToolbarShortcut) 'f9',
+      // Cmd+1..9 מעבר לטאב ב-Mac, בנוסף ל-Ctrl+1..9 (ראו KeyboardShortcuts).
+      if (_treatCtrlAsMeta)
+        for (var digit = 1; digit <= 9; digit++) 'meta+$digit',
+    ]) {
       final parsed = _parse('fixed:$shortcut', shortcut, ctrlIsMeta: false);
       if (parsed != null) result.add(parsed);
     }
@@ -130,7 +142,10 @@ class PluginHostShortcuts {
     String shortcut, {
     required bool ctrlIsMeta,
   }) {
-    final normalized = ShortcutHelper.normalizeShortcut(shortcut);
+    final normalized = ShortcutHelper.normalizeShortcut(
+      shortcut,
+      mapMetaToCtrl: ctrlIsMeta,
+    );
     if (normalized == null || normalized.isEmpty) return null;
     final parts = normalized.split('+');
     final mainKey = parts
@@ -155,6 +170,7 @@ class PluginHostShortcuts {
   static List<String>? codesForToken(String mainKey) {
     if (_isLetter(mainKey)) return ['Key${mainKey.toUpperCase()}'];
     if (_isDigit(mainKey)) return ['Digit$mainKey', 'Numpad$mainKey'];
+    if (mainKey == 'slash') return ['NumpadDivide'];
     final entry = _tokenKeys[mainKey];
     return entry == null ? null : [entry.code];
   }
@@ -205,6 +221,35 @@ class PluginHostShortcuts {
     final staleLogical = HardwareKeyboard.instance.lookUpLayout(physical);
     if (staleLogical != null) {
       _send(ui.KeyEventType.up, physical, staleLogical);
+    }
+
+    // modifier ששוחרר ב-WebView עלול להישאר לחוץ ב-Flutter ולשנות את הקיצור.
+    // משאירים לחוצים רק modifiers שנדרשים לצירוף, כדי לשמר Repeat ו-KeyUp.
+    for (final (inShortcut, left, right) in [
+      (
+        shortcut.ctrl,
+        PhysicalKeyboardKey.controlLeft,
+        PhysicalKeyboardKey.controlRight,
+      ),
+      (
+        shortcut.shift,
+        PhysicalKeyboardKey.shiftLeft,
+        PhysicalKeyboardKey.shiftRight,
+      ),
+      (shortcut.alt, PhysicalKeyboardKey.altLeft, PhysicalKeyboardKey.altRight),
+      (
+        shortcut.meta,
+        PhysicalKeyboardKey.metaLeft,
+        PhysicalKeyboardKey.metaRight,
+      ),
+    ]) {
+      if (inShortcut) continue;
+      for (final modifier in [left, right]) {
+        final staleLogical = HardwareKeyboard.instance.lookUpLayout(modifier);
+        if (staleLogical != null) {
+          _send(ui.KeyEventType.up, modifier, staleLogical);
+        }
+      }
     }
     final pressed = HardwareKeyboard.instance.physicalKeysPressed;
 

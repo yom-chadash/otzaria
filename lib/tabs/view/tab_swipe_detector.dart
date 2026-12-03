@@ -25,9 +25,15 @@ class TabSwipeDetector extends StatefulWidget {
     required this.controller,
     required this.onActiveChanged,
     required this.child,
+    this.tabContentIsWebView = _never,
   });
 
   final PageController? controller;
+
+  /// האם הטאב כולו הוא WebView, שבו גלילה במגע לא מתחרה בזירה.
+  final bool Function() tabContentIsWebView;
+
+  static bool _never() => false;
 
   /// `true` מתחילת הגרירה ו-`false` בסוף ההתיישבות, כדי שסנכרון ה-PageView
   /// מה-bloc לא יקפיץ את התצוגה באמצע.
@@ -49,11 +55,80 @@ class _TabSwipeDetectorState extends State<TabSwipeDetector> {
   int? _expectedIndex;
   List<OpenedTab> _gestureTabs = const [];
 
+  /// מעקב קל (ללא הקצאות ב-update) אחר מחוות PointerPanZoom האחרונה לאבחון.
+  int? _panZoomPointer;
+  Type? _panZoomStartTabType;
+  Duration _panZoomStartTime = Duration.zero;
+  double _panZoomTotalDx = 0;
+  double _panZoomTotalDy = 0;
+  double _panZoomMaxStepDx = 0;
+  double _panZoomMaxStepDy = 0;
+  double _panZoomMinScale = 1;
+  double _panZoomMaxScale = 1;
+  int _panZoomEvents = 0;
+  bool _panZoomSwiped = false;
+
   /// מחווה חדשה מחליפה את ההתיישבות הקודמת; רק האחרונה משחררת את הדיכוי.
   int _generation = 0;
 
+  void _onPointerPanZoomStart(PointerPanZoomStartEvent event) {
+    _panZoomPointer = event.pointer;
+    _panZoomStartTime = event.timeStamp;
+    _panZoomStartTabType = context
+        .read<TabsBloc>()
+        .state
+        .currentTab
+        ?.runtimeType;
+    _panZoomTotalDx = 0;
+    _panZoomTotalDy = 0;
+    _panZoomMaxStepDx = 0;
+    _panZoomMaxStepDy = 0;
+    _panZoomMinScale = 1;
+    _panZoomMaxScale = 1;
+    _panZoomEvents = 0;
+    _panZoomSwiped = false;
+  }
+
+  void _onPointerPanZoomUpdate(PointerPanZoomUpdateEvent event) {
+    if (event.pointer != _panZoomPointer) return;
+    _panZoomEvents++;
+    final delta = event.panDelta;
+    _panZoomTotalDx += delta.dx;
+    _panZoomTotalDy += delta.dy;
+    final absDx = delta.dx.abs();
+    final absDy = delta.dy.abs();
+    if (absDx > _panZoomMaxStepDx) _panZoomMaxStepDx = absDx;
+    if (absDy > _panZoomMaxStepDy) _panZoomMaxStepDy = absDy;
+    if (event.scale < _panZoomMinScale) _panZoomMinScale = event.scale;
+    if (event.scale > _panZoomMaxScale) _panZoomMaxScale = event.scale;
+  }
+
+  void _onPointerPanZoomEnd(PointerPanZoomEndEvent event) {
+    if (!mounted || event.pointer != _panZoomPointer) return;
+    _panZoomPointer = null;
+    if (_panZoomEvents == 0) return;
+    final bloc = context.read<TabsBloc>();
+    final elapsedMs = (event.timeStamp - _panZoomStartTime).inMilliseconds;
+    TabSwipeLog.addPanZoom(bloc, {
+      'tab': _panZoomStartTabType?.toString(),
+      'dx': _panZoomTotalDx.round(),
+      'dy': _panZoomTotalDy.round(),
+      'maxStepDx': _panZoomMaxStepDx.round(),
+      'maxStepDy': _panZoomMaxStepDy.round(),
+      'minScale': _roundedScale(_panZoomMinScale),
+      'maxScale': _roundedScale(_panZoomMaxScale),
+      'events': _panZoomEvents,
+      'ms': elapsedMs,
+      'swiped': _panZoomSwiped,
+    });
+  }
+
+  static double _roundedScale(double value) =>
+      double.parse(value.toStringAsFixed(3));
+
   @override
   void dispose() {
+    _panZoomPointer = null;
     // dispose של המזהים לא קורא ל-onEnd/onCancel; בלי זה הסנכרון נשאר חסום.
     if (_expectedIndex != null) {
       _dragging = false;
@@ -67,33 +142,49 @@ class _TabSwipeDetectorState extends State<TabSwipeDetector> {
   Widget build(BuildContext context) {
     return BlocListener<TabsBloc, TabsState>(
       listener: (_, state) => _onTabsChanged(state),
-      child: RawGestureDetector(
-        gestures: <Type, GestureRecognizerFactory>{
-          // מעל WebView אין מזהה גלילה פנימי שימנע מעבר טאב בגלילה אנכית.
-          TabContentVerticalDragRecognizer:
-              GestureRecognizerFactoryWithHandlers<
-                TabContentVerticalDragRecognizer
-              >(
-                TabContentVerticalDragRecognizer.new,
-                (recognizer) => recognizer.onStart = (_) {},
-              ),
-          TrackpadTabSwipeRecognizer:
-              GestureRecognizerFactoryWithHandlers<TrackpadTabSwipeRecognizer>(
-                TrackpadTabSwipeRecognizer.new,
-                _configure,
-              ),
-          TouchTabSwipeRecognizer:
-              GestureRecognizerFactoryWithHandlers<TouchTabSwipeRecognizer>(
-                () => TouchTabSwipeRecognizer(
-                  singleFingerPansContent: () {
-                    final tab = context.read<TabsBloc>().state.currentTab;
-                    return tab is PdfBookTab && tab.canPanHorizontally;
+      child: Listener(
+        onPointerPanZoomStart: _onPointerPanZoomStart,
+        onPointerPanZoomUpdate: _onPointerPanZoomUpdate,
+        onPointerPanZoomEnd: _onPointerPanZoomEnd,
+        child: RawGestureDetector(
+          gestures: <Type, GestureRecognizerFactory>{
+            // מעל WebView אין מזהה גלילה פנימי שימנע מעבר טאב בגלילה אנכית.
+            TabContentVerticalDragRecognizer:
+                GestureRecognizerFactoryWithHandlers<
+                  TabContentVerticalDragRecognizer
+                >(
+                  () => TabContentVerticalDragRecognizer(
+                    contentIsWebView: () => widget.tabContentIsWebView(),
+                  ),
+                  (recognizer) => recognizer.onStart = (_) {},
+                ),
+            TrackpadTabSwipeRecognizer:
+                GestureRecognizerFactoryWithHandlers<
+                  TrackpadTabSwipeRecognizer
+                >(
+                  TrackpadTabSwipeRecognizer.new,
+                  (recognizer) {
+                    _configure(recognizer);
+                    recognizer.onPinchAfterAcceptance = () => _settle(
+                      0,
+                      crossAxisDistance: recognizer.pan.dy.abs(),
+                      targetIndex: _anchorIndex,
+                    );
                   },
                 ),
-                _configure,
-              ),
-        },
-        child: widget.child,
+            TouchTabSwipeRecognizer:
+                GestureRecognizerFactoryWithHandlers<TouchTabSwipeRecognizer>(
+                  () => TouchTabSwipeRecognizer(
+                    singleFingerPansContent: () {
+                      final tab = context.read<TabsBloc>().state.currentTab;
+                      return tab is PdfBookTab && tab.canPanHorizontally;
+                    },
+                  ),
+                  _configure,
+                ),
+          },
+          child: widget.child,
+        ),
       ),
     );
   }
@@ -128,9 +219,11 @@ class _TabSwipeDetectorState extends State<TabSwipeDetector> {
       ..onEnd = (details) {
         _settle(
           details.velocity.pixelsPerSecond.dx,
-          crossAxisDistance: recognizer is TrackpadTabSwipeRecognizer
-              ? recognizer.pan.dy.abs()
-              : 0,
+          crossAxisDistance: switch (recognizer) {
+            TrackpadTabSwipeRecognizer() => recognizer.pan.dy.abs(),
+            TouchTabSwipeRecognizer() => recognizer.pan.dy.abs(),
+            _ => 0,
+          },
         );
       }
       ..onCancel = () {
@@ -152,6 +245,9 @@ class _TabSwipeDetectorState extends State<TabSwipeDetector> {
     _draggedDx = 0;
     _draggedPages = 0;
     _kind = details.kind;
+    if (_kind == PointerDeviceKind.trackpad && _panZoomPointer != null) {
+      _panZoomSwiped = true;
+    }
   }
 
   void _onUpdate(DragUpdateDetails details) {
@@ -178,6 +274,7 @@ class _TabSwipeDetectorState extends State<TabSwipeDetector> {
   Future<void> _settle(
     double velocityDx, {
     double crossAxisDistance = 0,
+    int? targetIndex,
   }) async {
     if (!_dragging) return;
     _onTabsChanged(context.read<TabsBloc>().state);
@@ -185,7 +282,7 @@ class _TabSwipeDetectorState extends State<TabSwipeDetector> {
     _dragging = false;
     final generation = _generation;
     try {
-      await _settleOnTarget(velocityDx, crossAxisDistance);
+      await _settleOnTarget(velocityDx, crossAxisDistance, targetIndex);
     } finally {
       if (generation == _generation) {
         _expectedIndex = null;
@@ -198,6 +295,7 @@ class _TabSwipeDetectorState extends State<TabSwipeDetector> {
   Future<void> _settleOnTarget(
     double velocityDx,
     double crossAxisDistance,
+    int? targetIndex,
   ) async {
     final controller = widget.controller;
     if (controller == null || !controller.hasClients) return;
@@ -211,15 +309,17 @@ class _TabSwipeDetectorState extends State<TabSwipeDetector> {
           accumulatedDx: velocityDx,
           textDirection: Directionality.of(context),
         );
-    final target = tabSwipeSettleIndex(
-      page: page,
-      anchorIndex: _anchorIndex,
-      draggedPages: _draggedPages,
-      pageVelocity: pageVelocity,
-      tabCount: state.tabs.length,
-      viewportExtent: controller.position.viewportDimension,
-      crossAxisDistance: crossAxisDistance,
-    );
+    final target =
+        targetIndex ??
+        tabSwipeSettleIndex(
+          page: page,
+          anchorIndex: _anchorIndex,
+          draggedPages: _draggedPages,
+          pageVelocity: pageVelocity,
+          tabCount: state.tabs.length,
+          viewportExtent: controller.position.viewportDimension,
+          crossAxisDistance: crossAxisDistance,
+        );
     TabSwipeLog.add(bloc, {
       'kind': _kind?.name,
       'tab': state.currentTab?.runtimeType.toString(),

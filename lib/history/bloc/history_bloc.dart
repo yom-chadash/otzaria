@@ -1,8 +1,10 @@
 import 'dart:async';
+
 import 'package:bloc_concurrency/bloc_concurrency.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:otzaria/bookmarks/models/bookmark.dart';
+import 'package:otzaria/bookmarks/models/semantic_search_history.dart';
 import 'package:otzaria/bookmarks/utils/bookmark_from_tab.dart';
 import 'package:otzaria/core/pre_close_registry.dart';
 import 'package:otzaria/models/books.dart';
@@ -240,6 +242,12 @@ class HistoryBloc extends Bloc<HistoryEvent, HistoryState> {
                   other.targetKind == bookmark.targetKind &&
                   bookIdentity(other.book) == bookIdentity(bookmark.book)));
     }
+    final semantic = bookmark.semanticSearch;
+    if (semantic != null) {
+      final key = semantic.historyKey;
+      return (other) =>
+          other.isSearch && other.semanticSearch?.historyKey == key;
+    }
     Set<String> scopeOf(Bookmark entry) =>
         entry.searchScopeFacets?.isNotEmpty == true
         ? entry.searchScopeFacets!.toSet()
@@ -247,7 +255,11 @@ class HistoryBloc extends Bloc<HistoryEvent, HistoryState> {
     final scope = scopeOf(bookmark);
     final filter = bookmark.searchFilterFacets?.toSet() ?? scope;
     return (other) {
-      if (!other.isSearch || other.ref != bookmark.ref) return false;
+      if (!other.isSearch ||
+          other.semanticSearch != null ||
+          other.ref != bookmark.ref) {
+        return false;
+      }
       // מסנן קטן יכול לפסול רשומה בלי לקרוא שוב תחום של אלפי ספרים.
       final otherFilter = other.searchFilterFacets;
       if (otherFilter != null && !setEquals(otherFilter.toSet(), filter)) {
@@ -291,7 +303,9 @@ class HistoryBloc extends Bloc<HistoryEvent, HistoryState> {
     required String? workspaceName,
     required String? workspaceId,
     List<String>? scopeFacetsOverride,
+    List<String>? filterFacetsOverride,
     SearchScope? proximityScopeOverride,
+    SemanticSearchHistory? semanticSearchOverride,
   }) async {
     final panes = leafPanes(tab);
     // ה-override מתאר את הטאב הנכנס, ובטאב מפוצל אין חלונית אחת שהוא שייך לה.
@@ -305,7 +319,9 @@ class HistoryBloc extends Bloc<HistoryEvent, HistoryState> {
         workspaceName: workspaceName,
         workspaceId: workspaceId,
         scopeFacetsOverride: isSplit ? null : scopeFacetsOverride,
+        filterFacetsOverride: isSplit ? null : filterFacetsOverride,
         proximityScopeOverride: isSplit ? null : proximityScopeOverride,
+        semanticSearchOverride: isSplit ? null : semanticSearchOverride,
       );
       if (bookmark != null) bookmarks.add(bookmark);
     }
@@ -317,19 +333,50 @@ class HistoryBloc extends Bloc<HistoryEvent, HistoryState> {
     required String? workspaceName,
     required String? workspaceId,
     List<String>? scopeFacetsOverride,
+    List<String>? filterFacetsOverride,
     SearchScope? proximityScopeOverride,
+    SemanticSearchHistory? semanticSearchOverride,
   }) async {
-    // ההיסטוריה משחזרת חיפוש מילולי; חיפוש סמנטי היה חוזר בה כמילולי.
-    if (tab is SemanticSearchTab) return null;
+    if (tab is SemanticSearchTab) {
+      final search =
+          semanticSearchOverride ??
+          SemanticSearchHistory(
+            options: tab.options,
+            lockedBookFacet: tab.lockedBookFacet,
+          );
+      if (search.options.query.trim().isEmpty) return null;
+      return Bookmark(
+        ref: SemanticSearchTab.titleFor(search.options.query),
+        book: TextBook(title: search.options.query),
+        index: 0,
+        isSearch: true,
+        semanticSearch: search,
+        workspaceName: workspaceName,
+        workspaceId: workspaceId,
+      );
+    }
     if (tab is SearchingTab) {
       final searchingTab = tab;
       final text = searchingTab.queryController.text;
       if (text.trim().isEmpty) return null;
 
       final searchState = searchingTab.searchBloc.state;
+      final configuration = proximityScopeOverride == null
+          ? searchState.configuration
+          : searchState.configuration.copyWith(
+              proximityScope: proximityScopeOverride,
+            );
 
       final formattedQuery = _buildFormattedQuery(searchingTab);
       final scopeFacets = scopeFacetsOverride ?? searchState.searchScopeFacets;
+      final filterFacets =
+          filterFacetsOverride ??
+          (scopeFacetsOverride == null
+              ? searchState.currentFacets
+              : scopeFacets);
+      final sameFacets =
+          identical(filterFacets, scopeFacets) ||
+          setEquals(filterFacets.toSet(), scopeFacets.toSet());
       final nonRootScopeFacets = scopeFacets
           .where((facet) => facet != '/')
           .toList();
@@ -355,21 +402,13 @@ class HistoryBloc extends Bloc<HistoryEvent, HistoryState> {
         searchScopeFacets: nonRootScopeFacets.isNotEmpty
             ? nonRootScopeFacets
             : null,
-        searchFilterFacets:
-            scopeFacetsOverride == null &&
-                !setEquals(
-                  searchState.currentFacets.toSet(),
-                  scopeFacets.toSet(),
-                )
-            ? List<String>.of(searchState.currentFacets)
-            : null,
-        searchMode: searchState.configuration.searchMode,
-        distance: searchState.configuration.distance,
+        searchFilterFacets: sameFacets ? null : List<String>.of(filterFacets),
+        searchMode: configuration.searchMode,
+        distance: configuration.distance,
         // ה-configuration המלא נשמר כמפה כדי ששחזור יחזיר גם הגדרות שאין
         // להן שדה ייעודי (מיון, איחוד תוצאות, התאמת מילים, רגקס).
-        searchConfiguration: searchState.configuration.toMap(),
-        proximityScope:
-            proximityScopeOverride ?? searchState.configuration.proximityScope,
+        searchConfiguration: configuration.toMap(),
+        proximityScope: configuration.proximityScope,
       );
     }
 
@@ -455,7 +494,9 @@ class HistoryBloc extends Bloc<HistoryEvent, HistoryState> {
         workspaceName: _currentWorkspaceName,
         workspaceId: _currentWorkspaceId,
         scopeFacetsOverride: event.scopeFacets,
+        filterFacetsOverride: event.filterFacets,
         proximityScopeOverride: event.proximityScope,
+        semanticSearchOverride: event.semanticSearch,
       );
       if (bookmarks.isEmpty) return;
       add(BulkAddHistory(bookmarks));

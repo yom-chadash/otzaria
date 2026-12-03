@@ -124,6 +124,117 @@ void main() {
       expect(_linkSpans(tester), hasLength(1));
     });
 
+    testWidgets('long source details start collapsed and can be expanded', (
+      tester,
+    ) async {
+      final longText =
+          '${'קרדיט ארוך ' * 40}\n'
+          'המשך [קישור](https://example.org) נשמר';
+      await tester.pumpWidget(_wrap(BookSourceBanner(text: longText)));
+
+      expect(find.text('הצג פרטים'), findsOneWidget);
+      expect(
+        tester.getSemantics(find.text('הצג פרטים')),
+        isSemantics(isButton: true, hasExpandedState: true, isExpanded: false),
+      );
+      expect(find.textContaining('המשך קישור נשמר'), findsNothing);
+      expect(_linkSpans(tester), isEmpty);
+
+      await tester.tap(find.text('הצג פרטים'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('הסתר פרטים'), findsOneWidget);
+      expect(
+        tester.getSemantics(find.text('הסתר פרטים')),
+        isSemantics(isButton: true, hasExpandedState: true, isExpanded: true),
+      );
+      expect(find.textContaining('המשך קישור נשמר'), findsOneWidget);
+      expect(_linkSpans(tester), hasLength(1));
+
+      await tester.tap(find.text('הסתר פרטים'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('המשך קישור נשמר'), findsNothing);
+    });
+
+    testWidgets('a new source resets expanded state', (tester) async {
+      final first = 'קרדיט ' * 70;
+      final second = 'תיאור אחר ' * 50;
+      await tester.pumpWidget(_wrap(BookSourceBanner(text: first)));
+      await tester.tap(find.text('הצג פרטים'));
+      await tester.pumpAndSettle();
+      expect(find.text('הסתר פרטים'), findsOneWidget);
+
+      await tester.pumpWidget(_wrap(BookSourceBanner(text: second)));
+      expect(find.text('הצג פרטים'), findsOneWidget);
+      expect(find.text('הסתר פרטים'), findsNothing);
+    });
+
+    testWidgets('short source credit remains fully visible', (tester) async {
+      await tester.pumpWidget(_wrap(const BookSourceBanner(text: text)));
+      expect(find.text('הצג פרטים'), findsNothing);
+      expect(_linkSpans(tester), hasLength(1));
+    });
+
+    testWidgets('a credit of many short lines collapses', (tester) async {
+      final manyLines = [for (var i = 1; i <= 8; i++) 'שורה $i'].join('\n');
+      await tester.pumpWidget(_wrap(BookSourceBanner(text: manyLines)));
+      expect(find.text('הצג פרטים'), findsOneWidget);
+      expect(find.textContaining('שורה 8'), findsNothing);
+    });
+
+    testWidgets('a credit of four short lines is shown in full', (
+      tester,
+    ) async {
+      final fourLines = [for (var i = 1; i <= 4; i++) 'שורה $i'].join('\n');
+      await tester.pumpWidget(_wrap(BookSourceBanner(text: fourLines)));
+      expect(find.text('הצג פרטים'), findsNothing);
+      expect(find.textContaining('שורה 4'), findsOneWidget);
+    });
+
+    testWidgets('a short credit that wraps in a narrow window collapses', (
+      tester,
+    ) async {
+      final wrapping = 'קרדיט ' * 30;
+      await tester.pumpWidget(
+        _wrap(
+          Center(
+            child: SizedBox(
+              width: 200,
+              child: BookSourceBanner(text: wrapping),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('הצג פרטים'), findsOneWidget);
+    });
+
+    testWidgets('rechecks wrapping when accessibility text spacing changes', (
+      tester,
+    ) async {
+      final dispatcher = tester.platformDispatcher;
+      addTearDown(dispatcher.clearLetterSpacingOverrideTestValue);
+      final credit = List.filled(4, 'credit lines').join('\n');
+      await tester.pumpWidget(
+        _wrap(
+          Center(
+            child: SizedBox(
+              width: 200,
+              child: DefaultTextStyle.merge(
+                style: const TextStyle(fontFamily: 'Ahem'),
+                child: BookSourceBanner(text: credit, fontSize: 20),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('הצג פרטים'), findsNothing);
+
+      dispatcher.letterSpacingOverrideTestValue = 6;
+      await tester.pumpAndSettle();
+
+      expect(find.text('הצג פרטים'), findsOneWidget);
+    });
+
     testWidgets('the banner is excluded from text selection', (tester) async {
       await tester.pumpWidget(
         _wrap(SelectionArea(child: const BookSourceBanner(text: text))),
@@ -169,9 +280,7 @@ void main() {
       expect(_linkSpans(tester), hasLength(1));
     });
 
-    testWidgets('omits lines that contain a link when offline', (
-      tester,
-    ) async {
+    testWidgets('omits lines that contain a link when offline', (tester) async {
       await tester.pumpWidget(
         _wrap(const BookSourceBanner(text: text), isOfflineMode: true),
       );
@@ -184,16 +293,17 @@ void main() {
 }
 
 List<TextSpan> _linkSpans(WidgetTester tester) {
-  final rich = tester.widget<RichText>(
+  final spans = <TextSpan>[];
+  for (final rich in tester.widgetList<RichText>(
     find.descendant(
       of: find.byType(BookSourceBanner),
       matching: find.byType(RichText),
     ),
-  );
-  final spans = <TextSpan>[];
-  rich.text.visitChildren((span) {
-    if (span is TextSpan && span.recognizer != null) spans.add(span);
-    return true;
-  });
+  )) {
+    rich.text.visitChildren((span) {
+      if (span is TextSpan && span.recognizer != null) spans.add(span);
+      return true;
+    });
+  }
   return spans;
 }
