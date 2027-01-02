@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:yaml/yaml.dart';
 
 import '../../tool/release/generate_app_file_manifest.dart';
 import '../../tool/release/generate_update_package.dart';
@@ -547,11 +548,41 @@ void main() {
     );
 
     test('המניפסטים של macOS ו-Linux מגיעים ל-jobs של חבילות העץ', () {
-      expect(workflow, contains('name: otzaria-app-file-manifest-macos\n'));
-      expect(
-        workflow,
-        contains('pattern: otzaria-app-file-manifest-linux-*\n'),
-      );
+      final jobs = (loadYaml(workflow) as YamlMap)['jobs'] as YamlMap;
+      for (final platform in ['macos', 'linux']) {
+        final build = jobs['build_$platform'] as YamlMap;
+        final upload = (build['steps'] as YamlList).cast<YamlMap>().singleWhere(
+          (step) => step['id'] == 'upload_app_manifest',
+        );
+        expect(
+          upload['with']['name'],
+          startsWith('otzaria-app-file-manifest-$platform'),
+        );
+
+        final packageJob = jobs['update_packages_$platform'] as YamlMap;
+        final download =
+            (packageJob['steps'] as YamlList).cast<YamlMap>().singleWhere(
+                  (step) => step['name'].toString().startsWith(
+                    'Download the application file manifest',
+                  ),
+                )['with']
+                as YamlMap;
+        expect(download.containsKey('name'), isFalse);
+        expect(download.containsKey('pattern'), isFalse);
+        final outputs = platform == 'macos'
+            ? ['app_manifest_artifact']
+            : ['app_manifest_x64_artifact', 'app_manifest_arm64_artifact'];
+        for (final output in outputs) {
+          expect(
+            build['outputs'][output],
+            contains('steps.upload_app_manifest.outputs.artifact-id'),
+          );
+          expect(
+            download['artifact-ids'],
+            contains('needs.build_$platform.outputs.$output'),
+          );
+        }
+      }
       for (final name in [
         'release-files/otzaria-app-files-macos-universal.json',
         r'"release-files/otzaria-app-files-linux-$arch.json"',
