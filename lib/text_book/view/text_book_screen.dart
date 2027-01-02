@@ -266,7 +266,6 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
   /// בקשת הפוקוס לתוכן מהבנייה האחרונה של הספר הטעון.
   void Function(Duration)? _focusContentAfterFrame;
   bool _pendingTextDisplayPolicyReload = false;
-  bool _pendingFontFamilyReload = false;
   bool _pendingNikudSettingsReload = false;
   bool _pendingPunctuationSettingsReload = false;
   int? _sidebarTabIndex; // אינדקס הכרטיסייה בסרגל הצדי
@@ -332,11 +331,6 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
 
   // RepaintBoundary key עבור הדפסה של "צורת הדף" כפי שמוצג
   final GlobalKey _pageShapePrintBoundaryKey = GlobalKey();
-
-  // בקשות לפתיחת חלונית פנימית ב"צורת הדף": 0=קישורים, 1=הערות
-  final ValueNotifier<int?> _pageShapeSidebarTabNotifier = ValueNotifier<int?>(
-    null,
-  );
 
   // Cache לרשימת אינדקסי TOC ממוינת - למניעת חישוב מחדש בכל לחיצה
   List<int>? _cachedTocIndices;
@@ -469,7 +463,6 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     // שמירת הגדרות נוכחיות כדי לזהות שינויים
     final settingsBloc = context.read<SettingsBloc>();
     final textBookBloc = context.read<TextBookBloc>();
-    String previousFontFamily = settingsBloc.state.fontFamily;
     SettingsState previousSettingsState = settingsBloc.state;
 
     _settingsSub = settingsBloc.stream.listen((state) {
@@ -493,7 +486,8 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
         applyBookFontDefaults(textBookBloc, previousSettingsState, state);
       }
 
-      // משפחת הגופן או כל חריץ בתצוגת הטקסט (גם העתקה וייצוא) — טעינה מחדש
+      // כל חריץ בתצוגת הטקסט (גם העתקה וייצוא) — טעינה מחדש. משפחת הגופן לא:
+      // הקורא קורא אותה מההגדרות בבנייה.
       final isNikudSettingsChange = shouldReloadForNikudSettingsChange(
         previous: previousSettingsState,
         current: state,
@@ -503,11 +497,9 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
             previous: previousSettingsState,
             current: state,
           );
-      final isFontFamilyChange = state.fontFamily != previousFontFamily;
       final isTextDisplayPolicyChange =
           state.textDisplayPolicy != previousSettingsState.textDisplayPolicy;
-      if (isFontFamilyChange || isTextDisplayPolicyChange) {
-        previousFontFamily = state.fontFamily;
+      if (isTextDisplayPolicyChange) {
         previousSettingsState = state;
 
         if (!mounted) return;
@@ -522,7 +514,6 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
             punctuationSettingsChanged: isPunctuationSettingsChange,
           );
         } else {
-          _pendingFontFamilyReload |= isFontFamilyChange;
           _pendingTextDisplayPolicyReload |= isTextDisplayPolicyChange;
           _pendingNikudSettingsReload |= isNikudSettingsChange;
           _pendingPunctuationSettingsReload |= isPunctuationSettingsChange;
@@ -546,7 +537,7 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
       final policyIsStale =
           _pendingTextDisplayPolicyReload &&
           state.displayPolicy != latestSettings.textDisplayPolicy;
-      if (!_pendingFontFamilyReload && !policyIsStale) {
+      if (!policyIsStale) {
         _clearPendingTextSettingsReload();
         return;
       }
@@ -566,7 +557,6 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
 
   void _clearPendingTextSettingsReload() {
     _pendingTextDisplayPolicyReload = false;
-    _pendingFontFamilyReload = false;
     _pendingNikudSettingsReload = false;
     _pendingPunctuationSettingsReload = false;
   }
@@ -898,7 +888,6 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     altTitlesSearchFocusNode.dispose();
     _bookContentFocusNode.dispose();
     _sidebarWidth.dispose();
-    _pageShapeSidebarTabNotifier.dispose();
     _pageShapeOpenSettingsNotifier.dispose();
     _settingsSub.cancel();
     _tabsSub.cancel();
@@ -925,13 +914,8 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
   }
 
   void _openPersonalNotesForCurrentView(TextBookLoaded state) {
-    if (state.showFixedPageView) {
-      _pageShapeSidebarTabNotifier.value = null;
-      _pageShapeSidebarTabNotifier.value = kNotesTabIndex;
-      return;
-    }
-    if (state.showPageShapeView) {
-      _pageShapeSidebarTabNotifier.value = kNotesTabIndex;
+    if (state.isPagedView) {
+      widget.tab.openNotesTabNotifier.value++;
       return;
     }
 
@@ -946,16 +930,6 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     context.read<TextBookBloc>().add(
       const ToggleSplitView(true, remember: false),
     );
-  }
-
-  bool _isPersonalNotesPanelOpen(TextBookLoaded state) {
-    if (state.showFixedPageView) {
-      return DafReaderCommands.forTab(widget.tab)?.sidebarTab == kNotesTabIndex;
-    }
-    final Object? paneState =
-        (state.showPageShapeView ? _pageShapeKey : _splitViewKey).currentState;
-    return paneState is PersonalNotesPanelVisibility &&
-        paneState.isPersonalNotesPanelOpen;
   }
 
   void _openLeftPaneTab(int index, {String? searchText}) {
@@ -1078,8 +1052,10 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
   Widget _buildReader(BuildContext context) {
     return BlocBuilder<SettingsBloc, SettingsState>(
       // גודל הגופן מגיע לקורא דרך ה-TextBookBloc (applyBookFontDefaults).
-      buildWhen: (previous, current) =>
-          previous.copyWith(fontSize: current.fontSize) != current,
+      buildWhen: (previous, current) => SettingsState.changedForReader(
+        previous.copyWith(fontSize: current.fontSize),
+        current,
+      ),
       builder: (context, _) {
         return BlocConsumer<TextBookBloc, TextBookState>(
           bloc: context.read<TextBookBloc>(),
@@ -1278,7 +1254,9 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
                     onPrint: () => _printForView(state),
                     openNotesForCurrentView: () =>
                         _openPersonalNotesForCurrentView(state),
-                    isNotesPanelOpen: _isPersonalNotesPanelOpen(state),
+                    isNotesPanelOpen:
+                        widget.tab.commentaryPane?.isShowing(kNotesTabIndex) ??
+                        false,
                     selectedText: () => (
                       _selectedTextForSearch,
                       _selectedLineForNote,
@@ -2926,7 +2904,6 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
               pageShapeKey: _pageShapeKey,
               splitViewKey: _splitViewKey,
               pageShapePrintBoundaryKey: _pageShapePrintBoundaryKey,
-              pageShapeSidebarTabNotifier: _pageShapeSidebarTabNotifier,
               pageShapeOpenSettingsNotifier: _pageShapeOpenSettingsNotifier,
               openSearch: _openSearchWithText,
             ),

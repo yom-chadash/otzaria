@@ -405,7 +405,9 @@ class _PdfBookScreenState extends State<PdfBookScreen>
   bool _trackpadPanZoomed = false;
   bool _trackpadPanShiftedToHorizontal = false;
   late final _trackpadFling = TrackpadFling(
-    onDelta: _scrollPhysicsProvider.pan,
+    onDelta: (delta) => _scrollPhysicsProvider.followFingers(
+      () => _scrollPhysicsProvider.pan(delta),
+    ),
     onInterrupt: _scrollPhysicsProvider.stop,
   );
 
@@ -566,7 +568,7 @@ class _PdfBookScreenState extends State<PdfBookScreen>
     });
   }
 
-  /// מזרים pan דרך נעילת הציר והפיזיקה של הגלגלת, עם תנועה 1:1 וזום ב-Ctrl.
+  /// מזרים pan דרך נעילת הציר, 1:1 עם האצבעות, וזום ב-Ctrl.
   void _handleTrackpadPanDelta(Offset panDelta, Offset globalPosition) {
     final Offset scrollDelta;
     if (HardwareKeyboard.instance.isControlPressed) {
@@ -582,11 +584,13 @@ class _PdfBookScreenState extends State<PdfBookScreen>
       _trackpadPanShiftedToHorizontal =
           scrollDelta.dx == 0 && HardwareKeyboard.instance.isShiftPressed;
     }
-    widget.tab.pdfViewerController.handlePointerSignalEvent(
-      PointerScrollEvent(
-        kind: PointerDeviceKind.trackpad,
-        position: globalPosition,
-        scrollDelta: scrollDelta,
+    _scrollPhysicsProvider.followFingers(
+      () => widget.tab.pdfViewerController.handlePointerSignalEvent(
+        PointerScrollEvent(
+          kind: PointerDeviceKind.trackpad,
+          position: globalPosition,
+          scrollDelta: scrollDelta,
+        ),
       ),
     );
   }
@@ -800,9 +804,8 @@ class _PdfBookScreenState extends State<PdfBookScreen>
       _searchTabAutoSelected = false;
       _searchHost.activeTab = _leftPaneTabController!.index;
       if (_currentLeftPaneTabIndex != _leftPaneTabController!.index) {
-        setState(() {
-          _currentLeftPaneTabIndex = _leftPaneTabController!.index;
-        });
+        // רק תצוגת הדפים תלויה בלשונית, והיא מאזינה לבקר בעצמה.
+        _currentLeftPaneTabIndex = _leftPaneTabController!.index;
         if (widget.tab.showLeftPane.value) {
           _focusActiveLeftPaneSearchField();
         } else {
@@ -5212,8 +5215,7 @@ class _PdfBookScreenState extends State<PdfBookScreen>
           BlocBuilder<PdfBookBloc, PdfBookState>(
             buildWhen: (prev, curr) {
               if (prev is PdfBookLoaded && curr is PdfBookLoaded) {
-                return prev.showZoomBar != curr.showZoomBar ||
-                    prev.zoom != curr.zoom;
+                return prev.showZoomBar != curr.showZoomBar;
               }
               return true;
             },
@@ -5228,7 +5230,11 @@ class _PdfBookScreenState extends State<PdfBookScreen>
                 right: 0,
                 child: Center(
                   child: PdfZoomBar(
-                    currentZoom: state.zoom,
+                    zoomLabel: BlocSelector<PdfBookBloc, PdfBookState, double>(
+                      selector: (state) =>
+                          state is PdfBookLoaded ? state.zoom : 1.0,
+                      builder: (context, zoom) => PdfZoomPercentage(zoom: zoom),
+                    ),
                     onZoomIn: _zoomIn,
                     onZoomOut: _zoomOut,
                     onResetZoom: _resetZoom,
@@ -5363,16 +5369,19 @@ class _PdfBookScreenState extends State<PdfBookScreen>
                   child: ValueListenableBuilder(
                     valueListenable: widget.tab.documentRef,
                     builder: (context, documentRef, child) => child!,
-                    child: ThumbnailsView(
-                      documentRef: widget.tab.documentRef.value,
-                      controller: widget.tab.pdfViewerController,
-                      onNavigateToPage: _jumpFromNavPane,
-                      shownPagesFor: _spreadPageRangeFor,
-                      thumbnailCache: _thumbnailCache,
-                      isPaneOpen:
-                          _isPdfVisible &&
-                          isVisible &&
-                          _currentLeftPaneTabIndex == _pagesTabIndex,
+                    child: ListenableBuilder(
+                      listenable: _leftPaneTabController!,
+                      builder: (context, _) => ThumbnailsView(
+                        documentRef: widget.tab.documentRef.value,
+                        controller: widget.tab.pdfViewerController,
+                        onNavigateToPage: _jumpFromNavPane,
+                        shownPagesFor: _spreadPageRangeFor,
+                        thumbnailCache: _thumbnailCache,
+                        isPaneOpen:
+                            _isPdfVisible &&
+                            isVisible &&
+                            _leftPaneTabController!.index == _pagesTabIndex,
+                      ),
                     ),
                   ),
                 ),

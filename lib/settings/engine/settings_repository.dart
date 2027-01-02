@@ -1,11 +1,16 @@
+import 'package:otzaria/shortcuts/shortcut_preferences.dart';
 import 'package:otzaria/book_common/models/book_sort_order.dart';
 import 'package:otzaria/indexing/models/indexing_resource_policy.dart';
-import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
+import 'package:flutter/foundation.dart'
+    show debugPrint, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:otzaria/indexing/models/index_update_mode.dart';
 import 'package:otzaria/theme/theme_exports.dart';
+import 'package:otzaria/shortcuts/dynamic/dynamic_shortcut_registry.dart';
+import 'package:otzaria/shortcuts/shortcut_change.dart';
 import 'package:otzaria/shortcuts/shortcut_helper.dart';
 import 'package:otzaria/shortcuts/shortcut_validator.dart';
+import 'package:otzaria/shortcuts/stored_shortcut.dart';
 import 'package:otzaria/settings/engine/settings_wrapper.dart';
 import 'package:otzaria/settings/l10n/settings_language.dart';
 import 'package:otzaria/text_display/text_display_exports.dart';
@@ -267,7 +272,7 @@ class SettingsRepository {
   /// (PluginUsageTracker). נשמר במכשיר בלבד.
   static const String keyPluginUsage = 'key-plugin-usage';
 
-  /// האם להציג הודעה על תוספים והרחבות שלא היו בשימוש לאורך זמן.
+  /// האם להציג הודעה על תוספים שלא היו בשימוש לאורך זמן.
   static const String keyUnusedPluginsNotice = 'key-unused-plugins-notice';
 
   /// CSV של מזהי כלים מובנים שהמשתמש הצמיד לסרגל הניווט הראשי.
@@ -476,7 +481,7 @@ class SettingsRepository {
 
   Future<Map<String, dynamic>> loadSettings() async {
     // Initialize default settings to disk if needed
-    await _initializeDefaultsIfNeeded();
+    await initializeDefaultsIfNeeded();
     await _migrateSearchResultsFontSize();
     await _migratePinSidebar();
     await removeUnrecognizedShortcuts();
@@ -1285,80 +1290,67 @@ class SettingsRepository {
     await _settings.setValue(keyCalendarIcsSubscriptions, value);
   }
 
-  Future<Map<String, String>> getShortcuts() async => readShortcuts();
-
   Map<String, String> readShortcuts() {
-    // Start with the default shortcuts
-    final shortcuts = Map<String, String>.from(
-      ShortcutValidator.defaultShortcuts,
+    final preferences = ShortcutPreferences.readFrom(
+      (key) => key == ShortcutPreferences.centralKey
+          ? _settings.getValue<Map<dynamic, dynamic>>(key, defaultValue: {})
+          : _settings.getValue<String?>(key, defaultValue: null),
+      [
+        ...ShortcutValidator.shortcutKeys,
+        ...ShortcutValidator.legacyShortcutAliases.values.expand(
+          (keys) => keys,
+        ),
+      ],
     );
-
-    // Load the central 'shortcuts' map which contains overrides
-    final savedShortcutsRaw = _settings.getValue<Map<dynamic, dynamic>>(
-      'shortcuts',
-      defaultValue: <dynamic, dynamic>{},
-    );
-    final savedShortcutsMap = Map<String, dynamic>.from(savedShortcutsRaw);
-    shortcuts.addAll(savedShortcutsMap.cast<String, String>());
-
-    // Load individual shortcut keys, which take the highest precedence
-    // This is important for custom shortcuts set via the dialog
+    final central = preferences[ShortcutPreferences.centralKey] as Map? ?? {};
+    final shortcuts = <String, String>{
+      ...ShortcutValidator.defaultShortcuts,
+      for (final entry in central.entries)
+        if (entry case MapEntry(:final String key, :final String value))
+          key: value,
+    };
     for (final key in ShortcutValidator.shortcutKeys) {
-      final value = _settings.getValue<String?>(key, defaultValue: null);
-      if (value != null) {
-        shortcuts[key] = value;
-      }
-    }
-
-    for (final entry in ShortcutValidator.legacyShortcutAliases.entries) {
-      final canonicalKey = entry.key;
-      final hasCanonicalOverride =
-          shortcuts[canonicalKey] !=
-          ShortcutValidator.defaultShortcuts[canonicalKey];
-      if (hasCanonicalOverride) continue;
-
-      for (final legacyKey in entry.value) {
-        final legacyValue = _settings.getValue<String?>(
-          legacyKey,
-          defaultValue: savedShortcutsMap[legacyKey] as String?,
-        );
-        if (legacyValue != null && legacyValue.isNotEmpty) {
-          shortcuts[canonicalKey] = legacyValue;
-          break;
-        }
-      }
+      final stored = ShortcutValidator.resolveStoredShortcut(
+        key,
+        direct: (key) =>
+            preferences[key] is String ? preferences[key] as String : null,
+        central: () => central,
+      );
+      if (stored != null) shortcuts[key] = stored;
     }
 
     return Map<String, String>.unmodifiable(shortcuts);
   }
 
-  /// מוחק קיצורים שמורים שלעולם לא ייתפסו, כך שהפעולה חוזרת לקיצור ברירת
-  /// המחדל שעובד: מקש שאינו מוכר (`ctrl+shift+כ` שהוקלט בפריסה לא-לטינית
-  /// לפני שההקלטה נורמלה), וב-Mac גם מקש שתפריט המערכת בולע.
+  /// מוחק קיצורים שמורים שאינם ניתנים להפעלה.
   Future<void> removeUnrecognizedShortcuts() async {
-    final storedRaw = _settings.getValue<Map<dynamic, dynamic>>(
-      'shortcuts',
-      defaultValue: <dynamic, dynamic>{},
-    );
-    final stored = Map<String, dynamic>.from(storedRaw).cast<String, String>();
-
-    final keysToCheck = <String>{
-      ...ShortcutValidator.shortcutKeys,
-      ...ShortcutValidator.legacyShortcutAliases.values.expand((keys) => keys),
-      ...stored.keys,
-    };
-
-    for (final key in keysToCheck) {
-      final value = _settings.getValue<String?>(key, defaultValue: null);
-      if (value != null && !_isUsableShortcut(value)) {
-        await _settings.remove(key);
-      }
+    bool unusable(Object? value) =>
+        value is String && !_isUsableShortcut(value);
+    final preferences = ShortcutPreferences.read();
+    final stored = preferences[ShortcutPreferences.centralKey] as Map? ?? {};
+    if (!stored.values.any(unusable) &&
+        !preferences.entries.any(
+          (entry) =>
+              entry.key != ShortcutPreferences.dynamicKey &&
+              unusable(entry.value),
+        )) {
+      return;
     }
-
-    final cleaned = Map<String, String>.from(stored)
-      ..removeWhere((_, value) => !_isUsableShortcut(value));
-    if (cleaned.length != stored.length) {
-      await _settings.setValue('shortcuts', cleaned);
+    try {
+      await ShortcutPreferences.update((preferences) {
+        preferences.removeWhere(
+          (key, value) =>
+              key != ShortcutPreferences.dynamicKey && unusable(value),
+        );
+        final central = preferences[ShortcutPreferences.centralKey];
+        if (central is Map) {
+          preferences[ShortcutPreferences.centralKey] = Map.of(central)
+            ..removeWhere((_, value) => unusable(value));
+        }
+      });
+    } catch (error) {
+      // הניקוי יחזור בטעינה הבאה, ואינו סיבה לא לטעון את שאר ההגדרות.
+      debugPrint('Removing unusable shortcuts failed: $error');
     }
   }
 
@@ -1369,47 +1361,40 @@ class SettingsRepository {
     return !ShortcutValidator.macReservedShortcuts.contains(normalized);
   }
 
-  Future<void> resetShortcuts() async {
-    // Remove all individual shortcut settings
-    for (final key in ShortcutValidator.shortcutKeys) {
-      await _settings.remove(key);
-    }
-    for (final legacyKeys in ShortcutValidator.legacyShortcutAliases.values) {
-      for (final legacyKey in legacyKeys) {
-        await _settings.remove(legacyKey);
-      }
-    }
-    // Set the main shortcuts map back to the default values
-    await _settings.setValue('shortcuts', ShortcutValidator.defaultShortcuts);
+  /// שומר שינוי בקיצורים בכתיבה אחת.
+  Future<void> saveShortcutChange(ShortcutChange change) async {
+    final dynamicShortcuts = change.dynamicAfter;
+    await ShortcutPreferences.update(
+      (preferences) {
+        final central = Map<String, String>.from(
+          preferences[ShortcutPreferences.centralKey] as Map? ?? {},
+        );
+        for (final MapEntry(:key, value: stored) in change.after.entries) {
+          for (final storageKey in StoredShortcut.storageKeysOf(key)) {
+            preferences.remove(storageKey);
+            central.remove(storageKey);
+          }
+          preferences.addAll(stored.direct);
+          central.addAll(stored.central);
+        }
+        if (central.isEmpty) {
+          preferences.remove(ShortcutPreferences.centralKey);
+        } else {
+          preferences[ShortcutPreferences.centralKey] = central;
+        }
+        if (dynamicShortcuts != null) {
+          preferences[ShortcutPreferences.dynamicKey] =
+              DynamicShortcutRegistry.encode(dynamicShortcuts);
+        }
+      },
+      onSaved: dynamicShortcuts == null
+          ? null
+          : () => DynamicShortcutRegistry.instance.adopt(dynamicShortcuts),
+    );
   }
 
-  Future<void> updateShortcut(String key, String value) async {
-    final canonicalKey = ShortcutValidator.canonicalSettingKey(key);
-
-    // Update the individual setting key for the UI
-    await _settings.setValue(canonicalKey, value);
-    for (final legacyKey in ShortcutValidator.legacyKeysFor(canonicalKey)) {
-      await _settings.remove(legacyKey);
-    }
-
-    // Update the central shortcuts map for the application logic
-    final storedShortcutsRaw = _settings.getValue<Map<dynamic, dynamic>>(
-      'shortcuts',
-      defaultValue: <dynamic, dynamic>{},
-    );
-    final storedShortcuts = Map<String, dynamic>.from(storedShortcutsRaw);
-    final updatedShortcuts = Map<String, String>.from(
-      storedShortcuts.cast<String, String>(),
-    );
-    updatedShortcuts[canonicalKey] = value;
-    for (final legacyKey in ShortcutValidator.legacyKeysFor(canonicalKey)) {
-      updatedShortcuts.remove(legacyKey);
-    }
-    await _settings.setValue('shortcuts', updatedShortcuts);
-  }
-
-  /// Initialize default settings to disk if this is the first app launch
-  Future<void> _initializeDefaultsIfNeeded() async {
+  /// כותב את ברירות המחדל לפני הטעינה הראשונה או לפני החלת גיבוי.
+  Future<void> initializeDefaultsIfNeeded() async {
     if (!_settings.getValue<bool>(
       'settings_initialized',
       defaultValue: false,
@@ -1524,9 +1509,9 @@ class SettingsRepository {
     await _settings.setValue(keyCalendarType, 'combined');
     await _settings.setValue(keyCalendarDayTransition, 'sunset');
     await _settings.setValue(keyCalendarTwelveHourClock, false);
-    await _settings.setValue(keySelectedCity, 'ירושלים');
-    await _settings.setValue(keyCalendarEvents, '[]');
-    await _settings.setValue(keyCalendarGoogleOutbox, '{}');
+    await _writeDefaultIfAbsent(keySelectedCity, 'ירושלים');
+    await _writeDefaultIfAbsent(keyCalendarEvents, '[]');
+    await _writeDefaultIfAbsent(keyCalendarGoogleOutbox, '{}');
     await _settings.setValue(keyCopyWithHeaders, 'none');
     await _settings.setValue(keyCopyHeaderFormat, 'same_line_after_brackets');
     await _settings.setValue(keyIsFullscreen, false);
@@ -1546,28 +1531,34 @@ class SettingsRepository {
     await _settings.setValue(keyCalendarNotificationSound, true);
 
     // Calendar per-time (zman) alerts
-    await _settings.setValue(keyCalendarZmanAlerts, '{}');
+    await _writeDefaultIfAbsent(keyCalendarZmanAlerts, '{}');
 
     // Internal tracking of scheduled calendar event notification IDs
-    await _settings.setValue(keyCalendarEventNotificationIds, '[]');
+    await _writeDefaultIfAbsent(keyCalendarEventNotificationIds, '[]');
 
     // Google Calendar integration defaults
-    await _settings.setValue(keyGoogleCalendarEnabled, false);
-    await _settings.setValue(keyGoogleCalendarSelectedIds, 'primary');
-    await _settings.setValue(keyGoogleCalendarCredentialsJson, '');
-    await _settings.setValue(keyGoogleCalendarSyncPastDays, 60);
-    await _settings.setValue(keyGoogleCalendarSyncFutureDays, 365);
-    await _settings.setValue(keyGoogleCalendarLastSync, 0);
+    await _writeDefaultIfAbsent(keyGoogleCalendarEnabled, false);
+    await _writeDefaultIfAbsent(keyGoogleCalendarSelectedIds, 'primary');
+    await _writeDefaultIfAbsent(keyGoogleCalendarCredentialsJson, '');
+    await _writeDefaultIfAbsent(keyGoogleCalendarSyncPastDays, 60);
+    await _writeDefaultIfAbsent(keyGoogleCalendarSyncFutureDays, 365);
+    await _writeDefaultIfAbsent(keyGoogleCalendarLastSync, 0);
 
     // מנויים ליומנים חיצוניים (ICS)
-    await _settings.setValue(keyCalendarIcsSubscriptions, '[]');
+    await _writeDefaultIfAbsent(keyCalendarIcsSubscriptions, '[]');
 
     // Protected Mode defaults
     await _settings.setValue(keyProtectedModeEnabled, false);
 
     // מיזוג תיקיות מותאמות אישית לעץ הספרייה — ברירת מחדל כבוי
-    await _settings.setValue(keyMergeUserBooksIntoLibrary, false);
+    await _writeDefaultIfAbsent(keyMergeUserBooksIntoLibrary, false);
 
     await _settings.setValue('settings_initialized', true);
+  }
+
+  /// ברירת מחדל למפתח ש"איפוס הגדרות" משאיר (`SettingsReset.keptKeys`).
+  Future<void> _writeDefaultIfAbsent(String key, Object value) async {
+    if (_settings.getValue<Object?>(key, defaultValue: null) != null) return;
+    await _settings.setValue(key, value);
   }
 }

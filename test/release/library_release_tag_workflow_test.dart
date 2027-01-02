@@ -69,7 +69,18 @@ void main() {
           'build_library_assets]',
         ),
       );
-      expect(full, contains('name: otzaria-library-parts'));
+      expect(
+        job('build_library_assets', 'build_windows'),
+        contains(
+          r'library_parts_artifact: ${{ steps.upload_library_parts.outputs.artifact-id }}',
+        ),
+      );
+      expect(
+        full,
+        contains(
+          r"artifact-ids: ${{ needs.build_library_assets.outputs.library_parts_artifact || 'missing' }}",
+        ),
+      );
     },
   );
 

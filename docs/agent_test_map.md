@@ -19,6 +19,8 @@
 | דיבורי-המתחיל כמבנה מסונתז בלשונית 'כותרות' (בניית הערכים, קיצור מילים, הערך הפעיל) | `test/text_book/utils/dibburim_structure_test.dart`, `test/text_book/view/alt_toc_sidebar_dibburim_test.dart` |
 | Combined view helpers (shouldShow…) | `test/text_book/view/combined_view/combined_book_screen_test.dart` |
 | TabbedCommentaryPanel tab switching / onTabChanged | `test/text_book/view/tabbed_commentary_panel_test.dart` |
+| חלונית המפרשים המשותפת לתצוגות הטקסט (מצב, לשוניות, בקשות פתיחה) | `test/text_book/view/commentary_pane/commentary_pane_controller_test.dart` |
+| מפרשים לפי עמוד או לפי קטע בצורת הדף | `test/tzurat_hadaf/daf_commentary_scope_test.dart` |
 | Page shape commentary selection | `test/text_book/view/page_shape_commentary_selection_test.dart` |
 | התאמת מפרשי צורת הדף בין ספרים (היקף קטגוריה) | `test/text_book/view/page_shape/page_shape_category_commentator_matching_test.dart` |
 | הסתרת טורים בצורת הדף — נשמרת לצד בחירת המפרשים (קטגוריה/ספר/שולחן עבודה) | `test/text_book/view/page_shape/page_shape_column_visibility_scope_test.dart` |
@@ -265,7 +267,7 @@
 | Plugin foreground suspend/resume | `test/plugins/services/plugin_runtime_dispatcher_test.dart` |
 | פוקוס מקלדת ל-WebView של תוסף (הקלדה מיד בפתיחה) | `test/plugins/services/plugin_webview_focus_test.dart`, `…plugin_keyboard_focus_test.dart` |
 | שחזור פוקוס ה-WebView של תוסף בחזרה לחלון (Alt-Tab) | `test/plugins/view/widgets/plugin_webview_focus_restorer_test.dart` |
-| תוספים והרחבות שאינם בשימוש (ספירת ימי שימוש, נקודות הכניסה שנחשבות שימוש, ההודעה, ההסרה המרוכזת והסימון בניהול) | `test/plugins/services/plugin_usage_tracker_test.dart`, `…plugin_usage_entry_points_test.dart`, `…unused_plugins_notifier_test.dart`, `test/plugins/view/unused_plugins_dialog_test.dart`, `test/settings/panels/tools_management_panel_test.dart` |
+| תוספים שאינם בשימוש (ספירת ימי שימוש, נקודות הכניסה שנחשבות שימוש, ההודעה, ההסרה המרוכזת והסימון בניהול) | `test/plugins/services/plugin_usage_tracker_test.dart`, `…plugin_usage_entry_points_test.dart`, `…unused_plugins_notifier_test.dart`, `test/plugins/view/unused_plugins_dialog_test.dart`, `test/settings/panels/tools_management_panel_test.dart` |
 | בדיקת עדכוני תוספים מהחנות (שירות batch, קוביט, צ'יפ "עדכון זמין") | `test/plugins/services/plugin_update_check_service_test.dart`, `test/plugins/bloc/plugin_updates_cubit_test.dart`, `test/plugins/view/plugin_update_chip_test.dart` |
 
 **Tools & plugins as reading tabs**
@@ -295,6 +297,8 @@
 | Hebrew text utils (migration) | `test/migration/hebrew_text_utils_test.dart` |
 | Note text utils | `test/personal_notes/note_text_utils_test.dart` |
 | Shortcut validator | `test/shortcuts/shortcut_validator_test.dart` |
+| מסך קיצורי המקשים: קטלוג הנושאים, בדיקת צירוף והצעות, שינוי וביטול, הקלטה בתוך השורה | `test/shortcuts/shortcut_catalog_test.dart`, `…shortcut_keystrokes_test.dart`, `…shortcut_assessment_test.dart`, `…shortcut_change_test.dart`, `…shortcut_recorder_test.dart` |
+| מסך קיצורי המקשים: התנהגות הלשונית, חיפוש וניווט אל שורה, פריסה | `test/settings/tabs/shortcuts_settings_tab_test.dart`, `test/settings/shortcut_query_test.dart`, `test/settings/settings_search_hidden_shortcuts_test.dart`, `test/design_system/responsive/shortcuts_responsive_test.dart` |
 | Core (activation queue/channel, error log) | `test/core/` |
 | כל הודעה ל-`UiSnack` מגיעה מקטלוג `lib/core/messages/` (issue #1473, UIL-009) | `test/design_system/ui_lint_test.dart` |
 | תעודות ה-CA של נטפרי שנטענות בהפעלה (שלושת הבאנדלים ב-`assets/ca/`) | `test/core/netfree_ca_assets_test.dart` |

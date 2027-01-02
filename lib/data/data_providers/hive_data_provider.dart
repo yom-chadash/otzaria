@@ -124,6 +124,18 @@ class HiveCache extends CacheProvider {
   }
 
   @override
+  Future<void> setConfirmedString(String key, String value) async {
+    final box = _preferences!;
+    try {
+      await box.put(key, value);
+    } catch (_) {
+      // Hive rolls back a failed append. Auto-compaction runs after the
+      // append has committed and can independently fail.
+      if (box.get(key) != value) rethrow;
+    }
+  }
+
+  @override
   bool containsKey(String key) {
     return _preferences?.containsKey(key) ?? false;
   }
@@ -152,10 +164,17 @@ class HiveCache extends CacheProvider {
     return Hive.box<dynamic>(keyName).watch().map((event) => '${event.key}');
   }
 
-  /// מחיקת כל ההגדרות, בהמתנה לסיומה.
-  static Future<void> clearAllPreferences() async {
-    if (!Hive.isBoxOpen(keyName)) return;
-    await Hive.box<dynamic>(keyName).clear();
+  /// מוחק כל מפתח ש-[keep] אינו משאיר, וזורק כשהקופסה אינה פתוחה.
+  static Future<void> clearPreferences({
+    required bool Function(String key) keep,
+  }) async {
+    final box = Hive.box<dynamic>(keyName);
+    // הדגל ראשון: אם המחיקה נקטעת, העלייה הבאה עדיין כותבת ברירות מחדל.
+    await box.deleteAll({
+      'settings_initialized',
+      for (final key in box.keys)
+        if (!keep('$key')) key,
+    });
   }
 
   @override

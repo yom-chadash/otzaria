@@ -138,8 +138,8 @@ abstract class SettingsMessages {
 
   // ── ניהול תוספים (tools_management_panel) ──────────────────────────────
 
-  static const String pluginsShownInTools = 'התוספים יוצגו בכלים';
-  static const String pluginsHiddenFromTools = 'התוספים הוסרו מהכלים';
+  static const String pluginsShownInTools = 'התוספים יוצגו בהרחבות';
+  static const String pluginsHiddenFromTools = 'התוספים הוסרו מההרחבות';
   static const String noSelectedPluginUsesNetwork =
       'אף תוסף נבחר לא מצהיר על שימוש ברשת — אין מה לעדכן';
   static const String networkAccessGranted = 'גישה לרשת הוענקה לתוספים הנבחרים';
@@ -155,11 +155,32 @@ abstract class SettingsMessages {
 
   static const String noCalendarsFound = 'לא נמצאו לוחות שנה. נסה להתחבר מחדש.';
 
-  // ── קיצורי מקשים (shortcuts_settings_tab) ──────────────────────────────
+  // ── קיצורי מקשים (shortcut_editor) ─────────────────────────────────────
 
-  static String shortcutAlreadyInUse(String conflictingNames) =>
-      'קיצור זה כבר בשימוש עבור: $conflictingNames';
-
+  // תבניות ל-settingsText: ההודעות מוצגות בשפת ההגדרות.
+  static const String shortcutSaved = 'נשמר: {keys} ל{action}';
+  static const String shortcutMoved =
+      '{keys} עבר ל{action}. בלי קיצור עכשיו: {others}';
+  static const String shortcutRemoved = 'הקיצור הוסר: {action}';
+  static const String shortcutBackToDefault =
+      'חזר לברירת המחדל: {action} ({keys})';
+  static const String shortcutUnchanged = '{keys} כבר מוגדר ל{action}';
+  static const String dynamicShortcutSaved = 'הקיצור הדינמי נשמר: {keys}';
+  static const String dynamicShortcutRemoved = 'הקיצור הדינמי נמחק: {action}';
+  static const String shortcutsResetWithConflicts =
+      'קיצורי המקשים אופסו. עכשיו אותו צירוף משמש כמה פעולות: {actions}';
+  static const String shortcutSaveFailed = 'שמירת הקיצורים נכשלה. נסה שוב.';
+  static const String shortcutTakenMeanwhile =
+      'הקיצור של {action} לא נשמר: הצירוף משמש פעולה אחרת';
+  static const String shortcutsChangedMeanwhile =
+      'הקיצורים השתנו בינתיים, ולכן לא אופסו. בדוק את הרשימה ונסה שוב.';
+  static const String shortcutUndo = 'בטל';
+  static const String shortcutUndone = 'השינוי בוטל';
+  static const String shortcutUndoneFor = 'השינוי בוטל: {action}';
+  static const String shortcutUndoStale =
+      'הקיצורים השתנו בינתיים, ולכן אי אפשר לבטל את השינוי הזה';
+  static const String dynamicShortcutsLimit =
+      'הגעת למספר הקיצורים הדינמיים המרבי. מחק אחד כדי להוסיף חדש.';
   static const String shortcutsReset = 'קיצורי המקשים אופסו בהצלחה';
   static const String dynamicShortcutMissingKey =
       'יש להקליט צירוף מקשים לקיצור';
@@ -185,6 +206,9 @@ abstract class SettingsMessages {
 
   static String backupCreateError(Object error) =>
       'שגיאה ביצירת הגיבוי: $error';
+
+  static const String settingsResetFailed =
+      'האיפוס לא הושלם. יש להפעיל מחדש את התוכנה ולנסות שוב';
 
   static const String noBackupFileFound = 'לא נמצא קובץ גיבוי בתיקיית הגיבוי';
 
